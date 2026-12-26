@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { RefreshCw, Shield, Trash2, Upload } from 'lucide-react';
+import { FolderOpen, RefreshCw, Shield, Trash2, Upload } from 'lucide-react';
 import { PlaylistSource } from '../types';
 import { analyzeUrlSecurity } from '../utils/security';
 
@@ -10,6 +10,7 @@ interface ImportViewProps {
   onImportText: (raw: string, name: string, replace: boolean, skipDangerous: boolean) => void;
   onRefreshSource: (sourceId: string) => void;
   onDeleteSource: (sourceId: string) => void;
+  onOpenSource?: (sourceId: string) => void;
 }
 
 export const ImportView: React.FC<ImportViewProps> = ({
@@ -19,6 +20,7 @@ export const ImportView: React.FC<ImportViewProps> = ({
   onImportText,
   onRefreshSource,
   onDeleteSource,
+  onOpenSource,
 }) => {
   const [mode, setMode] = useState<'url' | 'file' | 'text'>('url');
   const [url, setUrl] = useState('');
@@ -39,21 +41,21 @@ export const ImportView: React.FC<ImportViewProps> = ({
   };
 
   return (
-    <div className="space-y-4 overflow-y-auto p-4">
+    <div className="h-full space-y-4 overflow-y-auto p-4">
       <div>
-        <h2 className="text-xl font-bold text-white">Importar Playlist IPTV</h2>
+        <h2 className="text-lg font-bold text-white">Importar Playlist IPTV</h2>
         <p className="text-xs text-slate-400">
           Nenhum canal vem embutido. Tudo é salvo localmente no seu navegador/computador (IndexedDB).
         </p>
       </div>
 
-      <div className="grid grid-cols-3 gap-2 rounded-xl bg-[#121622] p-1">
+      <div className="grid grid-cols-3 gap-1.5 rounded-xl border border-slate-800/80 bg-[#121726] p-1">
         {(['url', 'file', 'text'] as const).map((m) => (
           <button
             key={m}
             onClick={() => setMode(m)}
-            className={`rounded-lg py-2 text-xs font-semibold ${
-              mode === m ? 'bg-cyan-400 text-slate-950' : 'text-slate-300 hover:bg-slate-800'
+            className={`rounded-lg py-2 text-xs font-semibold transition ${
+              mode === m ? 'bg-cyan-400 text-slate-950 shadow-sm' : 'text-slate-300 hover:bg-slate-800/80'
             }`}
           >
             {m === 'url' ? 'Link URL' : m === 'file' ? 'Arquivo .m3u' : 'Texto colado'}
@@ -61,7 +63,7 @@ export const ImportView: React.FC<ImportViewProps> = ({
         ))}
       </div>
 
-      <div className="space-y-3 rounded-2xl border border-slate-800 bg-[#121622] p-4">
+      <div className="space-y-3 rounded-2xl border border-slate-800/90 bg-[#121726]/90 p-4">
         <input
           value={name}
           onChange={(e) => setName(e.target.value)}
@@ -163,7 +165,16 @@ export const ImportView: React.FC<ImportViewProps> = ({
                 <div className="truncate text-sm font-semibold text-white">{s.name}</div>
                 <div className="text-xs text-slate-400">{s.channelCount} canais</div>
               </div>
-              <div className="flex gap-1">
+              <div className="flex items-center gap-1">
+                {onOpenSource && (
+                  <button
+                    onClick={() => onOpenSource(s.id)}
+                    className="inline-flex items-center gap-1 rounded-lg bg-cyan-500/15 px-2.5 py-1.5 text-[11px] font-semibold text-cyan-300 hover:bg-cyan-500/25"
+                    title="Abrir e catalogar"
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" /> Abrir
+                  </button>
+                )}
                 {s.sourceUrl && (
                   <button
                     onClick={() => onRefreshSource(s.id)}

@@ -19,14 +19,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Description
-import androidx.compose.material.icons.filled.FolderOpen
-import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Shield
-import androidx.compose.material.icons.filled.Sync
+import com.example.ui.icons.AppIcons
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
@@ -111,6 +106,7 @@ fun ImportScreen(
     onRefreshSource: (Long) -> Unit,
     onToggleAutoUpdate: (PlaylistSourceEntity, Boolean) -> Unit,
     onDeleteSource: (Long) -> Unit,
+    onOpenSource: (Long) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -143,8 +139,8 @@ fun ImportScreen(
         }
 
     LazyColumn(
-        modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
+        modifier = modifier.fillMaxSize().testTag("import_screen_list"),
+        contentPadding = PaddingValues(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 88.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         item {
@@ -173,9 +169,9 @@ fun ImportScreen(
                         icon = {
                             val icon =
                                 when (item) {
-                                    ImportMode.URL -> Icons.Filled.Link
-                                    ImportMode.FILE -> Icons.Filled.FolderOpen
-                                    ImportMode.TEXT -> Icons.Filled.Description
+                                    ImportMode.URL -> AppIcons.Link
+                                    ImportMode.FILE -> AppIcons.FolderOpen
+                                    ImportMode.TEXT -> AppIcons.Description
                                 }
                             Icon(icon, contentDescription = null, modifier = Modifier.size(18.dp))
                         },
@@ -238,7 +234,7 @@ fun ImportScreen(
                                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                                         ) {
                                             Icon(
-                                                imageVector = Icons.Filled.Shield,
+                                                imageVector = AppIcons.Shield,
                                                 contentDescription = null,
                                                 tint = accentColor,
                                                 modifier = Modifier.size(18.dp),
@@ -316,7 +312,7 @@ fun ImportScreen(
                                 enabled = !isImporting,
                                 modifier = Modifier.fillMaxWidth().height(50.dp).tvFocusRing().testTag("import_pick_file_button"),
                             ) {
-                                Icon(Icons.Filled.FolderOpen, contentDescription = null)
+                                Icon(AppIcons.FolderOpen, contentDescription = null)
                                 Spacer(Modifier.width(8.dp))
                                 Text("Selecionar arquivo .m3u / .m3u8")
                             }
@@ -342,7 +338,7 @@ fun ImportScreen(
                                 },
                                 modifier = Modifier.tvFocusRing().testTag("import_paste_clipboard_button"),
                             ) {
-                                Icon(Icons.Filled.ContentPaste, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Icon(AppIcons.ContentPaste, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(6.dp))
                                 Text("Colar da área de transferência")
                             }
@@ -397,59 +393,63 @@ fun ImportScreen(
                             onCheckedChange = { replaceExisting = it },
                         )
                     }
+                }
+            }
+        }
 
-                    if (mode == ImportMode.URL) {
-                        Button(
-                            onClick = {
-                                onImportUrl(
-                                    urlInput,
-                                    sourceNameInput,
-                                    autoUpdate,
-                                    updateIntervalHours,
-                                    replaceExisting,
-                                    skipDangerousLinks,
-                                )
-                            },
-                            enabled = !isImporting && urlInput.isNotBlank(),
-                            modifier = Modifier.fillMaxWidth().height(50.dp).tvFocusRing().testTag("import_url_button"),
-                        ) {
-                            if (isImporting) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(20.dp),
-                                    strokeWidth = 2.dp,
-                                    color = MaterialTheme.colorScheme.onPrimary,
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Text("Verificando e importando...")
-                            } else {
-                                Text("Verificar e importar link")
-                            }
-                        }
-                    } else if (mode == ImportMode.TEXT) {
-                        Button(
-                            onClick = {
-                                onImportText(
-                                    pastedText,
-                                    sourceNameInput,
-                                    replaceExisting,
-                                    skipDangerousLinks,
-                                )
-                            },
-                            enabled = !isImporting && pastedText.isNotBlank(),
-                            modifier = Modifier.fillMaxWidth().height(50.dp).tvFocusRing().testTag("import_text_button"),
-                        ) {
-                            if (isImporting) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(20.dp),
-                                    strokeWidth = 2.dp,
-                                    color = MaterialTheme.colorScheme.onPrimary,
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Text("Importando...")
-                            } else {
-                                Text("Importar texto colado")
-                            }
-                        }
+        if (mode == ImportMode.URL) {
+            item {
+                Button(
+                    onClick = {
+                        onImportUrl(
+                            urlInput,
+                            sourceNameInput,
+                            autoUpdate,
+                            updateIntervalHours,
+                            replaceExisting,
+                            skipDangerousLinks,
+                        )
+                    },
+                    enabled = !isImporting && urlInput.isNotBlank(),
+                    modifier = Modifier.fillMaxWidth().height(50.dp).tvFocusRing().testTag("import_url_button"),
+                ) {
+                    if (isImporting) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(20.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("Verificando e importando...")
+                    } else {
+                        Text("Verificar e importar link")
+                    }
+                }
+            }
+        } else if (mode == ImportMode.TEXT) {
+            item {
+                Button(
+                    onClick = {
+                        onImportText(
+                            pastedText,
+                            sourceNameInput,
+                            replaceExisting,
+                            skipDangerousLinks,
+                        )
+                    },
+                    enabled = !isImporting && pastedText.isNotBlank(),
+                    modifier = Modifier.fillMaxWidth().height(50.dp).tvFocusRing().testTag("import_text_button"),
+                ) {
+                    if (isImporting) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(20.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("Importando...")
+                    } else {
+                        Text("Importar texto colado")
                     }
                 }
             }
@@ -502,6 +502,7 @@ fun ImportScreen(
                 SourceCard(
                     source = source,
                     isRefreshing = refreshingSourceId == source.id,
+                    onOpen = { onOpenSource(source.id) },
                     onRefresh = { onRefreshSource(source.id) },
                     onToggleAutoUpdate = { enabled -> onToggleAutoUpdate(source, enabled) },
                     onDelete = { onDeleteSource(source.id) },
@@ -515,6 +516,7 @@ fun ImportScreen(
 private fun SourceCard(
     source: PlaylistSourceEntity,
     isRefreshing: Boolean,
+    onOpen: () -> Unit,
     onRefresh: () -> Unit,
     onToggleAutoUpdate: (Boolean) -> Unit,
     onDelete: () -> Unit,
@@ -602,7 +604,7 @@ private fun SourceCard(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Icon(Icons.Filled.Sync, contentDescription = null, tint = TextSecondary, modifier = Modifier.size(16.dp))
+                        Icon(AppIcons.Sync, contentDescription = null, tint = TextSecondary, modifier = Modifier.size(16.dp))
                         Text(
                             text = "Atualização automática (${source.updateIntervalHours}h)",
                             style = MaterialTheme.typography.bodySmall,
@@ -613,6 +615,20 @@ private fun SourceCard(
                         checked = source.autoUpdate,
                         onCheckedChange = onToggleAutoUpdate,
                     )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+            ) {
+                OutlinedButton(
+                    onClick = onOpen,
+                    modifier = Modifier.tvFocusRing().testTag("open_source_curation_${source.id}"),
+                ) {
+                    Icon(AppIcons.FeaturedPlayList, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Abrir e catalogar")
                 }
             }
         }

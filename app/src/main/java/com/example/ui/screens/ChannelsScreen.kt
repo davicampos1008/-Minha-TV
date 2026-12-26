@@ -24,20 +24,14 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
-import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
-import androidx.compose.material.icons.filled.FilterList
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Shield
-import androidx.compose.material.icons.filled.Speed
-import androidx.compose.material.icons.filled.Stop
+import com.example.ui.icons.AppIcons
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
@@ -80,18 +74,22 @@ import coil.compose.AsyncImage
 import com.example.R
 import com.example.data.local.ChannelEntity
 import com.example.data.local.CustomPlaylistEntity
+import com.example.data.local.PlaylistSourceEntity
 import com.example.data.model.ChannelStatus
+import com.example.data.model.CurationStatus
 import com.example.data.model.ExportChannel
 import com.example.domain.BatchTestProgress
 import com.example.domain.M3uParser
 import com.example.ui.components.AddToPlaylistDialog
 import com.example.ui.components.ChannelLogo
 import com.example.ui.components.ClipboardHelper
+import com.example.ui.components.CurationBadge
 import com.example.ui.components.SecurityBadge
 import com.example.ui.components.SecurityInspectionDialog
 import com.example.ui.components.StatusPill
 import com.example.ui.components.tvFocusRing
 import com.example.ui.state.ChannelsFilterState
+import com.example.ui.state.CurationCounts
 import com.example.ui.theme.CardElevated
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.ObsidianBg
@@ -109,6 +107,8 @@ import kotlinx.coroutines.launch
 fun ChannelsScreen(
     channels: List<ChannelEntity>,
     totalChannelCount: Int,
+    sources: List<PlaylistSourceEntity> = emptyList(),
+    curationCounts: CurationCounts = CurationCounts(),
     groups: List<String>,
     filterState: ChannelsFilterState,
     activeChannelId: Long?,
@@ -116,15 +116,19 @@ fun ChannelsScreen(
     playlistCounts: Map<Long, Int>,
     batchProgress: BatchTestProgress,
     onSearchChange: (String) -> Unit,
+    onSelectSource: (Long?) -> Unit = {},
     onSelectGroup: (String?) -> Unit,
     onSelectStatus: (ChannelStatus?) -> Unit,
+    onSelectCuration: (CurationStatus?) -> Unit = {},
+    onSetChannelCuration: (Long, CurationStatus) -> Unit = { _, _ -> },
     onToggleFavorites: () -> Unit,
     onToggleHideDangerous: () -> Unit,
+    onToggleSortByScore: () -> Unit,
     onClearFilters: () -> Unit,
     onPlayChannel: (ChannelEntity) -> Unit,
     onToggleFavorite: (ChannelEntity) -> Unit,
-    onAddChannelToPlaylist: (Long, ChannelEntity) -> Unit,
-    onCreatePlaylistAndAdd: (String, ChannelEntity) -> Unit,
+    onAddChannelToPlaylist: (Long, ChannelEntity, String?) -> Unit,
+    onCreatePlaylistAndAdd: (String, ChannelEntity, String?) -> Unit,
     onStartBatchTest: (concurrency: Int, timeoutSeconds: Int, onlyUnchecked: Boolean) -> Unit,
     onToggleBatchPause: () -> Unit,
     onCancelBatchTest: () -> Unit,
@@ -137,10 +141,24 @@ fun ChannelsScreen(
     val scope = rememberCoroutineScope()
     val showScrollToTop by remember { derivedStateOf { listState.firstVisibleItemIndex > 12 } }
 
+    var showSourceDialog by remember { mutableStateOf(false) }
     var showGroupDialog by remember { mutableStateOf(false) }
     var showBatchConfigDialog by remember { mutableStateOf(false) }
     var channelForPlaylistPicker by remember { mutableStateOf<ChannelEntity?>(null) }
     var channelForSecurityInspect by remember { mutableStateOf<ChannelEntity?>(null) }
+
+    if (showSourceDialog) {
+        SourcePickerDialog(
+            sources = sources,
+            selectedSourceId = filterState.selectedSourceId,
+            totalChannelCount = totalChannelCount,
+            onSelect = {
+                onSelectSource(it)
+                showSourceDialog = false
+            },
+            onDismiss = { showSourceDialog = false },
+        )
+    }
 
     if (showGroupDialog) {
         GroupPickerDialog(
@@ -170,8 +188,12 @@ fun ChannelsScreen(
             channel = ch,
             playlists = customPlaylists,
             playlistCounts = playlistCounts,
-            onSelectPlaylist = { playlistId -> onAddChannelToPlaylist(playlistId, ch) },
-            onCreateAndAdd = { name -> onCreatePlaylistAndAdd(name, ch) },
+            onSelectPlaylistWithDivision = { playlistId, division ->
+                onAddChannelToPlaylist(playlistId, ch, division)
+            },
+            onCreateAndAddWithDivision = { name, division ->
+                onCreatePlaylistAndAdd(name, ch, division)
+            },
             onDismiss = { channelForPlaylistPicker = null },
         )
     }
@@ -192,8 +214,8 @@ fun ChannelsScreen(
             Column(modifier = Modifier.fillMaxSize()) {
                 // Search & Batch Action Header
                 Column(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -222,18 +244,96 @@ fun ChannelsScreen(
                             enabled = !batchProgress.isRunning && channels.isNotEmpty(),
                             modifier = Modifier.height(52.dp).tvFocusRing().testTag("batch_test_open_button"),
                         ) {
-                            Icon(Icons.Filled.Speed, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Icon(AppIcons.Speed, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
                             Text("Testar")
                         }
                     }
 
-                    // Filter Chips Row
+                    // 3-State Separation Strip (Todos, Pendentes, Adicionados, Não funciona)
                     Row(
                         modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
+                        FilterChip(
+                            selected = filterState.selectedCuration == null,
+                            onClick = { onSelectCuration(null) },
+                            label = { Text("Todos (${curationCounts.total})") },
+                            modifier = Modifier.tvFocusRing().testTag("curation_filter_all"),
+                        )
+                        FilterChip(
+                            selected = filterState.selectedCuration == CurationStatus.PENDING,
+                            onClick = {
+                                onSelectCuration(
+                                    if (filterState.selectedCuration == CurationStatus.PENDING) null
+                                    else CurationStatus.PENDING
+                                )
+                            },
+                            label = { Text("Pendentes (${curationCounts.pending})") },
+                            leadingIcon = {
+                                Icon(AppIcons.HourglassEmpty, contentDescription = null, modifier = Modifier.size(16.dp))
+                            },
+                            modifier = Modifier.tvFocusRing().testTag("curation_filter_pending"),
+                        )
+                        FilterChip(
+                            selected = filterState.selectedCuration == CurationStatus.ADDED,
+                            onClick = {
+                                onSelectCuration(
+                                    if (filterState.selectedCuration == CurationStatus.ADDED) null
+                                    else CurationStatus.ADDED
+                                )
+                            },
+                            label = { Text("Adicionados (${curationCounts.added})") },
+                            leadingIcon = {
+                                Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(16.dp))
+                            },
+                            modifier = Modifier.tvFocusRing().testTag("curation_filter_added"),
+                        )
+                        FilterChip(
+                            selected = filterState.selectedCuration == CurationStatus.NOT_WORKING,
+                            onClick = {
+                                onSelectCuration(
+                                    if (filterState.selectedCuration == CurationStatus.NOT_WORKING) null
+                                    else CurationStatus.NOT_WORKING
+                                )
+                            },
+                            label = { Text("Não funciona (${curationCounts.notWorking})") },
+                            leadingIcon = {
+                                Icon(Icons.Filled.Close, contentDescription = null, modifier = Modifier.size(16.dp))
+                            },
+                            modifier = Modifier.tvFocusRing().testTag("curation_filter_not_working"),
+                        )
+                    }
+
+                    // Filter Chips Row (Saved Source, Groups, Favorites, Technical Status, Score)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (sources.isNotEmpty()) {
+                            val selectedSource = sources.firstOrNull { it.id == filterState.selectedSourceId }
+                            FilterChip(
+                                selected = selectedSource != null,
+                                onClick = { showSourceDialog = true },
+                                label = {
+                                    Text(
+                                        text = selectedSource?.name ?: "Playlist: Todas (${sources.size})",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(AppIcons.FeaturedPlayList, contentDescription = null, modifier = Modifier.size(16.dp))
+                                },
+                                trailingIcon = {
+                                    Icon(Icons.Filled.ArrowDropDown, contentDescription = null, modifier = Modifier.size(16.dp))
+                                },
+                                modifier = Modifier.tvFocusRing().testTag("source_filter_chip"),
+                            )
+                        }
+
                         FilterChip(
                             selected = filterState.selectedGroup != null,
                             onClick = { showGroupDialog = true },
@@ -245,7 +345,7 @@ fun ChannelsScreen(
                                 )
                             },
                             leadingIcon = {
-                                Icon(Icons.Filled.FilterList, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Icon(AppIcons.FilterList, contentDescription = null, modifier = Modifier.size(16.dp))
                             },
                             trailingIcon = {
                                 Icon(Icons.Filled.ArrowDropDown, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -283,11 +383,21 @@ fun ChannelsScreen(
                         }
 
                         FilterChip(
+                            selected = filterState.sortByScore,
+                            onClick = onToggleSortByScore,
+                            label = { Text("Por Score") },
+                            leadingIcon = {
+                                Icon(AppIcons.Speed, contentDescription = null, modifier = Modifier.size(16.dp))
+                            },
+                            modifier = Modifier.tvFocusRing().testTag("sort_by_score_chip"),
+                        )
+
+                        FilterChip(
                             selected = filterState.hideDangerous,
                             onClick = onToggleHideDangerous,
                             label = { Text("Ocultar riscos") },
                             leadingIcon = {
-                                Icon(Icons.Filled.Shield, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Icon(AppIcons.Shield, contentDescription = null, modifier = Modifier.size(16.dp))
                             },
                             modifier = Modifier.tvFocusRing(),
                         )
@@ -339,6 +449,7 @@ fun ChannelsScreen(
                             onClick = { onPlayChannel(channel) },
                             onToggleFavorite = { onToggleFavorite(channel) },
                             onAddToPlaylist = { channelForPlaylistPicker = channel },
+                            onSetCuration = { curation -> onSetChannelCuration(channel.id, curation) },
                             onInspectSecurity = { channelForSecurityInspect = channel },
                             onCopyUrl = {
                                 ClipboardHelper.copyText(context, "Link", channel.url)
@@ -372,7 +483,7 @@ fun ChannelsScreen(
                     contentColor = ObsidianBg,
                     modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp),
                 ) {
-                    Icon(Icons.Filled.ArrowUpward, contentDescription = "Voltar ao topo")
+                    Icon(AppIcons.ArrowUpward, contentDescription = "Voltar ao topo")
                 }
             }
         }
@@ -386,6 +497,7 @@ private fun ChannelListRow(
     onClick: () -> Unit,
     onToggleFavorite: () -> Unit,
     onAddToPlaylist: () -> Unit,
+    onSetCuration: (CurationStatus) -> Unit,
     onInspectSecurity: () -> Unit,
     onCopyUrl: () -> Unit,
     onCopyExtinf: () -> Unit,
@@ -404,60 +516,33 @@ private fun ChannelListRow(
                 .clickable(onClick = onClick)
                 .testTag("channel_row_${channel.id}"),
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            ChannelLogo(logoUrl = channel.logoUrl, name = channel.name, size = 46.dp)
-
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(
-                    text = channel.name,
-                    style = MaterialTheme.typography.titleSmall,
-                    color = if (isActive) ElectricCyan else TextPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = channel.groupTitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = TextSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    StatusPill(status = channel.status, latencyMs = channel.latencyMs)
-                    SecurityBadge(level = channel.securityLevel, onClick = onInspectSecurity)
-                }
-            }
+                ChannelLogo(logoUrl = channel.logoUrl, name = channel.name, size = 44.dp)
 
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(
-                    onClick = onToggleFavorite,
-                    modifier = Modifier.tvFocusRing(),
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    Icon(
-                        imageVector = if (channel.isFavorite) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
-                        contentDescription = if (channel.isFavorite) "Remover favorito" else "Favoritar",
-                        tint = if (channel.isFavorite) StatusOffline else TextSecondary,
+                    Text(
+                        text = channel.name,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = if (isActive) ElectricCyan else TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
-                }
-
-                IconButton(
-                    onClick = onAddToPlaylist,
-                    modifier = Modifier.tvFocusRing(),
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.PlaylistAdd,
-                        contentDescription = "Adicionar à playlist",
-                        tint = ElectricCyan,
+                    Text(
+                        text = channel.groupTitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
 
@@ -476,37 +561,146 @@ private fun ChannelListRow(
                         expanded = menuExpanded,
                         onDismissRequest = { menuExpanded = false },
                     ) {
-                        DropdownMenuItem(
-                            text = { Text("Reproduzir canal") },
-                            leadingIcon = { Icon(Icons.Filled.PlayArrow, contentDescription = null) },
-                            onClick = {
-                                menuExpanded = false
-                                onClick()
-                            },
+                            DropdownMenuItem(
+                                text = { Text("Reproduzir canal") },
+                                leadingIcon = { Icon(Icons.Filled.PlayArrow, contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onClick()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Catalogar: Adicionado") },
+                                leadingIcon = { Icon(Icons.Filled.Check, contentDescription = null, tint = StatusOnline) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onSetCuration(CurationStatus.ADDED)
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Catalogar: Pendente") },
+                                leadingIcon = { Icon(AppIcons.HourglassEmpty, contentDescription = null, tint = StatusUnverifiable) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onSetCuration(CurationStatus.PENDING)
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Catalogar: Não funciona") },
+                                leadingIcon = { Icon(Icons.Filled.Close, contentDescription = null, tint = StatusOffline) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onSetCuration(CurationStatus.NOT_WORKING)
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Copiar link") },
+                                leadingIcon = { Icon(AppIcons.ContentCopy, contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onCopyUrl()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Copiar bloco #EXTINF") },
+                                leadingIcon = { Icon(AppIcons.ContentCopy, contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onCopyExtinf()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Verificar segurança do link") },
+                                leadingIcon = { Icon(AppIcons.Shield, contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onInspectSecurity()
+                                },
+                            )
+                        }
+                    }
+                }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                ) {
+                    CurationBadge(curationStatus = channel.curationStatus)
+                    StatusPill(status = channel.status, latencyMs = channel.latencyMs)
+                    val resBadge = remember(channel.resolution) {
+                        com.example.domain.M3uDoctorAnalyzer.formatResolutionBadge(channel.resolution)
+                    }
+                    if (resBadge.isNotBlank()) {
+                        Surface(
+                            color = ElectricCyan.copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(999.dp),
+                        ) {
+                            Text(
+                                text = resBadge,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ElectricCyan,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                            )
+                        }
+                    }
+                    if (channel.score > 0.0) {
+                        Surface(
+                            color = StatusOnline.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(999.dp),
+                        ) {
+                            Text(
+                                text = "${channel.score.toInt()} pts",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = StatusOnline,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                            )
+                        }
+                    }
+                    SecurityBadge(level = channel.securityLevel, onClick = onInspectSecurity)
+                }
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = onAddToPlaylist,
+                        modifier = Modifier.tvFocusRing(),
+                    ) {
+                        Icon(
+                            imageVector = AppIcons.PlaylistAdd,
+                            contentDescription = "Adicionar à playlist",
+                            tint = ElectricCyan,
                         )
-                        DropdownMenuItem(
-                            text = { Text("Copiar link") },
-                            leadingIcon = { Icon(Icons.Filled.ContentCopy, contentDescription = null) },
-                            onClick = {
-                                menuExpanded = false
-                                onCopyUrl()
-                            },
+                    }
+
+                    IconButton(
+                        onClick = onToggleFavorite,
+                        modifier = Modifier.tvFocusRing(),
+                    ) {
+                        Icon(
+                            imageVector = if (channel.isFavorite) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
+                            contentDescription = if (channel.isFavorite) "Remover favorito" else "Favoritar",
+                            tint = if (channel.isFavorite) StatusOffline else TextSecondary,
                         )
-                        DropdownMenuItem(
-                            text = { Text("Copiar bloco #EXTINF") },
-                            leadingIcon = { Icon(Icons.Filled.ContentCopy, contentDescription = null) },
-                            onClick = {
-                                menuExpanded = false
-                                onCopyExtinf()
-                            },
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Verificar segurança do link") },
-                            leadingIcon = { Icon(Icons.Filled.Shield, contentDescription = null) },
-                            onClick = {
-                                menuExpanded = false
-                                onInspectSecurity()
-                            },
+                    }
+
+                    IconButton(
+                        onClick = {
+                            val next =
+                                if (channel.curationStatus == CurationStatus.NOT_WORKING) CurationStatus.PENDING
+                                else CurationStatus.NOT_WORKING
+                            onSetCuration(next)
+                        },
+                        modifier = Modifier.tvFocusRing().testTag("channel_not_working_btn_${channel.id}"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Close,
+                            contentDescription = if (channel.curationStatus == CurationStatus.NOT_WORKING) "Voltar para Pendente" else "Marcar Não funciona",
+                            tint = if (channel.curationStatus == CurationStatus.NOT_WORKING) StatusOffline else TextSecondary,
                         )
                     }
                 }
@@ -558,14 +752,14 @@ private fun BatchProgressCard(
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     IconButton(onClick = onTogglePause, modifier = Modifier.tvFocusRing()) {
                         Icon(
-                            imageVector = if (progress.isPaused) Icons.Filled.PlayArrow else Icons.Filled.Pause,
+                            imageVector = if (progress.isPaused) Icons.Filled.PlayArrow else AppIcons.Pause,
                             contentDescription = if (progress.isPaused) "Retomar" else "Pausar",
                             tint = ElectricCyan,
                         )
                     }
                     IconButton(onClick = onCancel, modifier = Modifier.tvFocusRing()) {
                         Icon(
-                            imageVector = Icons.Filled.Stop,
+                            imageVector = AppIcons.Stop,
                             contentDescription = "Cancelar teste",
                             tint = StatusOffline,
                         )
@@ -591,6 +785,65 @@ private fun BatchProgressCard(
             }
         }
     }
+}
+
+@Composable
+private fun SourcePickerDialog(
+    sources: List<PlaylistSourceEntity>,
+    selectedSourceId: Long?,
+    totalChannelCount: Int,
+    onSelect: (Long?) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Abrir playlist salva") },
+        text = {
+            LazyColumn(
+                modifier = Modifier.fillMaxWidth().heightIn(max = 320.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                item {
+                    Surface(
+                        color = if (selectedSourceId == null) ElectricCyan.copy(alpha = 0.16f) else SlateSurfaceVariant,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth().clickable { onSelect(null) },
+                    ) {
+                        Text(
+                            text = "Todas as playlists ($totalChannelCount canais)",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = if (selectedSourceId == null) ElectricCyan else TextPrimary,
+                            modifier = Modifier.padding(12.dp),
+                        )
+                    }
+                }
+                items(sources, key = { it.id }) { src ->
+                    val selected = selectedSourceId == src.id
+                    Surface(
+                        color = if (selected) ElectricCyan.copy(alpha = 0.16f) else SlateSurfaceVariant,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth().clickable { onSelect(src.id) },
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Text(
+                                text = src.name,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = if (selected) ElectricCyan else TextPrimary,
+                            )
+                            Text(
+                                text = "${src.channelCount} canais salvos",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextSecondary,
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Fechar") }
+        },
+    )
 }
 
 @Composable

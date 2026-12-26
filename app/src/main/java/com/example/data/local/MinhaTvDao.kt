@@ -7,6 +7,7 @@ import androidx.room.Query
 import androidx.room.Transaction
 import androidx.room.Update
 import com.example.data.model.ChannelStatus
+import com.example.data.model.CurationStatus
 import com.example.data.model.SecurityLevel
 import kotlinx.coroutines.flow.Flow
 
@@ -68,6 +69,9 @@ interface MinhaTvDao {
         }
     }
 
+    @Query("SELECT * FROM channels WHERE status = :status ORDER BY score DESC, latencyMs ASC")
+    suspend fun getChannelsByStatusSync(status: ChannelStatus = ChannelStatus.ONLINE): List<ChannelEntity>
+
     @Query(
         """
         UPDATE channels
@@ -76,6 +80,10 @@ interface MinhaTvDao {
             latencyMs = :latencyMs,
             securityLevel = :securityLevel,
             securitySummary = :securitySummary,
+            resolution = :resolution,
+            bandwidth = :bandwidth,
+            bestUrl = :bestUrl,
+            score = :score,
             updatedAt = :updatedAt
         WHERE id = :channelId
         """
@@ -87,6 +95,10 @@ interface MinhaTvDao {
         latencyMs: Long?,
         securityLevel: SecurityLevel,
         securitySummary: String,
+        resolution: String = "",
+        bandwidth: Long? = null,
+        bestUrl: String = "",
+        score: Double = 0.0,
         updatedAt: Long = System.currentTimeMillis(),
     )
 
@@ -94,6 +106,38 @@ interface MinhaTvDao {
     suspend fun setFavorite(
         channelId: Long,
         isFavorite: Boolean,
+        updatedAt: Long = System.currentTimeMillis(),
+    )
+
+    @Query("UPDATE channels SET curationStatus = :curationStatus, updatedAt = :updatedAt WHERE id = :channelId")
+    suspend fun updateCurationStatus(
+        channelId: Long,
+        curationStatus: CurationStatus,
+        updatedAt: Long = System.currentTimeMillis(),
+    )
+
+    @Query("UPDATE channels SET curationStatus = :curationStatus, updatedAt = :updatedAt WHERE id IN (:channelIds)")
+    suspend fun updateCurationStatusBatch(
+        channelIds: List<Long>,
+        curationStatus: CurationStatus,
+        updatedAt: Long = System.currentTimeMillis(),
+    )
+
+    @Query(
+        """
+        UPDATE channels
+        SET curationStatus = :curationStatus,
+            status = :status,
+            statusReason = :reason,
+            updatedAt = :updatedAt
+        WHERE id = :channelId
+        """
+    )
+    suspend fun updateCurationAndChannelStatus(
+        channelId: Long,
+        curationStatus: CurationStatus,
+        status: ChannelStatus,
+        reason: String,
         updatedAt: Long = System.currentTimeMillis(),
     )
 
@@ -174,7 +218,12 @@ interface MinhaTvDao {
             c.latencyMs AS latencyMs,
             c.securityLevel AS securityLevel,
             c.securitySummary AS securitySummary,
-            c.isFavorite AS isFavorite
+            c.isFavorite AS isFavorite,
+            c.normKey AS normKey,
+            c.resolution AS resolution,
+            c.bestUrl AS bestUrl,
+            c.score AS score,
+            c.curationStatus AS curationStatus
         FROM custom_playlist_entries e
         INNER JOIN channels c ON e.channelId = c.id
         WHERE e.playlistId = :playlistId
@@ -202,7 +251,12 @@ interface MinhaTvDao {
             c.latencyMs AS latencyMs,
             c.securityLevel AS securityLevel,
             c.securitySummary AS securitySummary,
-            c.isFavorite AS isFavorite
+            c.isFavorite AS isFavorite,
+            c.normKey AS normKey,
+            c.resolution AS resolution,
+            c.bestUrl AS bestUrl,
+            c.score AS score,
+            c.curationStatus AS curationStatus
         FROM custom_playlist_entries e
         INNER JOIN channels c ON e.channelId = c.id
         WHERE e.playlistId = :playlistId
@@ -222,6 +276,56 @@ interface MinhaTvDao {
 
     @Query("SELECT * FROM playlist_sources")
     suspend fun getAllSourcesSync(): List<PlaylistSourceEntity>
+
+    @Query("SELECT * FROM channels WHERE url = :url LIMIT 1")
+    suspend fun getChannelByUrl(url: String): ChannelEntity?
+
+    // VOD Sources & Items
+    @Query("SELECT * FROM vod_sources ORDER BY lastUpdatedAt DESC")
+    fun observeVodSources(): Flow<List<VodSourceEntity>>
+
+    @Query("SELECT * FROM vod_sources")
+    suspend fun getAllVodSourcesSync(): List<VodSourceEntity>
+
+    @Query("SELECT * FROM vod_sources WHERE id = :sourceId LIMIT 1")
+    suspend fun getVodSourceById(sourceId: Long): VodSourceEntity?
+
+    @Query("SELECT * FROM vod_sources WHERE autoUpdate = 1 AND sourceUrl IS NOT NULL")
+    suspend fun getAutoUpdateVodSources(): List<VodSourceEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertVodSource(source: VodSourceEntity): Long
+
+    @Update
+    suspend fun updateVodSource(source: VodSourceEntity)
+
+    @Query("DELETE FROM vod_sources WHERE id = :sourceId")
+    suspend fun deleteVodSourceById(sourceId: Long)
+
+    @Query("DELETE FROM vod_sources")
+    suspend fun deleteAllVodSources()
+
+    @Query("SELECT * FROM vod_items ORDER BY id DESC")
+    fun observeVodItems(): Flow<List<VodItemEntity>>
+
+    @Query("SELECT * FROM vod_items")
+    suspend fun getAllVodItemsSync(): List<VodItemEntity>
+
+    @Query("DELETE FROM vod_items WHERE sourceId = :sourceId")
+    suspend fun deleteVodItemsBySource(sourceId: Long)
+
+    @Query("DELETE FROM vod_items")
+    suspend fun deleteAllVodItems()
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertVodItemsBatch(items: List<VodItemEntity>)
+
+    @Transaction
+    suspend fun insertVodItemsChunked(items: List<VodItemEntity>) {
+        items.chunked(500).forEach { chunk ->
+            insertVodItemsBatch(chunk)
+        }
+    }
 }
 
 data class PlaylistCountRow(

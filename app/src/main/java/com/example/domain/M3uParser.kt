@@ -267,9 +267,17 @@ object M3uParser {
             append(channel.url)
         }
 
-    fun serializePlaylist(channels: List<ExportChannel>): String =
+    fun serializePlaylist(
+        channels: List<ExportChannel>,
+        epgUrl: String = "",
+    ): String =
         buildString {
-            appendLine("#EXTM3U")
+            val cleanEpg = epgUrl.trim()
+            if (cleanEpg.isNotBlank()) {
+                appendLine("""#EXTM3U url-tvg="${escapeAttr(cleanEpg)}"""")
+            } else {
+                appendLine("#EXTM3U")
+            }
             channels.forEach { ch ->
                 appendLine(formatExtinfBlock(ch))
             }

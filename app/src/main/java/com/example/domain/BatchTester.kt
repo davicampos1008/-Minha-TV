@@ -47,6 +47,10 @@ data class ChannelProbeResult(
     val latencyMs: Long?,
     val securityLevel: SecurityLevel,
     val securitySummary: String,
+    val resolution: String = "",
+    val bandwidth: Long? = null,
+    val bestUrl: String = "",
+    val score: Double = 0.0,
 )
 
 class BatchTester(
@@ -122,6 +126,10 @@ class BatchTester(
                                         latencyMs = result.latencyMs,
                                         securityLevel = result.securityLevel,
                                         securitySummary = result.securitySummary,
+                                        resolution = result.resolution,
+                                        bandwidth = result.bandwidth,
+                                        bestUrl = result.bestUrl,
+                                        score = result.score,
                                     )
 
                                     when (result.status) {
@@ -222,14 +230,18 @@ class BatchTester(
                 val contentType = response.header("Content-Type").orEmpty()
                 val finalUrl = response.request.url.toString()
 
-                // Read up to 2KB preview without downloading stream
-                val previewBytes = ByteArray(1024)
-                val readCount =
-                    response.body?.byteStream()?.use { stream ->
-                        stream.read(previewBytes)
-                    } ?: 0
+                // Read up to 4KB preview to validate real HLS/MPEG-TS streams without downloading the stream
+                val previewBytes = ByteArray(4096)
+                var totalRead = 0
+                response.body?.byteStream()?.use { stream ->
+                    while (totalRead < previewBytes.size) {
+                        val n = stream.read(previewBytes, totalRead, previewBytes.size - totalRead)
+                        if (n <= 0) break
+                        totalRead += n
+                    }
+                }
                 val previewText =
-                    if (readCount > 0) String(previewBytes, 0, readCount, Charsets.UTF_8) else ""
+                    if (totalRead > 0) String(previewBytes, 0, totalRead, Charsets.UTF_8) else ""
 
                 val httpSecurity =
                     LinkSecurityAnalyzer.analyzeHttpResponse(
@@ -252,25 +264,54 @@ class BatchTester(
 
                 when {
                     code in 200..299 -> {
-                        val isHtmlPage =
-                            contentType.contains("text/html", ignoreCase = true) &&
-                                !previewText.trimStart().startsWith("#EXTM3U", ignoreCase = true)
-                        if (isHtmlPage) {
-                            ChannelProbeResult(
-                                status = ChannelStatus.UNVERIFIABLE,
-                                reason = "Retornou HTML em vez de fluxo de mídia (HTTP $code).",
-                                latencyMs = latency,
-                                securityLevel = httpSecurity.level,
-                                securitySummary = httpSecurity.summary,
+                        val inspection =
+                            M3uDoctorAnalyzer.inspectStreamContent(
+                                bytes = previewBytes,
+                                readCount = totalRead,
+                                contentType = contentType,
+                                finalUrl = finalUrl,
                             )
-                        } else {
-                            ChannelProbeResult(
-                                status = ChannelStatus.ONLINE,
-                                reason = "HTTP $code • ${contentType.substringBefore(';').ifBlank { "Stream ativo" }}",
-                                latencyMs = latency,
-                                securityLevel = httpSecurity.level,
-                                securitySummary = httpSecurity.summary,
-                            )
+                        when {
+                            inspection.isHtmlPage -> {
+                                ChannelProbeResult(
+                                    status = ChannelStatus.UNVERIFIABLE,
+                                    reason = "Retornou HTML em vez de fluxo de mídia (HTTP $code).",
+                                    latencyMs = latency,
+                                    securityLevel = httpSecurity.level,
+                                    securitySummary = httpSecurity.summary,
+                                )
+                            }
+                            !inspection.isConfirmedStream -> {
+                                ChannelProbeResult(
+                                    status = ChannelStatus.UNVERIFIABLE,
+                                    reason = "HTTP $code mas resposta não parece stream HLS/TS (${inspection.streamKindLabel}).",
+                                    latencyMs = latency,
+                                    securityLevel = httpSecurity.level,
+                                    securitySummary = httpSecurity.summary,
+                                )
+                            }
+                            else -> {
+                                val score =
+                                    M3uDoctorAnalyzer.computeQualityScore(
+                                        latencyMs = latency,
+                                        resolution = inspection.resolution,
+                                        bandwidth = inspection.bandwidth,
+                                    )
+                                val resBadge =
+                                    M3uDoctorAnalyzer.formatResolutionBadge(inspection.resolution)
+                                        .ifBlank { inspection.streamKindLabel }
+                                ChannelProbeResult(
+                                    status = ChannelStatus.ONLINE,
+                                    reason = "HTTP $code • $resBadge • Score ${score.toInt()}",
+                                    latencyMs = latency,
+                                    securityLevel = httpSecurity.level,
+                                    securitySummary = httpSecurity.summary,
+                                    resolution = inspection.resolution,
+                                    bandwidth = inspection.bandwidth,
+                                    bestUrl = inspection.bestUrl,
+                                    score = score,
+                                )
+                            }
                         }
                     }
                     code == 401 || code == 403 || code == 429 -> {

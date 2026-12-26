@@ -1,4 +1,4 @@
-import { Channel, CustomPlaylist, PlaylistSource } from '../types';
+import { Channel, CustomPlaylist, PlaylistSource, VodItem, VodSource } from '../types';
 
 const DB_NAME = 'minha_tv_indexeddb';
 const DB_VERSION = 1;
@@ -8,6 +8,8 @@ export interface AppStorageSnapshot {
   sources: PlaylistSource[];
   channels: Channel[];
   playlists: CustomPlaylist[];
+  vodSources?: VodSource[];
+  vodItems?: VodItem[];
 }
 
 function openDb(): Promise<IDBDatabase> {
@@ -33,12 +35,18 @@ export async function loadSnapshot(): Promise<AppStorageSnapshot> {
       const req = store.get('snapshot');
       req.onsuccess = () => {
         const val = req.result as AppStorageSnapshot | undefined;
-        resolve(val || { sources: [], channels: [], playlists: [] });
+        resolve({
+          sources: val?.sources || [],
+          channels: val?.channels || [],
+          playlists: val?.playlists || [],
+          vodSources: val?.vodSources || [],
+          vodItems: val?.vodItems || [],
+        });
       };
       req.onerror = () => reject(req.error);
     });
   } catch {
-    return { sources: [], channels: [], playlists: [] };
+    return { sources: [], channels: [], playlists: [], vodSources: [], vodItems: [] };
   }
 }
 

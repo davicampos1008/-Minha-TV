@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build-apk:
-    name: Android APK (Atualizável por cima)
+    name: Android APK (Leve e Atualizável)
     runs-on: ubuntu-latest
 
     steps:
@@ -24,15 +24,15 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Accept Android SDK licenses
         shell: bash
         run: |
-          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
-          if [ -n "$SDK_ROOT" ] && [ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
-            yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          SDKMANAGER=$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1 || true)
+          if [ -n "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
           fi
 
       - name: Setup Gradle cache
@@ -69,38 +69,32 @@ jobs:
             echo "has_keystore=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Cache persistent debug keystore (fallback when release secrets are not set)
+      - name: Cache persistent release keystore (fallback when secrets are not set)
         if: steps.signing.outputs.has_keystore != 'true'
         uses: actions/cache@v4
         with:
-          path: debug.keystore
-          key: minhatv-debug-keystore-v1
+          path: my-upload-key.jks
+          key: minhatv-release-keystore-v1
 
-      - name: Ensure debug.keystore exists if release secrets are not configured
-        if: steps.signing.outputs.has_keystore != 'true'
-        shell: bash
-        run: |
-          if [ ! -f debug.keystore ]; then
-            if [ -s debug.keystore.base64 ]; then
-              tr -d '\r\n' < debug.keystore.base64 | base64 --decode > debug.keystore || rm -f debug.keystore
-            fi
-          fi
-          if [ ! -f debug.keystore ]; then
-            keytool -genkeypair -v \
-              -keystore debug.keystore \
-              -storepass android \
-              -alias androiddebugkey \
-              -keypass android \
-              -keyalg RSA -keysize 2048 -validity 10000 \
-              -dname "CN=MinhaTV,O=Personal,C=BR"
-          fi
-
-      - name: Decode release keystore from GitHub Secrets
-        if: steps.signing.outputs.has_keystore == 'true'
+      - name: Ensure release keystore exists
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          HAS_KEYSTORE: ${{ steps.signing.outputs.has_keystore }}
+        shell: bash
         run: |
-          echo "$KEYSTORE_B64" | base64 --decode > my-upload-key.jks
+          if [ "$HAS_KEYSTORE" = "true" ]; then
+            echo "$KEYSTORE_B64" | tr -d '\r\n' | base64 --decode > my-upload-key.jks
+          else
+            if [ ! -f my-upload-key.jks ]; then
+              keytool -genkeypair -noprompt \
+                -keystore my-upload-key.jks \
+                -storepass minhatv-ci-key \
+                -alias upload \
+                -keypass minhatv-ci-key \
+                -keyalg RSA -keysize 2048 -validity 10000 \
+                -dname "CN=MinhaTV,O=Personal,C=BR"
+            fi
+          fi
 
       - name: Prepare .env for Secrets Gradle Plugin
         env:
@@ -119,30 +113,27 @@ jobs:
         run: |
           "$GRADLE_CMD" :app:testDebugUnitTest --no-daemon
 
-      - name: Build signed Release APK
-        if: steps.signing.outputs.has_keystore == 'true'
+      - name: Build R8-optimized Release APK
         env:
           KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
-          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          SECRET_STORE_PASS: ${{ secrets.STORE_PASSWORD }}
+          SECRET_KEY_PASS: ${{ secrets.KEY_PASSWORD }}
+          HAS_KEYSTORE: ${{ steps.signing.outputs.has_keystore }}
           APP_VERSION_CODE: ${{ github.run_number }}
           APP_VERSION_NAME: 1.0.${{ github.run_number }}
         run: |
+          if [ "$HAS_KEYSTORE" = "true" ]; then
+            export STORE_PASSWORD="$SECRET_STORE_PASS"
+            export KEY_PASSWORD="$SECRET_KEY_PASS"
+          else
+            export STORE_PASSWORD="minhatv-ci-key"
+            export KEY_PASSWORD="minhatv-ci-key"
+          fi
           mkdir -p release-files
           "$GRADLE_CMD" :app:assembleRelease --no-daemon
           cp app/build/outputs/apk/release/app-release.apk release-files/MinhaTV-v1.0.${{ github.run_number }}.apk
           cp app/build/outputs/apk/release/app-release.apk release-files/MinhaTV-latest.apk
-
-      - name: Build consistently signed Debug APK
-        if: steps.signing.outputs.has_keystore != 'true'
-        env:
-          APP_VERSION_CODE: ${{ github.run_number }}
-          APP_VERSION_NAME: 1.0.${{ github.run_number }}
-        run: |
-          mkdir -p release-files
-          "$GRADLE_CMD" :app:assembleDebug --no-daemon
-          cp app/build/outputs/apk/debug/app-debug.apk release-files/MinhaTV-v1.0.${{ github.run_number }}.apk
-          cp app/build/outputs/apk/debug/app-debug.apk release-files/MinhaTV-latest.apk
+          ls -lh release-files/*.apk
 
       - name: Upload Android APK artifacts
         uses: actions/upload-artifact@v4
@@ -156,6 +147,6 @@ jobs:
           tag_name: android-v1.0.${{ github.run_number }}
           name: Minha TV Android v1.0.${{ github.run_number }}
           body: |
-            Atualização do **Minha TV (Android)** — versão `1.0.${{ github.run_number }}` (`versionCode: ${{ github.run_number }}`).
+            Atualização leve e otimizada do **Minha TV (Android)** — versão `1.0.${{ github.run_number }}` (`versionCode: ${{ github.run_number }}`).
             - Baixe `MinhaTV-latest.apk` e instale diretamente por cima da versão anterior sem precisar desinstalar.
           files: release-files/*.apk

@@ -10,12 +10,19 @@ import com.example.data.local.MinhaTvDatabase
 import com.example.data.local.PlaylistCountRow
 import com.example.data.local.PlaylistEntryWithChannel
 import com.example.data.local.PlaylistSourceEntity
+import com.example.data.local.VodItemEntity
+import com.example.data.local.VodSourceEntity
+import com.example.data.model.ChannelStatus
+import com.example.data.model.CurationStatus
 import com.example.data.model.ExportChannel
 import com.example.data.model.SecurityLevel
 import com.example.data.model.SecurityReport
 import com.example.domain.BackupManager
 import com.example.domain.LinkSecurityAnalyzer
+import com.example.domain.M3uDoctorAnalyzer
 import com.example.domain.M3uParser
+import com.example.domain.VodLinkKind
+import com.example.domain.VodRepositoryParser
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -51,6 +58,8 @@ class TvRepository(
     val totalChannelCount: Flow<Int> = dao.observeTotalChannelCount()
     val customPlaylists: Flow<List<CustomPlaylistEntity>> = dao.observeCustomPlaylists()
     val playlistCounts: Flow<List<PlaylistCountRow>> = dao.observePlaylistCounts()
+    val vodSources: Flow<List<VodSourceEntity>> = dao.observeVodSources()
+    val vodItems: Flow<List<VodItemEntity>> = dao.observeVodItems()
 
     fun observePlaylistEntries(playlistId: Long): Flow<List<PlaylistEntryWithChannel>> =
         dao.observePlaylistEntries(playlistId)
@@ -234,6 +243,7 @@ class TvRepository(
                     rawExtinf = ch.rawExtinf,
                     securityLevel = ch.securityReport.level,
                     securitySummary = ch.securityReport.summary,
+                    normKey = M3uDoctorAnalyzer.normalizeChannelKey(ch.name),
                     createdAt = now,
                     updatedAt = now,
                 )
@@ -304,6 +314,7 @@ class TvRepository(
                                 rawExtinf = parsedCh.rawExtinf,
                                 securityLevel = parsedCh.securityReport.level,
                                 securitySummary = parsedCh.securityReport.summary,
+                                normKey = M3uDoctorAnalyzer.normalizeChannelKey(parsedCh.name),
                                 updatedAt = now,
                             )
                     } else {
@@ -321,6 +332,7 @@ class TvRepository(
                                 rawExtinf = parsedCh.rawExtinf,
                                 securityLevel = parsedCh.securityReport.level,
                                 securitySummary = parsedCh.securityReport.summary,
+                                normKey = M3uDoctorAnalyzer.normalizeChannelKey(parsedCh.name),
                                 createdAt = now,
                                 updatedAt = now,
                             )
@@ -371,10 +383,16 @@ class TvRepository(
 
     suspend fun markChannelStatus(
         channelId: Long,
-        status: com.example.data.model.ChannelStatus,
+        status: ChannelStatus,
         reason: String,
     ) = withContext(Dispatchers.IO) {
         val current = dao.getAllChannelsSync().firstOrNull { it.id == channelId } ?: return@withContext
+        val score =
+            if (status == ChannelStatus.ONLINE && current.score <= 0.0) {
+                M3uDoctorAnalyzer.computeQualityScore(current.latencyMs, current.resolution, current.bandwidth)
+            } else {
+                current.score
+            }
         dao.updateChannelCheckResult(
             channelId = channelId,
             status = status,
@@ -382,21 +400,132 @@ class TvRepository(
             latencyMs = current.latencyMs,
             securityLevel = current.securityLevel,
             securitySummary = current.securitySummary,
+            resolution = current.resolution,
+            bandwidth = current.bandwidth,
+            bestUrl = current.bestUrl,
+            score = score,
         )
     }
 
+    suspend fun setChannelCurationStatus(
+        channelId: Long,
+        curationStatus: CurationStatus,
+    ) = withContext(Dispatchers.IO) {
+        when (curationStatus) {
+            CurationStatus.NOT_WORKING -> {
+                dao.updateCurationAndChannelStatus(
+                    channelId = channelId,
+                    curationStatus = CurationStatus.NOT_WORKING,
+                    status = ChannelStatus.OFFLINE,
+                    reason = "Catalogado: Não funciona",
+                )
+            }
+            CurationStatus.ADDED -> {
+                dao.updateCurationStatus(channelId, CurationStatus.ADDED)
+            }
+            CurationStatus.PENDING -> {
+                val current = dao.getAllChannelsSync().firstOrNull { it.id == channelId }
+                if (current != null && current.statusReason == "Catalogado: Não funciona") {
+                    dao.updateCurationAndChannelStatus(
+                        channelId = channelId,
+                        curationStatus = CurationStatus.PENDING,
+                        status = ChannelStatus.UNCHECKED,
+                        reason = "",
+                    )
+                } else {
+                    dao.updateCurationStatus(channelId, CurationStatus.PENDING)
+                }
+            }
+        }
+    }
+
     // Custom Playlists
-    suspend fun createCustomPlaylist(name: String): Long =
+    suspend fun createCustomPlaylist(
+        name: String,
+        initialDivisions: List<String> = emptyList(),
+    ): Long =
         withContext(Dispatchers.IO) {
             val cleanName = name.trim().ifBlank { "Minha Playlist" }
+            val cleanDivs =
+                initialDivisions
+                    .map { it.replace("|", " ").trim() }
+                    .filter { it.isNotBlank() }
+                    .distinct()
+                    .joinToString("|")
             val now = System.currentTimeMillis()
             dao.insertCustomPlaylist(
                 CustomPlaylistEntity(
                     name = cleanName,
+                    divisionsRaw = cleanDivs,
                     createdAt = now,
                     updatedAt = now,
                 )
             )
+        }
+
+    suspend fun addDivisionToPlaylist(playlistId: Long, divisionName: String): Boolean =
+        withContext(Dispatchers.IO) {
+            val clean = divisionName.replace("|", " ").trim()
+            if (clean.isBlank()) return@withContext false
+            val playlist = dao.getCustomPlaylistById(playlistId) ?: return@withContext false
+            val current = playlist.divisionsList()
+            if (current.any { it.equals(clean, ignoreCase = true) }) return@withContext false
+            val updatedRaw = (current + clean).joinToString("|")
+            dao.updateCustomPlaylist(
+                playlist.copy(
+                    divisionsRaw = updatedRaw,
+                    updatedAt = System.currentTimeMillis(),
+                )
+            )
+            true
+        }
+
+    suspend fun removeDivisionFromPlaylist(playlistId: Long, divisionName: String) =
+        withContext(Dispatchers.IO) {
+            val playlist = dao.getCustomPlaylistById(playlistId) ?: return@withContext
+            val updatedRaw =
+                playlist.divisionsList()
+                    .filterNot { it.equals(divisionName.trim(), ignoreCase = true) }
+                    .joinToString("|")
+            dao.updateCustomPlaylist(
+                playlist.copy(
+                    divisionsRaw = updatedRaw,
+                    updatedAt = System.currentTimeMillis(),
+                )
+            )
+        }
+
+    suspend fun moveEntryToDivision(playlistId: Long, entryId: Long, divisionName: String) =
+        withContext(Dispatchers.IO) {
+            val cleanDiv = divisionName.replace("|", " ").trim().ifBlank { "Sem grupo" }
+            val entries = dao.getPlaylistEntriesSync(playlistId)
+            val entry = entries.firstOrNull { it.entryId == entryId } ?: return@withContext
+            dao.updatePlaylistEntryDetails(
+                entryId = entryId,
+                customName = entry.customName,
+                customGroup = cleanDiv,
+                customLogoUrl = entry.customLogoUrl,
+            )
+            addDivisionToPlaylist(playlistId, cleanDiv)
+            touchPlaylistAndSync(playlistId)
+        }
+
+    suspend fun groupPlaylistEntriesByDivision(playlistId: Long) =
+        withContext(Dispatchers.IO) {
+            val playlist = dao.getCustomPlaylistById(playlistId) ?: return@withContext
+            val entries = dao.getPlaylistEntriesSync(playlistId)
+            if (entries.size <= 1) return@withContext
+            val divisionOrder = playlist.divisionsList().withIndex().associate { it.value.lowercase() to it.index }
+            val sortedIds =
+                entries.sortedWith(
+                    compareBy<PlaylistEntryWithChannel>(
+                        { divisionOrder[it.customGroup.trim().lowercase()] ?: Int.MAX_VALUE },
+                        { it.customGroup.lowercase() },
+                        { it.sortOrder },
+                    )
+                ).map { it.entryId }
+            dao.updateEntriesSortOrder(sortedIds)
+            touchPlaylistAndSync(playlistId)
         }
 
     suspend fun createPlaylistFromFavorites(name: String): Result<Pair<Long, Int>> =
@@ -419,8 +548,100 @@ class TvRepository(
                         )
                     }
                 dao.insertPlaylistEntries(entries)
+                if (favorites.isNotEmpty()) {
+                    dao.updateCurationStatusBatch(favorites.map { it.id }, CurationStatus.ADDED)
+                }
                 playlistId to entries.size
             }
+        }
+
+    suspend fun createCleanPlaylistFromBestChannels(
+        name: String,
+        minScore: Double = 0.0,
+    ): Result<Pair<Long, Int>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val online =
+                    dao.getChannelsByStatusSync(ChannelStatus.ONLINE)
+                        .filter { it.securityLevel != SecurityLevel.DANGEROUS }
+                        .filter { ch ->
+                            val effectiveScore =
+                                if (ch.score > 0.0) ch.score
+                                else M3uDoctorAnalyzer.computeQualityScore(ch.latencyMs, ch.resolution, ch.bandwidth)
+                            effectiveScore >= minScore
+                        }
+                if (online.isEmpty()) {
+                    error("Nenhum canal Online encontrado com esses critérios. Rode o teste em lote primeiro ou reduza o score mínimo.")
+                }
+
+                // Smart quality-aware deduplication by normalized key (fallback to lowercase URL)
+                val bestByNormKey = LinkedHashMap<String, ChannelEntity>()
+                online.forEach { ch ->
+                    val norm =
+                        ch.normKey.ifBlank { M3uDoctorAnalyzer.normalizeChannelKey(ch.name) }
+                            .ifBlank { ch.url.trim().lowercase() }
+                    val existing = bestByNormKey[norm]
+                    if (existing == null || isBetterChannel(ch, existing)) {
+                        bestByNormKey[norm] = ch
+                    }
+                }
+
+                val sorted =
+                    bestByNormKey.values.sortedWith(
+                        compareBy<ChannelEntity>(
+                            { it.groupTitle.ifBlank { "Sem grupo" }.lowercase() },
+                            { -effectiveChannelScore(it) },
+                            { it.latencyMs ?: Long.MAX_VALUE },
+                            { it.name.lowercase() },
+                        )
+                    )
+                val divisions = sorted.map { it.groupTitle.ifBlank { "Sem grupo" } }.distinct()
+                val playlistId =
+                    createCustomPlaylist(
+                        name = name.trim().ifBlank { "Lista Limpa (Melhores)" },
+                        initialDivisions = divisions,
+                    )
+                val entries =
+                    sorted.mapIndexed { idx, ch ->
+                        CustomPlaylistEntryEntity(
+                            playlistId = playlistId,
+                            channelId = ch.id,
+                            customName = ch.name,
+                            customGroup = ch.groupTitle.ifBlank { "Sem grupo" },
+                            customLogoUrl = ch.logoUrl,
+                            sortOrder = idx,
+                        )
+                    }
+                dao.insertPlaylistEntries(entries)
+                if (sorted.isNotEmpty()) {
+                    dao.updateCurationStatusBatch(sorted.map { it.id }, CurationStatus.ADDED)
+                }
+                playlistId to entries.size
+            }
+        }
+
+    private fun effectiveChannelScore(ch: ChannelEntity): Double =
+        if (ch.score > 0.0) ch.score
+        else M3uDoctorAnalyzer.computeQualityScore(ch.latencyMs, ch.resolution, ch.bandwidth)
+
+    private fun isBetterChannel(candidate: ChannelEntity, current: ChannelEntity): Boolean {
+        val cScore = effectiveChannelScore(candidate)
+        val oScore = effectiveChannelScore(current)
+        if (cScore != oScore) return cScore > oScore
+        if (candidate.isFavorite != current.isFavorite) return candidate.isFavorite
+        return (candidate.latencyMs ?: Long.MAX_VALUE) < (current.latencyMs ?: Long.MAX_VALUE)
+    }
+
+    suspend fun setPlaylistEpgUrl(playlistId: Long, epgUrl: String) =
+        withContext(Dispatchers.IO) {
+            val existing = dao.getCustomPlaylistById(playlistId) ?: return@withContext
+            dao.updateCustomPlaylist(
+                existing.copy(
+                    epgUrl = epgUrl.trim(),
+                    updatedAt = System.currentTimeMillis(),
+                )
+            )
+            autoSyncPlaylistFile(playlistId)
         }
 
     suspend fun renameCustomPlaylist(playlistId: Long, newName: String) =
@@ -436,21 +657,34 @@ class TvRepository(
             dao.deleteCustomPlaylistById(playlistId)
         }
 
-    suspend fun addChannelToPlaylist(playlistId: Long, channel: ChannelEntity): Boolean =
+    suspend fun addChannelToPlaylist(
+        playlistId: Long,
+        channel: ChannelEntity,
+        targetDivision: String? = null,
+    ): Boolean =
         withContext(Dispatchers.IO) {
             val alreadyExists = dao.countChannelInPlaylist(playlistId, channel.id) > 0
-            if (alreadyExists) return@withContext false
+            if (alreadyExists) {
+                dao.updateCurationStatus(channel.id, CurationStatus.ADDED)
+                return@withContext false
+            }
+            val cleanDiv = targetDivision?.replace("|", " ")?.trim()?.takeIf { it.isNotBlank() }
+            val groupToUse = cleanDiv ?: channel.groupTitle.ifBlank { "Sem grupo" }
+            if (cleanDiv != null) {
+                addDivisionToPlaylist(playlistId, cleanDiv)
+            }
             val nextOrder = dao.getMaxSortOrder(playlistId) + 1
             dao.insertPlaylistEntry(
                 CustomPlaylistEntryEntity(
                     playlistId = playlistId,
                     channelId = channel.id,
                     customName = channel.name,
-                    customGroup = channel.groupTitle,
+                    customGroup = groupToUse,
                     customLogoUrl = channel.logoUrl,
                     sortOrder = nextOrder,
                 )
             )
+            dao.updateCurationStatus(channel.id, CurationStatus.ADDED)
             touchPlaylistAndSync(playlistId)
             true
         }
@@ -486,11 +720,25 @@ class TvRepository(
     suspend fun removeDuplicatesFromPlaylist(playlistId: Long): Int =
         withContext(Dispatchers.IO) {
             val entries = dao.getPlaylistEntriesSync(playlistId)
+            if (entries.size <= 1) return@withContext 0
+
+            val ranked =
+                entries.sortedWith(
+                    compareByDescending<PlaylistEntryWithChannel> { it.status == ChannelStatus.ONLINE }
+                        .thenByDescending { it.score }
+                        .thenBy { it.latencyMs ?: Long.MAX_VALUE }
+                        .thenBy { it.sortOrder }
+                )
+
             val seenUrls = HashSet<String>()
+            val seenNormKeys = HashSet<String>()
             var removed = 0
-            entries.forEach { item ->
-                val key = item.url.trim().lowercase()
-                if (!seenUrls.add(key)) {
+            ranked.forEach { item ->
+                val urlKey = item.bestUrl.ifBlank { item.url }.trim().lowercase()
+                val rawNorm = item.normKey.ifBlank { M3uDoctorAnalyzer.normalizeChannelKey(item.customName) }
+                val duplicateUrl = !seenUrls.add(urlKey)
+                val duplicateNorm = rawNorm.isNotBlank() && !seenNormKeys.add(rawNorm)
+                if (duplicateUrl || duplicateNorm) {
                     dao.deletePlaylistEntryById(item.entryId)
                     removed++
                 }
@@ -503,12 +751,13 @@ class TvRepository(
 
     suspend fun buildPlaylistM3u(playlistId: Long): String =
         withContext(Dispatchers.IO) {
+            val playlist = dao.getCustomPlaylistById(playlistId)
             val entries = dao.getPlaylistEntriesSync(playlistId)
             val exportList =
                 entries.map {
                     ExportChannel(
                         name = it.customName,
-                        url = it.url,
+                        url = it.bestUrl.ifBlank { it.url },
                         logoUrl = it.customLogoUrl,
                         groupTitle = it.customGroup,
                         tvgId = it.tvgId,
@@ -516,7 +765,7 @@ class TvRepository(
                         referrer = it.referrer,
                     )
                 }
-            M3uParser.serializePlaylist(exportList)
+            M3uParser.serializePlaylist(exportList, epgUrl = playlist?.epgUrl.orEmpty())
         }
 
     suspend fun linkAutoSyncFile(playlistId: Long, uri: Uri): Result<Unit> =
@@ -578,6 +827,8 @@ class TvRepository(
                     channels = dao.getAllChannelsSync(),
                     customPlaylists = dao.getAllCustomPlaylists(),
                     customPlaylistEntries = dao.getAllCustomPlaylistEntriesSync(),
+                    vodSources = dao.getAllVodSourcesSync(),
+                    vodItems = dao.getAllVodItemsSync(),
                 )
             BackupManager.toJson(payload)
         }
@@ -589,6 +840,8 @@ class TvRepository(
 
                 dao.deleteAllChannels()
                 dao.deleteAllSources()
+                dao.deleteAllVodItems()
+                dao.deleteAllVodSources()
                 dao.getAllCustomPlaylists().forEach { dao.deleteCustomPlaylistById(it.id) }
 
                 val sourceIdMap = HashMap<Long, Long>()
@@ -626,7 +879,338 @@ class TvRepository(
                     }
                 dao.insertPlaylistEntries(restoredEntries)
 
-                "Backup restaurado: ${payload.channels.size} canais e ${payload.customPlaylists.size} listas."
+                val vodSourceIdMap = HashMap<Long, Long>()
+                payload.vodSources.forEach { vs ->
+                    val newId = dao.insertVodSource(vs.copy(id = 0))
+                    vodSourceIdMap[vs.id] = newId
+                }
+                val restoredVodItems =
+                    payload.vodItems.map { item ->
+                        item.copy(
+                            id = 0,
+                            sourceId = vodSourceIdMap[item.sourceId] ?: 0L,
+                        )
+                    }
+                dao.insertVodItemsChunked(restoredVodItems)
+
+                "Backup restaurado: ${payload.channels.size} canais, ${restoredVodItems.size} VODs e ${payload.customPlaylists.size} listas."
             }
         }
+
+    // VOD Repository Management
+    data class VodImportSummary(
+        val sourceName: String,
+        val importedCount: Int,
+        val directStreamCount: Int,
+        val blockedCount: Int,
+        val detectedFormat: String,
+    )
+
+    suspend fun importVodFromUrl(
+        rawUrl: String,
+        sourceName: String,
+        customCookie: String,
+        autoUpdate: Boolean,
+        skipDangerousLinks: Boolean,
+    ): Result<VodImportSummary> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val url = rawUrl.trim()
+                val staticSec = LinkSecurityAnalyzer.analyzeUrl(url)
+                if (staticSec.level == SecurityLevel.DANGEROUS) {
+                    error("URL bloqueada por segurança: ${staticSec.summary}")
+                }
+                val (rawContent, finalUrl) = fetchVodContent(url, customCookie.trim())
+                val parsed = VodRepositoryParser.parse(rawContent, baseUrl = finalUrl)
+                if (!parsed.isValid) {
+                    error(parsed.errorMessage ?: "Não foi possível ler o catálogo VOD desta URL.")
+                }
+
+                val filtered =
+                    if (skipDangerousLinks) {
+                        parsed.items.filter { it.securityReport.level != SecurityLevel.DANGEROUS }
+                    } else {
+                        parsed.items
+                    }
+                if (filtered.isEmpty()) {
+                    error("Todos os links encontrados foram bloqueados pela verificação de segurança.")
+                }
+
+                val resolvedName =
+                    sourceName.trim().ifBlank {
+                        runCatching { java.net.URI(url).host.orEmpty().removePrefix("www.") }
+                            .getOrDefault("Fonte VOD")
+                            .ifBlank { "Fonte VOD" }
+                    }
+                val now = System.currentTimeMillis()
+                val sourceId =
+                    dao.insertVodSource(
+                        VodSourceEntity(
+                            name = resolvedName,
+                            sourceUrl = url,
+                            customCookie = customCookie.trim(),
+                            detectedFormat = parsed.detectedFormat,
+                            autoUpdate = autoUpdate,
+                            lastUpdatedAt = now,
+                            itemCount = filtered.size,
+                        )
+                    )
+                val entities =
+                    filtered.map { item ->
+                        VodItemEntity(
+                            sourceId = sourceId,
+                            title = item.title,
+                            rawTitle = item.rawTitle,
+                            url = item.url,
+                            posterUrl = item.posterUrl,
+                            category = item.category,
+                            synopsis = item.synopsis,
+                            mediaType = item.mediaType,
+                            linkKind = item.linkKind,
+                            year = item.year,
+                            quality = item.quality,
+                            seasonEpisode = item.seasonEpisode,
+                            fileSize = item.fileSize,
+                            userAgent = item.userAgent,
+                            referrer = item.referrer,
+                            securityLevel = item.securityReport.level,
+                            securitySummary = item.securityReport.summary,
+                            createdAt = now,
+                        )
+                    }
+                dao.insertVodItemsChunked(entities)
+
+                VodImportSummary(
+                    sourceName = resolvedName,
+                    importedCount = entities.size,
+                    directStreamCount = entities.count { it.linkKind == VodLinkKind.DIRECT_STREAM },
+                    blockedCount = parsed.items.size - filtered.size,
+                    detectedFormat = parsed.detectedFormat,
+                )
+            }
+        }
+
+    suspend fun importVodFromText(
+        rawContent: String,
+        sourceName: String,
+        baseUrl: String,
+        skipDangerousLinks: Boolean,
+    ): Result<VodImportSummary> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val parsed = VodRepositoryParser.parse(rawContent, baseUrl = baseUrl.trim().ifBlank { null })
+                if (!parsed.isValid) {
+                    error(parsed.errorMessage ?: "Conteúdo VOD inválido.")
+                }
+                val filtered =
+                    if (skipDangerousLinks) {
+                        parsed.items.filter { it.securityReport.level != SecurityLevel.DANGEROUS }
+                    } else {
+                        parsed.items
+                    }
+                if (filtered.isEmpty()) {
+                    error("Todos os links encontrados foram bloqueados pela verificação de segurança.")
+                }
+
+                val resolvedName = sourceName.trim().ifBlank { "Catálogo VOD colado" }
+                val now = System.currentTimeMillis()
+                val sourceId =
+                    dao.insertVodSource(
+                        VodSourceEntity(
+                            name = resolvedName,
+                            sourceUrl = baseUrl.trim().ifBlank { null },
+                            detectedFormat = parsed.detectedFormat,
+                            autoUpdate = false,
+                            lastUpdatedAt = now,
+                            itemCount = filtered.size,
+                        )
+                    )
+                val entities =
+                    filtered.map { item ->
+                        VodItemEntity(
+                            sourceId = sourceId,
+                            title = item.title,
+                            rawTitle = item.rawTitle,
+                            url = item.url,
+                            posterUrl = item.posterUrl,
+                            category = item.category,
+                            synopsis = item.synopsis,
+                            mediaType = item.mediaType,
+                            linkKind = item.linkKind,
+                            year = item.year,
+                            quality = item.quality,
+                            seasonEpisode = item.seasonEpisode,
+                            fileSize = item.fileSize,
+                            userAgent = item.userAgent,
+                            referrer = item.referrer,
+                            securityLevel = item.securityReport.level,
+                            securitySummary = item.securityReport.summary,
+                            createdAt = now,
+                        )
+                    }
+                dao.insertVodItemsChunked(entities)
+
+                VodImportSummary(
+                    sourceName = resolvedName,
+                    importedCount = entities.size,
+                    directStreamCount = entities.count { it.linkKind == VodLinkKind.DIRECT_STREAM },
+                    blockedCount = parsed.items.size - filtered.size,
+                    detectedFormat = parsed.detectedFormat,
+                )
+            }
+        }
+
+    suspend fun refreshVodSource(sourceId: Long): Result<Int> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val source = dao.getVodSourceById(sourceId) ?: error("Fonte VOD não encontrada.")
+                val url = source.sourceUrl ?: error("Esta fonte VOD não possui URL para atualização.")
+                val (rawContent, finalUrl) = fetchVodContent(url, source.customCookie)
+                val parsed = VodRepositoryParser.parse(rawContent, baseUrl = finalUrl)
+                if (!parsed.isValid) {
+                    val err = parsed.errorMessage ?: "Conteúdo VOD inválido."
+                    dao.updateVodSource(source.copy(lastError = err))
+                    error(err)
+                }
+                val safe = parsed.items.filter { it.securityReport.level != SecurityLevel.DANGEROUS }
+                val now = System.currentTimeMillis()
+                dao.deleteVodItemsBySource(sourceId)
+                val entities =
+                    safe.map { item ->
+                        VodItemEntity(
+                            sourceId = sourceId,
+                            title = item.title,
+                            rawTitle = item.rawTitle,
+                            url = item.url,
+                            posterUrl = item.posterUrl,
+                            category = item.category,
+                            synopsis = item.synopsis,
+                            mediaType = item.mediaType,
+                            linkKind = item.linkKind,
+                            year = item.year,
+                            quality = item.quality,
+                            seasonEpisode = item.seasonEpisode,
+                            fileSize = item.fileSize,
+                            userAgent = item.userAgent,
+                            referrer = item.referrer,
+                            securityLevel = item.securityReport.level,
+                            securitySummary = item.securityReport.summary,
+                            createdAt = now,
+                        )
+                    }
+                dao.insertVodItemsChunked(entities)
+                dao.updateVodSource(
+                    source.copy(
+                        detectedFormat = parsed.detectedFormat,
+                        lastUpdatedAt = now,
+                        lastError = null,
+                        itemCount = entities.size,
+                    )
+                )
+                entities.size
+            }
+        }
+
+    suspend fun deleteVodSource(sourceId: Long) =
+        withContext(Dispatchers.IO) {
+            dao.deleteVodItemsBySource(sourceId)
+            dao.deleteVodSourceById(sourceId)
+        }
+
+    suspend fun ensureChannelForVod(vod: VodItemEntity): ChannelEntity =
+        withContext(Dispatchers.IO) {
+            dao.getChannelByUrl(vod.url)?.let { return@withContext it }
+            val now = System.currentTimeMillis()
+            val extinf =
+                M3uParser.formatExtinfBlock(
+                    ExportChannel(
+                        name = vod.title,
+                        url = vod.url,
+                        logoUrl = vod.posterUrl,
+                        groupTitle = vod.category.ifBlank { vod.mediaType.label },
+                        tvgId = "",
+                        userAgent = vod.userAgent,
+                        referrer = vod.referrer,
+                    )
+                )
+            val entity =
+                ChannelEntity(
+                    sourceId = 0L,
+                    name = vod.title,
+                    url = vod.url,
+                    logoUrl = vod.posterUrl,
+                    groupTitle = vod.category.ifBlank { vod.mediaType.label },
+                    tvgId = "",
+                    userAgent = vod.userAgent,
+                    referrer = vod.referrer,
+                    rawExtinf = extinf,
+                    securityLevel = vod.securityLevel,
+                    securitySummary = vod.securitySummary,
+                    normKey = M3uDoctorAnalyzer.normalizeChannelKey(vod.title),
+                    createdAt = now,
+                    updatedAt = now,
+                )
+            val insertedIds = dao.insertChannelsBatch(listOf(entity))
+            entity.copy(id = insertedIds.first())
+        }
+
+    suspend fun addVodItemsToPlaylist(
+        playlistId: Long,
+        vods: List<VodItemEntity>,
+        targetDivision: String? = null,
+    ): Int =
+        withContext(Dispatchers.IO) {
+            var added = 0
+            vods.forEach { vod ->
+                val ch = ensureChannelForVod(vod)
+                if (addChannelToPlaylist(playlistId, ch, targetDivision)) {
+                    added++
+                }
+            }
+            added
+        }
+
+    fun serializeVodItemsToM3u(vods: List<VodItemEntity>): String =
+        M3uParser.serializePlaylist(
+            vods.map { v ->
+                ExportChannel(
+                    name = v.title,
+                    url = v.url,
+                    logoUrl = v.posterUrl,
+                    groupTitle = v.category.ifBlank { v.mediaType.label },
+                    tvgId = "",
+                    userAgent = v.userAgent,
+                    referrer = v.referrer,
+                )
+            }
+        )
+
+    private suspend fun fetchVodContent(url: String, customCookie: String): Pair<String, String> {
+        val fetchClient =
+            httpClient.newBuilder()
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(25, TimeUnit.SECONDS)
+                .followRedirects(true)
+                .build()
+        val builder =
+            Request.Builder()
+                .url(url)
+                .header(
+                    "User-Agent",
+                    "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Mobile Safari/537.36",
+                )
+                .header("Accept", "application/rss+xml, application/atom+xml, application/json, text/html, */*")
+                .get()
+        if (customCookie.isNotBlank()) {
+            builder.header("Cookie", customCookie)
+        }
+        return fetchClient.newCall(builder.build()).execute().use { response ->
+            if (!response.isSuccessful) {
+                error("Erro HTTP ${response.code} ao ler o link VOD.")
+            }
+            val finalUrl = response.request.url.toString()
+            val body = response.body?.string().orEmpty()
+            body to finalUrl
+        }
+    }
 }

@@ -15,11 +15,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.width
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.CloudDownload
-import androidx.compose.material.icons.filled.FeaturedPlayList
-import androidx.compose.material.icons.filled.LiveTv
-import androidx.compose.material.icons.filled.Movie
+import com.example.ui.icons.AppIcons
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -28,9 +24,11 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -45,6 +43,7 @@ import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -54,6 +53,7 @@ import com.example.ui.screens.CatalogScreen
 import com.example.ui.screens.ChannelsScreen
 import com.example.ui.screens.ImportScreen
 import com.example.ui.screens.PlaylistsScreen
+import com.example.ui.screens.VodScreen
 import com.example.ui.state.AppTab
 import com.example.ui.state.CatalogUiState
 import com.example.ui.state.MinhaTvViewModel
@@ -61,6 +61,8 @@ import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.SlateSurface
 import com.example.ui.theme.TextPrimary
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -75,6 +77,7 @@ fun MinhaTvApp(
 
     val filteredChannels by viewModel.filteredChannels.collectAsStateWithLifecycle()
     val totalChannelCount by viewModel.totalChannelCount.collectAsStateWithLifecycle()
+    val curationCounts by viewModel.curationCounts.collectAsStateWithLifecycle()
     val groups by viewModel.groups.collectAsStateWithLifecycle()
     val filterState by viewModel.filterState.collectAsStateWithLifecycle()
     val activeChannel by viewModel.activeChannel.collectAsStateWithLifecycle()
@@ -91,10 +94,25 @@ fun MinhaTvApp(
     val localServerStatus by viewModel.localServerStatus.collectAsStateWithLifecycle()
     val catalogState by viewModel.catalogState.collectAsStateWithLifecycle()
 
+    val vodSources by viewModel.vodSources.collectAsStateWithLifecycle()
+    val allVodItems by viewModel.allVodItems.collectAsStateWithLifecycle()
+    val filteredVodItems by viewModel.filteredVodItems.collectAsStateWithLifecycle()
+    val vodCategories by viewModel.vodCategories.collectAsStateWithLifecycle()
+    val vodFilterState by viewModel.vodFilterState.collectAsStateWithLifecycle()
+    val selectedVodIds by viewModel.selectedVodIds.collectAsStateWithLifecycle()
+    val isImportingVod by viewModel.isImportingVod.collectAsStateWithLifecycle()
+    val refreshingVodSourceId by viewModel.refreshingVodSourceId.collectAsStateWithLifecycle()
+    val lastVodImportSummary by viewModel.lastVodImportSummary.collectAsStateWithLifecycle()
+
     val snackbarHostState = remember { SnackbarHostState() }
     LaunchedEffect(Unit) {
+        var activeSnackbarJob: Job? = null
         viewModel.snackbarMessages.collect { message ->
-            snackbarHostState.showSnackbar(message)
+            activeSnackbarJob?.cancel()
+            snackbarHostState.currentSnackbarData?.dismiss()
+            activeSnackbarJob = launch {
+                snackbarHostState.showSnackbar(message)
+            }
         }
     }
 
@@ -118,6 +136,10 @@ fun MinhaTvApp(
                 }
                 Key.A -> {
                     viewModel.confirmWorkingAndAdd()
+                    true
+                }
+                Key.X -> {
+                    viewModel.markNotWorkingAndNext()
                     true
                 }
                 Key.P -> {
@@ -175,6 +197,7 @@ fun MinhaTvApp(
                 showKeyboardLegend = false,
                 onSelectTargetPlaylist = viewModel::selectTargetCurationPlaylist,
                 onConfirmWorkingAndAdd = viewModel::confirmWorkingAndAdd,
+                onMarkNotWorkingAndNext = viewModel::markNotWorkingAndNext,
                 onSkip = viewModel::skipCurrentChannel,
                 onNext = viewModel::playNextChannel,
                 onToggleFavorite = viewModel::toggleFavorite,
@@ -198,7 +221,23 @@ fun MinhaTvApp(
         Scaffold(
             containerColor = ObsidianBg,
             contentWindowInsets = WindowInsets.safeDrawing,
-            snackbarHost = { SnackbarHost(snackbarHostState) },
+            snackbarHost = {
+                SnackbarHost(snackbarHostState) { data ->
+                    Snackbar(
+                        modifier = Modifier.padding(12.dp),
+                        action = {
+                            TextButton(
+                                onClick = { data.dismiss() },
+                                modifier = Modifier.testTag("snackbar_dismiss_button"),
+                            ) {
+                                Text("OK", color = ElectricCyan)
+                            }
+                        },
+                    ) {
+                        Text(data.visuals.message)
+                    }
+                }
+            },
             topBar = {
                 if (!isWideLayout && !(isPlayerExpandedOnPhone && activeChannel != null)) {
                     TopAppBar(
@@ -235,12 +274,19 @@ fun MinhaTvApp(
                                 selected = selectedTab == tab,
                                 onClick = {
                                     viewModel.selectTab(tab)
-                                    if (isPlayerExpandedOnPhone && tab != AppTab.CHANNELS) {
+                                    if (isPlayerExpandedOnPhone && tab != AppTab.CHANNELS && tab != AppTab.VOD) {
                                         viewModel.closePhonePlayer()
                                     }
                                 },
                                 icon = { Icon(icon, contentDescription = tab.label) },
-                                label = { Text(tab.label) },
+                                label = {
+                                    Text(
+                                        text = tab.label,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                },
                                 modifier = Modifier.tvFocusRing().testTag("nav_${tab.name.lowercase()}"),
                             )
                         }
@@ -270,7 +316,14 @@ fun MinhaTvApp(
                                 selected = selectedTab == tab,
                                 onClick = { viewModel.selectTab(tab) },
                                 icon = { Icon(tabIcon(tab), contentDescription = tab.label) },
-                                label = { Text(tab.label) },
+                                label = {
+                                    Text(
+                                        text = tab.label,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                },
                                 modifier = Modifier.tvFocusRing().testTag("rail_${tab.name.lowercase()}"),
                             )
                         }
@@ -289,6 +342,7 @@ fun MinhaTvApp(
                             lastImportSummary = lastImportSummary,
                             filteredChannels = filteredChannels,
                             totalChannelCount = totalChannelCount,
+                            curationCounts = curationCounts,
                             groups = groups,
                             filterState = filterState,
                             activeChannelId = activeChannel?.id,
@@ -299,6 +353,15 @@ fun MinhaTvApp(
                             batchProgress = batchProgress,
                             localServerStatus = localServerStatus,
                             catalogState = catalogState,
+                            vodSources = vodSources,
+                            vodItems = filteredVodItems,
+                            totalVodCount = allVodItems.size,
+                            vodCategories = vodCategories,
+                            vodFilterState = vodFilterState,
+                            selectedVodIds = selectedVodIds,
+                            isImportingVod = isImportingVod,
+                            refreshingVodSourceId = refreshingVodSourceId,
+                            lastVodImportSummary = lastVodImportSummary,
                             expandPlayerOnPhone = false,
                         )
                     }
@@ -320,6 +383,7 @@ fun MinhaTvApp(
                             showKeyboardLegend = true,
                             onSelectTargetPlaylist = viewModel::selectTargetCurationPlaylist,
                             onConfirmWorkingAndAdd = viewModel::confirmWorkingAndAdd,
+                            onMarkNotWorkingAndNext = viewModel::markNotWorkingAndNext,
                             onSkip = viewModel::skipCurrentChannel,
                             onNext = viewModel::playNextChannel,
                             onToggleFavorite = viewModel::toggleFavorite,
@@ -344,6 +408,7 @@ fun MinhaTvApp(
                             showKeyboardLegend = false,
                             onSelectTargetPlaylist = viewModel::selectTargetCurationPlaylist,
                             onConfirmWorkingAndAdd = viewModel::confirmWorkingAndAdd,
+                            onMarkNotWorkingAndNext = viewModel::markNotWorkingAndNext,
                             onSkip = viewModel::skipCurrentChannel,
                             onNext = viewModel::playNextChannel,
                             onToggleFavorite = viewModel::toggleFavorite,
@@ -365,6 +430,7 @@ fun MinhaTvApp(
                             lastImportSummary = lastImportSummary,
                             filteredChannels = filteredChannels,
                             totalChannelCount = totalChannelCount,
+                            curationCounts = curationCounts,
                             groups = groups,
                             filterState = filterState,
                             activeChannelId = activeChannel?.id,
@@ -375,6 +441,15 @@ fun MinhaTvApp(
                             batchProgress = batchProgress,
                             localServerStatus = localServerStatus,
                             catalogState = catalogState,
+                            vodSources = vodSources,
+                            vodItems = filteredVodItems,
+                            totalVodCount = allVodItems.size,
+                            vodCategories = vodCategories,
+                            vodFilterState = vodFilterState,
+                            selectedVodIds = selectedVodIds,
+                            isImportingVod = isImportingVod,
+                            refreshingVodSourceId = refreshingVodSourceId,
+                            lastVodImportSummary = lastVodImportSummary,
                             expandPlayerOnPhone = true,
                         )
                     }
@@ -386,10 +461,11 @@ fun MinhaTvApp(
 
 private fun tabIcon(tab: AppTab) =
     when (tab) {
-        AppTab.IMPORT -> Icons.Filled.CloudDownload
-        AppTab.CHANNELS -> Icons.Filled.LiveTv
-        AppTab.CATALOG -> Icons.Filled.Movie
-        AppTab.PLAYLISTS -> Icons.Filled.FeaturedPlayList
+        AppTab.IMPORT -> AppIcons.CloudDownload
+        AppTab.CHANNELS -> AppIcons.LiveTv
+        AppTab.VOD -> AppIcons.VideoLibrary
+        AppTab.CATALOG -> AppIcons.Movie
+        AppTab.PLAYLISTS -> AppIcons.FeaturedPlayList
     }
 
 @Composable
@@ -402,6 +478,7 @@ private fun TabContent(
     lastImportSummary: com.example.data.repository.ImportSummary?,
     filteredChannels: List<com.example.data.local.ChannelEntity>,
     totalChannelCount: Int,
+    curationCounts: com.example.ui.state.CurationCounts,
     groups: List<String>,
     filterState: com.example.ui.state.ChannelsFilterState,
     activeChannelId: Long?,
@@ -412,6 +489,15 @@ private fun TabContent(
     batchProgress: com.example.domain.BatchTestProgress,
     localServerStatus: com.example.domain.LocalServerStatus,
     catalogState: CatalogUiState,
+    vodSources: List<com.example.data.local.VodSourceEntity>,
+    vodItems: List<com.example.data.local.VodItemEntity>,
+    totalVodCount: Int,
+    vodCategories: List<String>,
+    vodFilterState: com.example.ui.state.VodFilterState,
+    selectedVodIds: Set<Long>,
+    isImportingVod: Boolean,
+    refreshingVodSourceId: Long?,
+    lastVodImportSummary: com.example.data.repository.TvRepository.VodImportSummary?,
     expandPlayerOnPhone: Boolean,
 ) {
     when (selectedTab) {
@@ -427,12 +513,15 @@ private fun TabContent(
                 onRefreshSource = viewModel::refreshSource,
                 onToggleAutoUpdate = viewModel::toggleSourceAutoUpdate,
                 onDeleteSource = viewModel::deleteSource,
+                onOpenSource = viewModel::openSourceForCuration,
             )
 
         AppTab.CHANNELS ->
             ChannelsScreen(
                 channels = filteredChannels,
                 totalChannelCount = totalChannelCount,
+                sources = sources,
+                curationCounts = curationCounts,
                 groups = groups,
                 filterState = filterState,
                 activeChannelId = activeChannelId,
@@ -440,10 +529,14 @@ private fun TabContent(
                 playlistCounts = playlistCounts,
                 batchProgress = batchProgress,
                 onSearchChange = viewModel::updateSearchQuery,
+                onSelectSource = viewModel::selectSourceFilter,
                 onSelectGroup = viewModel::selectGroupFilter,
                 onSelectStatus = viewModel::selectStatusFilter,
+                onSelectCuration = viewModel::selectCurationFilter,
+                onSetChannelCuration = viewModel::setChannelCuration,
                 onToggleFavorites = viewModel::toggleFavoritesFilter,
                 onToggleHideDangerous = viewModel::toggleHideDangerousFilter,
+                onToggleSortByScore = viewModel::toggleSortByScore,
                 onClearFilters = viewModel::clearAllFilters,
                 onPlayChannel = { ch -> viewModel.playChannel(ch, expandOnPhone = expandPlayerOnPhone) },
                 onToggleFavorite = viewModel::toggleFavorite,
@@ -453,6 +546,40 @@ private fun TabContent(
                 onToggleBatchPause = viewModel::toggleBatchPause,
                 onCancelBatchTest = viewModel::cancelBatchTest,
                 onGoToImport = { viewModel.selectTab(AppTab.IMPORT) },
+                onToast = viewModel::emitToast,
+            )
+
+        AppTab.VOD ->
+            VodScreen(
+                vodSources = vodSources,
+                vodItems = vodItems,
+                totalVodCount = totalVodCount,
+                categories = vodCategories,
+                filterState = vodFilterState,
+                selectedIds = selectedVodIds,
+                isImporting = isImportingVod,
+                refreshingSourceId = refreshingVodSourceId,
+                lastImportSummary = lastVodImportSummary,
+                customPlaylists = customPlaylists,
+                playlistCounts = playlistCounts,
+                onImportVodUrl = viewModel::importVodFromUrl,
+                onImportVodText = viewModel::importVodFromText,
+                onRefreshVodSource = viewModel::refreshVodSource,
+                onDeleteVodSource = viewModel::deleteVodSource,
+                onSearchChange = viewModel::updateVodSearchQuery,
+                onSelectMediaType = viewModel::selectVodMediaType,
+                onToggleOnlyDirect = viewModel::toggleVodOnlyDirect,
+                onSelectCategory = viewModel::selectVodCategory,
+                onClearFilters = viewModel::clearVodFilters,
+                onToggleSelectVod = viewModel::toggleVodSelection,
+                onSelectAllVisible = viewModel::selectAllVisibleVods,
+                onClearSelection = viewModel::clearVodSelection,
+                onPlayVod = { vod -> viewModel.playVodItem(vod, expandOnPhone = expandPlayerOnPhone) },
+                onAddVodToPlaylist = viewModel::addSingleVodToPlaylist,
+                onCreatePlaylistAndAddSingleVod = viewModel::createPlaylistAndAddSingleVod,
+                onAddSelectedToPlaylist = viewModel::addSelectedVodsToPlaylist,
+                onCreatePlaylistWithSelected = viewModel::createPlaylistAndAddSelectedVods,
+                onExportSelectedM3u = viewModel::exportSelectedVodsM3uToUri,
                 onToast = viewModel::emitToast,
             )
 
@@ -485,8 +612,14 @@ private fun TabContent(
                 onSelectPlaylist = viewModel::selectCustomPlaylist,
                 onCreatePlaylist = viewModel::createPlaylist,
                 onCreateFromFavorites = viewModel::createPlaylistFromFavorites,
+                onCreateCleanPlaylist = viewModel::createCleanPlaylistFromBest,
+                onSetPlaylistEpgUrl = viewModel::setPlaylistEpgUrl,
                 onRenamePlaylist = viewModel::renamePlaylist,
                 onDeletePlaylist = viewModel::deletePlaylist,
+                onAddDivision = viewModel::addDivisionToPlaylist,
+                onRemoveDivision = viewModel::removeDivisionFromPlaylist,
+                onMoveEntryToDivision = viewModel::moveEntryToDivision,
+                onGroupByDivision = viewModel::groupPlaylistByDivision,
                 onPlayEntry = { entry ->
                     val ch = filteredChannels.firstOrNull { it.id == entry.channelId }
                     if (ch != null) {
@@ -527,6 +660,7 @@ private fun TabContent(
                 onRestoreBackupJson = viewModel::restoreBackupFromUri,
                 onToggleLocalServer = viewModel::toggleLocalServer,
                 onToggleLanServer = viewModel::setLocalServerAllowLan,
+                onSetChannelCuration = viewModel::setChannelCuration,
                 onToast = viewModel::emitToast,
             )
     }

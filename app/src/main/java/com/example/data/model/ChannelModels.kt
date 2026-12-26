@@ -7,6 +7,12 @@ enum class ChannelStatus(val label: String) {
     UNVERIFIABLE("Não verificável"),
 }
 
+enum class CurationStatus(val label: String) {
+    PENDING("Pendente"),
+    ADDED("Adicionado"),
+    NOT_WORKING("Não funciona"),
+}
+
 enum class SecurityLevel(val label: String) {
     SAFE("Seguro"),
     WARNING("Atenção"),

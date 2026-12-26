@@ -1,5 +1,8 @@
 export type ChannelStatus = 'UNCHECKED' | 'ONLINE' | 'OFFLINE' | 'UNVERIFIABLE';
+export type CurationStatus = 'PENDING' | 'ADDED' | 'NOT_WORKING';
 export type SecurityLevel = 'SAFE' | 'WARNING' | 'DANGEROUS';
+export type VodMediaType = 'MOVIE' | 'SERIES' | 'OTHER';
+export type VodLinkKind = 'DIRECT_STREAM' | 'EXTERNAL_LINK';
 
 export interface SecurityReport {
   level: SecurityLevel;
@@ -32,10 +35,47 @@ export interface Channel {
   rawExtinf: string;
   status: ChannelStatus;
   statusReason: string;
+  curationStatus?: CurationStatus;
   latencyMs?: number;
   securityLevel: SecurityLevel;
   securitySummary: string;
   isFavorite: boolean;
+  normKey?: string;
+  resolution?: string;
+  bandwidth?: number;
+  bestUrl?: string;
+  score?: number;
+}
+
+export interface VodSource {
+  id: string;
+  name: string;
+  sourceUrl?: string;
+  detectedFormat: string;
+  lastUpdatedAt: number;
+  lastError?: string;
+  itemCount: number;
+}
+
+export interface VodItem {
+  id: string;
+  sourceId: string;
+  title: string;
+  rawTitle: string;
+  url: string;
+  posterUrl: string;
+  category: string;
+  synopsis: string;
+  mediaType: VodMediaType;
+  linkKind: VodLinkKind;
+  year: string;
+  quality: string;
+  seasonEpisode: string;
+  fileSize: string;
+  userAgent: string;
+  referrer: string;
+  securityLevel: SecurityLevel;
+  securitySummary: string;
 }
 
 export interface CustomPlaylistEntry {
@@ -49,6 +89,8 @@ export interface CustomPlaylistEntry {
 export interface CustomPlaylist {
   id: string;
   name: string;
+  divisions?: string[];
+  epgUrl?: string;
   entries: CustomPlaylistEntry[];
   updatedAt: number;
 }
@@ -64,4 +106,4 @@ export interface BatchTestProgress {
   currentChannelName: string;
 }
 
-export type AppTab = 'import' | 'channels' | 'playlists';
+export type AppTab = 'import' | 'channels' | 'vod' | 'playlists';

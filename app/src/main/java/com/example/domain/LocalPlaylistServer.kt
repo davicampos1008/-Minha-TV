@@ -105,13 +105,14 @@ class LocalPlaylistServer(
                 path.startsWith("/lista/") && path.endsWith(".m3u") -> {
                     val idStr = path.removePrefix("/lista/").removeSuffix(".m3u")
                     val playlistId = idStr.toLongOrNull()
-                    if (playlistId != null && dao.getCustomPlaylistById(playlistId) != null) {
+                    val playlist = if (playlistId != null) dao.getCustomPlaylistById(playlistId) else null
+                    if (playlistId != null && playlist != null) {
                         val entries = dao.getPlaylistEntriesSync(playlistId)
                         val exportList =
                             entries.map {
                                 ExportChannel(
                                     name = it.customName,
-                                    url = it.url,
+                                    url = it.bestUrl.ifBlank { it.url },
                                     logoUrl = it.customLogoUrl,
                                     groupTitle = it.customGroup,
                                     tvgId = it.tvgId,
@@ -119,7 +120,7 @@ class LocalPlaylistServer(
                                     referrer = it.referrer,
                                 )
                             }
-                        responseBody = M3uParser.serializePlaylist(exportList)
+                        responseBody = M3uParser.serializePlaylist(exportList, epgUrl = playlist.epgUrl)
                         contentType = "audio/x-mpegurl; charset=utf-8"
                     } else {
                         statusLine = "404 Not Found"

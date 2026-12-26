@@ -4,7 +4,10 @@ import com.example.data.local.ChannelEntity
 import com.example.data.local.CustomPlaylistEntity
 import com.example.data.local.CustomPlaylistEntryEntity
 import com.example.data.local.PlaylistSourceEntity
+import com.example.data.local.VodItemEntity
+import com.example.data.local.VodSourceEntity
 import com.example.data.model.ChannelStatus
+import com.example.data.model.CurationStatus
 import com.example.data.model.SecurityLevel
 import org.json.JSONArray
 import org.json.JSONObject
@@ -14,6 +17,8 @@ data class BackupPayload(
     val channels: List<ChannelEntity>,
     val customPlaylists: List<CustomPlaylistEntity>,
     val customPlaylistEntries: List<CustomPlaylistEntryEntity>,
+    val vodSources: List<VodSourceEntity> = emptyList(),
+    val vodItems: List<VodItemEntity> = emptyList(),
 )
 
 object BackupManager {
@@ -62,6 +67,12 @@ object BackupManager {
                     put("securityLevel", c.securityLevel.name)
                     put("securitySummary", c.securitySummary)
                     put("isFavorite", c.isFavorite)
+                    put("normKey", c.normKey)
+                    put("resolution", c.resolution)
+                    put("bandwidth", c.bandwidth ?: JSONObject.NULL)
+                    put("bestUrl", c.bestUrl)
+                    put("score", c.score)
+                    put("curationStatus", c.curationStatus.name)
                 }
             )
         }
@@ -73,6 +84,8 @@ object BackupManager {
                 JSONObject().apply {
                     put("id", p.id)
                     put("name", p.name)
+                    put("divisionsRaw", p.divisionsRaw)
+                    put("epgUrl", p.epgUrl)
                     put("createdAt", p.createdAt)
                     put("updatedAt", p.updatedAt)
                 }
@@ -95,13 +108,56 @@ object BackupManager {
         }
         root.put("customPlaylistEntries", entriesArr)
 
+        val vodSourcesArr = JSONArray()
+        payload.vodSources.forEach { vs ->
+            vodSourcesArr.put(
+                JSONObject().apply {
+                    put("id", vs.id)
+                    put("name", vs.name)
+                    put("sourceUrl", vs.sourceUrl ?: JSONObject.NULL)
+                    put("detectedFormat", vs.detectedFormat)
+                    put("autoUpdate", vs.autoUpdate)
+                    put("lastUpdatedAt", vs.lastUpdatedAt)
+                    put("itemCount", vs.itemCount)
+                }
+            )
+        }
+        root.put("vodSources", vodSourcesArr)
+
+        val vodItemsArr = JSONArray()
+        payload.vodItems.forEach { v ->
+            vodItemsArr.put(
+                JSONObject().apply {
+                    put("id", v.id)
+                    put("sourceId", v.sourceId)
+                    put("title", v.title)
+                    put("rawTitle", v.rawTitle)
+                    put("url", v.url)
+                    put("posterUrl", v.posterUrl)
+                    put("category", v.category)
+                    put("synopsis", v.synopsis)
+                    put("mediaType", v.mediaType.name)
+                    put("linkKind", v.linkKind.name)
+                    put("year", v.year)
+                    put("quality", v.quality)
+                    put("seasonEpisode", v.seasonEpisode)
+                    put("fileSize", v.fileSize)
+                    put("userAgent", v.userAgent)
+                    put("referrer", v.referrer)
+                    put("securityLevel", v.securityLevel.name)
+                    put("securitySummary", v.securitySummary)
+                }
+            )
+        }
+        root.put("vodItems", vodItemsArr)
+
         return root.toString(2)
     }
 
     fun fromJson(rawJson: String): Result<BackupPayload> =
         runCatching {
             val root = JSONObject(rawJson)
-            if (!root.has("channels") && !root.has("customPlaylists")) {
+            if (!root.has("channels") && !root.has("customPlaylists") && !root.has("vodItems")) {
                 error("Arquivo JSON inválido: não contém dados do Minha TV.")
             }
 
@@ -145,6 +201,14 @@ object BackupManager {
                         securityLevel = runCatching { SecurityLevel.valueOf(secName) }.getOrDefault(SecurityLevel.SAFE),
                         securitySummary = o.optString("securitySummary", ""),
                         isFavorite = o.optBoolean("isFavorite", false),
+                        normKey = o.optString("normKey", "").ifBlank { M3uDoctorAnalyzer.normalizeChannelKey(o.optString("name", "")) },
+                        resolution = o.optString("resolution", ""),
+                        bandwidth = if (o.isNull("bandwidth")) null else o.optLong("bandwidth"),
+                        bestUrl = o.optString("bestUrl", ""),
+                        score = o.optDouble("score", 0.0),
+                        curationStatus = runCatching {
+                            CurationStatus.valueOf(o.optString("curationStatus", CurationStatus.PENDING.name))
+                        }.getOrDefault(CurationStatus.PENDING),
                     )
             }
 
@@ -156,6 +220,8 @@ object BackupManager {
                     CustomPlaylistEntity(
                         id = o.optLong("id", 0L),
                         name = o.optString("name", "Minha Lista"),
+                        divisionsRaw = o.optString("divisionsRaw", ""),
+                        epgUrl = o.optString("epgUrl", ""),
                         createdAt = o.optLong("createdAt", System.currentTimeMillis()),
                         updatedAt = o.optLong("updatedAt", System.currentTimeMillis()),
                     )
@@ -176,11 +242,56 @@ object BackupManager {
                     )
             }
 
+            val vodSources = mutableListOf<VodSourceEntity>()
+            val vodSourcesArr = root.optJSONArray("vodSources") ?: JSONArray()
+            for (i in 0 until vodSourcesArr.length()) {
+                val o = vodSourcesArr.getJSONObject(i)
+                vodSources +=
+                    VodSourceEntity(
+                        id = o.optLong("id", 0L),
+                        name = o.optString("name", "Fonte VOD"),
+                        sourceUrl = if (o.isNull("sourceUrl")) null else o.optString("sourceUrl"),
+                        detectedFormat = o.optString("detectedFormat", ""),
+                        autoUpdate = o.optBoolean("autoUpdate", false),
+                        lastUpdatedAt = o.optLong("lastUpdatedAt", System.currentTimeMillis()),
+                        itemCount = o.optInt("itemCount", 0),
+                    )
+            }
+
+            val vodItems = mutableListOf<VodItemEntity>()
+            val vodItemsArr = root.optJSONArray("vodItems") ?: JSONArray()
+            for (i in 0 until vodItemsArr.length()) {
+                val o = vodItemsArr.getJSONObject(i)
+                vodItems +=
+                    VodItemEntity(
+                        id = o.optLong("id", 0L),
+                        sourceId = o.optLong("sourceId", 0L),
+                        title = o.optString("title", "Título VOD"),
+                        rawTitle = o.optString("rawTitle", ""),
+                        url = o.getString("url"),
+                        posterUrl = o.optString("posterUrl", ""),
+                        category = o.optString("category", ""),
+                        synopsis = o.optString("synopsis", ""),
+                        mediaType = runCatching { VodMediaType.valueOf(o.optString("mediaType")) }.getOrDefault(VodMediaType.OTHER),
+                        linkKind = runCatching { VodLinkKind.valueOf(o.optString("linkKind")) }.getOrDefault(VodLinkKind.EXTERNAL_LINK),
+                        year = o.optString("year", ""),
+                        quality = o.optString("quality", ""),
+                        seasonEpisode = o.optString("seasonEpisode", ""),
+                        fileSize = o.optString("fileSize", ""),
+                        userAgent = o.optString("userAgent", ""),
+                        referrer = o.optString("referrer", ""),
+                        securityLevel = runCatching { SecurityLevel.valueOf(o.optString("securityLevel")) }.getOrDefault(SecurityLevel.SAFE),
+                        securitySummary = o.optString("securitySummary", ""),
+                    )
+            }
+
             BackupPayload(
                 sources = sources,
                 channels = channels,
                 customPlaylists = playlists,
                 customPlaylistEntries = entries,
+                vodSources = vodSources,
+                vodItems = vodItems,
             )
         }
 }

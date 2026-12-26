@@ -20,23 +20,13 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.VolumeOff
-import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.ErrorOutline
-import androidx.compose.material.icons.filled.FastForward
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
-import androidx.compose.material.icons.filled.Fullscreen
-import androidx.compose.material.icons.filled.FullscreenExit
-import androidx.compose.material.icons.filled.Keyboard
-import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.SkipNext
-import androidx.compose.material.icons.filled.Tv
+import com.example.ui.icons.AppIcons
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -100,6 +90,7 @@ fun PlayerPanel(
     showKeyboardLegend: Boolean,
     onSelectTargetPlaylist: (Long) -> Unit,
     onConfirmWorkingAndAdd: () -> Unit,
+    onMarkNotWorkingAndNext: () -> Unit = {},
     onSkip: () -> Unit,
     onNext: () -> Unit,
     onToggleFavorite: (ChannelEntity) -> Unit,
@@ -151,7 +142,7 @@ fun PlayerPanel(
                         modifier = Modifier.padding(24.dp),
                     ) {
                         Icon(
-                            imageVector = Icons.Filled.Tv,
+                            imageVector = AppIcons.Tv,
                             contentDescription = null,
                             tint = ElectricCyan.copy(alpha = 0.7f),
                             modifier = Modifier.size(48.dp),
@@ -224,7 +215,7 @@ fun PlayerPanel(
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 Icon(
-                                    imageVector = Icons.Filled.ErrorOutline,
+                                    imageVector = AppIcons.ErrorOutline,
                                     contentDescription = null,
                                     tint = if (diag.isProtocolOrCorsNote) StatusUnverifiable else StatusOffline,
                                     modifier = Modifier.size(34.dp),
@@ -276,6 +267,7 @@ fun PlayerPanel(
                                 modifier = Modifier.weight(1f),
                             ) {
                                 StatusPill(status = channel.status, latencyMs = channel.latencyMs)
+                                CurationBadge(curationStatus = channel.curationStatus)
                                 SecurityBadge(
                                     level = channel.securityLevel,
                                     onClick = { showSecurityModal = true },
@@ -288,7 +280,7 @@ fun PlayerPanel(
                                 ) {
                                     Icon(
                                         imageVector =
-                                            if (isFullscreen) Icons.Filled.FullscreenExit else Icons.Filled.Fullscreen,
+                                            if (isFullscreen) AppIcons.FullscreenExit else AppIcons.Fullscreen,
                                         contentDescription = if (isFullscreen) "Sair da tela cheia" else "Tela cheia",
                                         tint = TextPrimary,
                                     )
@@ -350,7 +342,7 @@ fun PlayerPanel(
                         modifier = Modifier.tvFocusRing().testTag("player_play_pause_button"),
                     ) {
                         Icon(
-                            imageVector = if (playerUiState.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                            imageVector = if (playerUiState.isPlaying) AppIcons.Pause else Icons.Filled.PlayArrow,
                             contentDescription = if (playerUiState.isPlaying) "Pausar" else "Reproduzir",
                             tint = ElectricCyan,
                         )
@@ -361,8 +353,8 @@ fun PlayerPanel(
                     ) {
                         Icon(
                             imageVector =
-                                if (playerUiState.isMuted) Icons.AutoMirrored.Filled.VolumeOff
-                                else Icons.AutoMirrored.Filled.VolumeUp,
+                                if (playerUiState.isMuted) AppIcons.VolumeOff
+                                else AppIcons.VolumeUp,
                             contentDescription = if (playerUiState.isMuted) "Ativar som" else "Mudo",
                             tint = TextPrimary,
                         )
@@ -430,7 +422,7 @@ fun PlayerPanel(
                             },
                             modifier = Modifier.tvFocusRing().testTag("player_copy_link_button"),
                         ) {
-                            Icon(Icons.Filled.ContentCopy, contentDescription = "Copiar link", tint = TextSecondary)
+                            Icon(AppIcons.ContentCopy, contentDescription = "Copiar link", tint = TextSecondary)
                         }
                         TextButton(
                             onClick = {
@@ -456,61 +448,94 @@ fun PlayerPanel(
                     }
                 }
 
-                // Big Curation Buttons: "Funciona, adicionar", "Pular", "Próximo"
-                Row(
+                // Curation Separation Dock: "Funciona, adicionar", "Não funciona", "Pular", "Próximo"
+                Column(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Button(
-                        onClick = onConfirmWorkingAndAdd,
-                        colors =
-                            ButtonDefaults.buttonColors(
-                                containerColor = StatusOnline,
-                                contentColor = ObsidianBg,
-                            ),
-                        modifier =
-                            Modifier
-                                .weight(1.45f)
-                                .height(54.dp)
-                                .tvFocusRing()
-                                .testTag("curation_approve_button"),
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(20.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = "Funciona, adicionar",
-                            style = MaterialTheme.typography.labelLarge,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        Button(
+                            onClick = onConfirmWorkingAndAdd,
+                            colors =
+                                ButtonDefaults.buttonColors(
+                                    containerColor = StatusOnline,
+                                    contentColor = ObsidianBg,
+                                ),
+                            modifier =
+                                Modifier
+                                    .weight(1.15f)
+                                    .height(50.dp)
+                                    .tvFocusRing()
+                                    .testTag("curation_approve_button"),
+                        ) {
+                            Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "Funciona, adicionar",
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+
+                        OutlinedButton(
+                            onClick = onMarkNotWorkingAndNext,
+                            colors =
+                                ButtonDefaults.outlinedButtonColors(
+                                    contentColor = StatusOffline,
+                                ),
+                            modifier =
+                                Modifier
+                                    .weight(0.95f)
+                                    .height(50.dp)
+                                    .tvFocusRing()
+                                    .testTag("curation_not_working_button"),
+                        ) {
+                            Icon(Icons.Filled.Close, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = "Não funciona",
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
 
-                    OutlinedButton(
-                        onClick = onSkip,
-                        modifier =
-                            Modifier
-                                .weight(0.85f)
-                                .height(54.dp)
-                                .tvFocusRing()
-                                .testTag("curation_skip_button"),
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Icon(Icons.Filled.FastForward, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Pular", maxLines = 1)
-                    }
+                        OutlinedButton(
+                            onClick = onSkip,
+                            modifier =
+                                Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .tvFocusRing()
+                                    .testTag("curation_skip_button"),
+                        ) {
+                            Icon(AppIcons.FastForward, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Pular (Pendente)", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
 
-                    FilledTonalButton(
-                        onClick = onNext,
-                        modifier =
-                            Modifier
-                                .weight(0.95f)
-                                .height(54.dp)
-                                .tvFocusRing()
-                                .testTag("curation_next_button"),
-                    ) {
-                        Icon(Icons.Filled.SkipNext, contentDescription = null, modifier = Modifier.size(20.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Próximo", maxLines = 1)
+                        FilledTonalButton(
+                            onClick = onNext,
+                            modifier =
+                                Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .tvFocusRing()
+                                    .testTag("curation_next_button"),
+                        ) {
+                            Icon(AppIcons.SkipNext, contentDescription = null, modifier = Modifier.size(20.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Próximo", maxLines = 1)
+                        }
                     }
                 }
             }
@@ -526,9 +551,9 @@ fun PlayerPanel(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Icon(Icons.Filled.Keyboard, contentDescription = null, tint = ElectricCyan, modifier = Modifier.size(18.dp))
+                        Icon(AppIcons.Keyboard, contentDescription = null, tint = ElectricCyan, modifier = Modifier.size(18.dp))
                         Text(
-                            text = "Atalhos: Espaço Pausa • A Funciona/Add • P Pular • N Próximo • F Tela cheia • L Favoritar • M Mudo",
+                            text = "Atalhos: Espaço Pausa • A Funciona/Add • X Não funciona • P Pular • N Próximo • F Tela cheia • L Favoritar • M Mudo",
                             style = MonoTextStyle,
                             color = TextSecondary,
                         )

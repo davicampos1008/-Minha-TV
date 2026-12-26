@@ -24,12 +24,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.LiveTv
-import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Star
-import androidx.compose.material.icons.filled.Tv
-import androidx.compose.material.icons.filled.Whatshot
+import com.example.ui.icons.AppIcons
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -144,8 +141,8 @@ fun CatalogScreen(
                     icon = {
                         val icon =
                             when (tab) {
-                                CatalogSection.TRENDING_MOVIES -> Icons.Filled.Whatshot
-                                CatalogSection.POPULAR_TV -> Icons.Filled.Tv
+                                CatalogSection.TRENDING_MOVIES -> AppIcons.Whatshot
+                                CatalogSection.POPULAR_TV -> AppIcons.Tv
                                 CatalogSection.SEARCH -> Icons.Filled.Search
                             }
                         Icon(icon, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -290,7 +287,7 @@ private fun TmdbCard(
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
-                    imageVector = if (item.mediaType == TmdbMediaType.MOVIE) Icons.Filled.Movie else Icons.Filled.Tv,
+                    imageVector = if (item.mediaType == TmdbMediaType.MOVIE) AppIcons.Movie else AppIcons.Tv,
                     contentDescription = null,
                     tint = ElectricCyan.copy(alpha = 0.45f),
                     modifier = Modifier.size(36.dp),
@@ -437,7 +434,7 @@ private fun TmdbDetailDialog(
         },
         confirmButton = {
             Button(onClick = onSearchInMyChannels) {
-                Icon(Icons.Filled.LiveTv, contentDescription = null, modifier = Modifier.size(18.dp))
+                Icon(AppIcons.LiveTv, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))
                 Text("Buscar nos meus canais")
             }

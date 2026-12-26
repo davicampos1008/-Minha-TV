@@ -7,6 +7,7 @@ import android.content.Intent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,19 +18,20 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Error
-import androidx.compose.material.icons.filled.HelpOutline
-import androidx.compose.material.icons.filled.HourglassEmpty
-import androidx.compose.material.icons.filled.PlaylistAdd
-import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Warning
+import com.example.ui.icons.AppIcons
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -59,6 +61,7 @@ import coil.compose.AsyncImage
 import com.example.data.local.ChannelEntity
 import com.example.data.local.CustomPlaylistEntity
 import com.example.data.model.ChannelStatus
+import com.example.data.model.CurationStatus
 import com.example.data.model.SecurityLevel
 import com.example.domain.LinkSecurityAnalyzer
 import com.example.ui.theme.CardElevated
@@ -149,14 +152,56 @@ fun StatusPill(
                     Icons.Filled.CheckCircle,
                     if (latencyMs != null) "Online • ${latencyMs}ms" else "Online",
                 )
-            ChannelStatus.OFFLINE -> Triple(StatusOffline, Icons.Filled.Error, "Offline")
+            ChannelStatus.OFFLINE -> Triple(StatusOffline, AppIcons.Error, "Offline")
             ChannelStatus.UNVERIFIABLE ->
-                Triple(StatusUnverifiable, Icons.Filled.HelpOutline, "Não verificável")
-            ChannelStatus.UNCHECKED -> Triple(StatusUnchecked, Icons.Filled.HourglassEmpty, "Não testado")
+                Triple(StatusUnverifiable, AppIcons.HelpOutline, "Não verificável")
+            ChannelStatus.UNCHECKED -> Triple(StatusUnchecked, AppIcons.HourglassEmpty, "Não testado")
         }
 
     Surface(
         modifier = modifier,
+        color = color.copy(alpha = 0.14f),
+        shape = RoundedCornerShape(999.dp),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = color,
+                modifier = Modifier.size(12.dp),
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = color,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+@Composable
+fun CurationBadge(
+    curationStatus: CurationStatus,
+    onClick: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    val (color, icon, label) =
+        when (curationStatus) {
+            CurationStatus.ADDED -> Triple(StatusOnline, Icons.Filled.Check, "Adicionado")
+            CurationStatus.PENDING -> Triple(StatusUnverifiable, AppIcons.HourglassEmpty, "Pendente")
+            CurationStatus.NOT_WORKING -> Triple(StatusOffline, Icons.Filled.Close, "Não funciona")
+        }
+
+    Surface(
+        modifier =
+            modifier.then(
+                if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier
+            ),
         color = color.copy(alpha = 0.14f),
         shape = RoundedCornerShape(999.dp),
     ) {
@@ -189,9 +234,9 @@ fun SecurityBadge(
 ) {
     val (color, icon, text) =
         when (level) {
-            SecurityLevel.SAFE -> Triple(SecuritySafe, Icons.Filled.Shield, "Seguro")
+            SecurityLevel.SAFE -> Triple(SecuritySafe, AppIcons.Shield, "Seguro")
             SecurityLevel.WARNING -> Triple(SecurityWarning, Icons.Filled.Warning, "Atenção")
-            SecurityLevel.DANGEROUS -> Triple(SecurityDanger, Icons.Filled.Error, "Risco")
+            SecurityLevel.DANGEROUS -> Triple(SecurityDanger, AppIcons.Error, "Risco")
         }
 
     Surface(
@@ -287,11 +332,41 @@ fun AddToPlaylistDialog(
     channel: ChannelEntity,
     playlists: List<CustomPlaylistEntity>,
     playlistCounts: Map<Long, Int>,
-    onSelectPlaylist: (Long) -> Unit,
-    onCreateAndAdd: (String) -> Unit,
+    onSelectPlaylist: (Long) -> Unit = {},
+    onCreateAndAdd: (String) -> Unit = {},
+    onSelectPlaylistWithDivision: ((Long, String?) -> Unit)? = null,
+    onCreateAndAddWithDivision: ((String, String?) -> Unit)? = null,
+    onDismiss: () -> Unit,
+) {
+    PlaylistPickerDialog(
+        channelName = channel.name,
+        playlists = playlists,
+        playlistCounts = playlistCounts,
+        onSelectPlaylist = onSelectPlaylist,
+        onCreateAndAdd = onCreateAndAdd,
+        onSelectPlaylistWithDivision = onSelectPlaylistWithDivision,
+        onCreateAndAddWithDivision = onCreateAndAddWithDivision,
+        onDismiss = onDismiss,
+    )
+}
+
+@Composable
+fun PlaylistPickerDialog(
+    channelName: String,
+    playlists: List<CustomPlaylistEntity>,
+    playlistCounts: Map<Long, Int>,
+    onSelectPlaylist: (Long) -> Unit = {},
+    onCreateAndAdd: (String) -> Unit = {},
+    onSelectPlaylistWithDivision: ((Long, String?) -> Unit)? = null,
+    onCreateAndAddWithDivision: ((String, String?) -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     var newListName by remember { mutableStateOf("") }
+    var targetDivision by remember { mutableStateOf("") }
+    val allKnownDivisions =
+        remember(playlists) {
+            playlists.flatMap { it.divisionsList() }.distinct()
+        }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -300,31 +375,70 @@ fun AddToPlaylistDialog(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Icon(Icons.Filled.PlaylistAdd, contentDescription = null, tint = ElectricCyan)
+                Icon(AppIcons.PlaylistAdd, contentDescription = null, tint = ElectricCyan)
                 Text("Adicionar à playlist", maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 Text(
-                    text = channel.name,
+                    text = channelName,
                     style = MaterialTheme.typography.bodyMedium,
                     color = TextSecondary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
 
+                OutlinedTextField(
+                    value = targetDivision,
+                    onValueChange = { targetDivision = it },
+                    label = { Text("Divisão / Categoria (group-title)") },
+                    placeholder = { Text("Opcional — vazio usa o grupo original") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                if (allKnownDivisions.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        FilterChip(
+                            selected = targetDivision.isBlank(),
+                            onClick = { targetDivision = "" },
+                            label = { Text("Original") },
+                        )
+                        allKnownDivisions.forEach { div ->
+                            FilterChip(
+                                selected = targetDivision.equals(div, ignoreCase = true),
+                                onClick = { targetDivision = div },
+                                label = { Text(div) },
+                            )
+                        }
+                    }
+                }
+
+                val chosenDiv = targetDivision.trim().takeIf { it.isNotBlank() }
+
                 if (playlists.isNotEmpty()) {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         playlists.forEach { playlist ->
                             val count = playlistCounts[playlist.id] ?: 0
+                            val divs = playlist.divisionsList()
                             Surface(
                                 modifier =
                                     Modifier
                                         .fillMaxWidth()
                                         .tvFocusRing()
                                         .clickable {
-                                            onSelectPlaylist(playlist.id)
+                                            if (onSelectPlaylistWithDivision != null) {
+                                                onSelectPlaylistWithDivision(playlist.id, chosenDiv)
+                                            } else {
+                                                onSelectPlaylist(playlist.id)
+                                            }
                                             onDismiss()
                                         },
                                 color = SlateSurfaceVariant,
@@ -335,13 +449,24 @@ fun AddToPlaylistDialog(
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = playlist.name,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = TextPrimary,
+                                        )
+                                        if (divs.isNotEmpty()) {
+                                            Text(
+                                                text = "Divisões: ${divs.joinToString(", ")}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = ElectricCyan,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
                                     Text(
-                                        text = playlist.name,
-                                        style = MaterialTheme.typography.titleSmall,
-                                        color = TextPrimary,
-                                    )
-                                    Text(
-                                        text = "$count canais",
+                                        text = "$count itens",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = TextSecondary,
                                     )
@@ -362,7 +487,7 @@ fun AddToPlaylistDialog(
                     value = newListName,
                     onValueChange = { newListName = it },
                     label = { Text("Nova playlist") },
-                    placeholder = { Text("Ex.: Esportes HD") },
+                    placeholder = { Text("Ex.: Filmes 4K ou Esportes") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth().testTag("new_playlist_inline_input"),
                 )
@@ -371,7 +496,13 @@ fun AddToPlaylistDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    onCreateAndAdd(newListName.ifBlank { "Minha Lista" })
+                    val listName = newListName.ifBlank { "Minha Lista" }
+                    val chosenDiv = targetDivision.trim().takeIf { it.isNotBlank() }
+                    if (onCreateAndAddWithDivision != null) {
+                        onCreateAndAddWithDivision(listName, chosenDiv)
+                    } else {
+                        onCreateAndAdd(listName)
+                    }
                     onDismiss()
                 },
                 modifier = Modifier.testTag("create_and_add_playlist_button"),

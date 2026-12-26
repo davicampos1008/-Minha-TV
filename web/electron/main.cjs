@@ -1,14 +1,19 @@
 const { app, BrowserWindow, session } = require('electron');
 const path = require('path');
 
+if (process.platform === 'win32') {
+  app.setAppUserModelId('com.aistudio.minhatv.desktop');
+}
+
 function createWindow() {
   const mainWindow = new BrowserWindow({
-    width: 1320,
-    height: 820,
-    minWidth: 900,
-    minHeight: 600,
+    width: 1360,
+    height: 860,
+    minWidth: 940,
+    minHeight: 620,
     backgroundColor: '#0B0D14',
     title: 'Minha TV',
+    icon: path.join(__dirname, '..', 'dist', 'app-icon.png'),
     autoHideMenuBar: true,
     webPreferences: {
       contextIsolation: true,

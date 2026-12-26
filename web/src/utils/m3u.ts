@@ -10,6 +10,7 @@ export interface ParsedChannel {
   userAgent: string;
   referrer: string;
   rawExtinf: string;
+  normKey: string;
   securityReport: SecurityReport;
 }
 
@@ -20,6 +21,48 @@ export interface M3uParseResult {
 }
 
 const ATTR_REGEX = /([A-Za-z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s,]+))/g;
+const NOISE_TAGS_REGEX = /\b(fhd|uhd|hd|sd|4k|1080p?|720p?|h265|hevc|backup|alt|op\d*)\b/gi;
+
+export function normalizeChannelKey(name: string): string {
+  if (!name) return '';
+  const ascii = name
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+  const stripped = ascii.replace(NOISE_TAGS_REGEX, ' ');
+  return stripped.replace(/[^a-z0-9]+/g, ' ').trim();
+}
+
+export function formatResolutionBadge(resolution?: string): string {
+  if (!resolution) return '';
+  const parts = resolution.toLowerCase().split('x');
+  const h = Number(parts[1] || 0);
+  if (!Number.isFinite(h) || h <= 0) return '';
+  if (h >= 2160) return '4K';
+  if (h >= 1440) return '1440p';
+  if (h >= 1080) return '1080p';
+  if (h >= 720) return '720p';
+  if (h >= 480) return '480p';
+  return `${h}p`;
+}
+
+export function computeChannelScore(latencyMs?: number, resolution?: string, bandwidth?: number): number {
+  let px = 0;
+  if (resolution) {
+    const [w, h] = resolution.toLowerCase().split('x').map(Number);
+    if (w > 0 && h > 0) px = w * h;
+  }
+  if (px === 0 && bandwidth && bandwidth > 0) {
+    if (bandwidth >= 6_000_000) px = 1920 * 1080;
+    else if (bandwidth >= 2_500_000) px = 1280 * 720;
+    else if (bandwidth >= 1_000_000) px = 854 * 480;
+    else px = 640 * 360;
+  }
+  const resPoints = Math.min(40, px / 50_000);
+  const lat = Math.max(latencyMs || 2000, 1);
+  const latPoints = Math.min(10, 2000 / lat);
+  return Math.round((50 + resPoints + latPoints) * 10) / 10;
+}
 
 function findTitleCommaIndex(line: string): number {
   let inDouble = false;
@@ -175,6 +218,7 @@ export function parseM3u(rawContent: string): M3uParseResult {
           userAgent: finalUa,
           referrer: finalRef,
           rawExtinf: block,
+          normKey: normalizeChannelKey(finalName),
           securityReport: analyzeUrlSecurity(url),
         });
       } else {
@@ -230,9 +274,12 @@ export function serializePlaylistToM3u(
     customLogoUrl: string;
     customGroup: string;
     channel: Channel;
-  }>
+  }>,
+  epgUrl?: string
 ): string {
-  const lines = ['#EXTM3U'];
+  const cleanEpg = (epgUrl || '').trim();
+  const header = cleanEpg ? `#EXTM3U url-tvg="${escapeAttr(cleanEpg)}"` : '#EXTM3U';
+  const lines = [header];
   for (const e of entries) {
     lines.push(
       formatExtinfBlock({
@@ -242,7 +289,7 @@ export function serializePlaylistToM3u(
         tvgId: e.channel.tvgId,
         userAgent: e.channel.userAgent,
         referrer: e.channel.referrer,
-        url: e.channel.url,
+        url: e.channel.bestUrl || e.channel.url,
       })
     );
   }

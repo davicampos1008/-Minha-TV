@@ -13,13 +13,20 @@ import com.example.data.local.ChannelEntity
 import com.example.data.local.CustomPlaylistEntity
 import com.example.data.local.PlaylistEntryWithChannel
 import com.example.data.local.PlaylistSourceEntity
+import com.example.data.local.VodItemEntity
+import com.example.data.local.VodSourceEntity
 import com.example.data.model.ChannelStatus
+import com.example.data.model.CurationStatus
 import com.example.data.model.SecurityLevel
 import com.example.data.repository.ImportSummary
 import com.example.data.repository.TmdbItem
+import com.example.data.repository.TvRepository
 import com.example.data.repository.WatchProvidersResult
 import com.example.domain.BatchTestProgress
 import com.example.domain.LocalServerStatus
+import com.example.domain.VodLinkKind
+import com.example.domain.VodMediaType
+import com.example.domain.VodRepositoryParser
 import com.example.player.MinhaTvPlayerEngine
 import com.example.player.PlayerUiState
 import com.example.ui.screens.CatalogSection
@@ -45,9 +52,17 @@ import kotlinx.coroutines.launch
 enum class AppTab(val label: String) {
     IMPORT("Importar"),
     CHANNELS("Canais"),
+    VOD("VOD"),
     CATALOG("Catálogo"),
-    PLAYLISTS("Minhas listas"),
+    PLAYLISTS("Listas"),
 }
+
+data class VodFilterState(
+    val searchQuery: String = "",
+    val mediaType: VodMediaType? = null,
+    val onlyDirectStreams: Boolean = false,
+    val selectedCategory: String? = null,
+)
 
 data class CatalogUiState(
     val isConfigured: Boolean = false,
@@ -61,12 +76,22 @@ data class CatalogUiState(
     val isLoadingProviders: Boolean = false,
 )
 
+data class CurationCounts(
+    val total: Int = 0,
+    val pending: Int = 0,
+    val added: Int = 0,
+    val notWorking: Int = 0,
+)
+
 data class ChannelsFilterState(
     val searchQuery: String = "",
+    val selectedSourceId: Long? = null,
     val selectedGroup: String? = null,
     val selectedStatus: ChannelStatus? = null,
+    val selectedCuration: CurationStatus? = null,
     val onlyFavorites: Boolean = false,
     val hideDangerous: Boolean = false,
+    val sortByScore: Boolean = false,
 )
 
 class MinhaTvViewModel(
@@ -122,8 +147,26 @@ class MinhaTvViewModel(
         MutableStateFlow(CatalogUiState(isConfigured = tmdbRepository.isConfigured()))
     val catalogState: StateFlow<CatalogUiState> = _catalogState.asStateFlow()
 
+    private val _vodFilterState = MutableStateFlow(VodFilterState())
+    val vodFilterState: StateFlow<VodFilterState> = _vodFilterState.asStateFlow()
+
+    private val _selectedVodIds = MutableStateFlow<Set<Long>>(emptySet())
+    val selectedVodIds: StateFlow<Set<Long>> = _selectedVodIds.asStateFlow()
+
+    private val _isImportingVod = MutableStateFlow(false)
+    val isImportingVod: StateFlow<Boolean> = _isImportingVod.asStateFlow()
+
+    private val _refreshingVodSourceId = MutableStateFlow<Long?>(null)
+    val refreshingVodSourceId: StateFlow<Long?> = _refreshingVodSourceId.asStateFlow()
+
+    private val _lastVodImportSummary = MutableStateFlow<TvRepository.VodImportSummary?>(null)
+    val lastVodImportSummary: StateFlow<TvRepository.VodImportSummary?> = _lastVodImportSummary.asStateFlow()
+
     private val _snackbarMessages = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val snackbarMessages: SharedFlow<String> = _snackbarMessages.asSharedFlow()
+
+    val vodSources: StateFlow<List<VodSourceEntity>> =
+        repository.vodSources.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val sources: StateFlow<List<PlaylistSourceEntity>> =
         repository.sources.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -132,7 +175,37 @@ class MinhaTvViewModel(
         repository.totalChannelCount.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
 
     val groups: StateFlow<List<String>> =
-        repository.distinctGroups.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        combine(repository.allChannels, _filterState) { all, filter ->
+            val scoped =
+                if (filter.selectedSourceId == null) all
+                else all.filter { it.sourceId == filter.selectedSourceId }
+            scoped.map { it.groupTitle }.distinct().sortedWith(String.CASE_INSENSITIVE_ORDER)
+        }
+            .flowOn(Dispatchers.Default)
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val curationCounts: StateFlow<CurationCounts> =
+        combine(repository.allChannels, _filterState.map { it.selectedSourceId }) { all, sourceId ->
+            val scoped = if (sourceId == null) all else all.filter { it.sourceId == sourceId }
+            var pending = 0
+            var added = 0
+            var notWorking = 0
+            scoped.forEach { ch ->
+                when (ch.curationStatus) {
+                    CurationStatus.PENDING -> pending++
+                    CurationStatus.ADDED -> added++
+                    CurationStatus.NOT_WORKING -> notWorking++
+                }
+            }
+            CurationCounts(
+                total = scoped.size,
+                pending = pending,
+                added = added,
+                notWorking = notWorking,
+            )
+        }
+            .flowOn(Dispatchers.Default)
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), CurationCounts())
 
     val customPlaylists: StateFlow<List<CustomPlaylistEntity>> =
         repository.customPlaylists.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -161,17 +234,30 @@ class MinhaTvViewModel(
             _filterState,
         ) { all, query, filter ->
             val q = query.trim().lowercase()
-            all.filter { ch ->
-                val matchesGroup = filter.selectedGroup == null || ch.groupTitle == filter.selectedGroup
-                val matchesStatus = filter.selectedStatus == null || ch.status == filter.selectedStatus
-                val matchesFav = !filter.onlyFavorites || ch.isFavorite
-                val matchesSafe = !filter.hideDangerous || ch.securityLevel != SecurityLevel.DANGEROUS
-                val matchesQuery =
-                    q.isEmpty() ||
-                        ch.name.contains(q, ignoreCase = true) ||
-                        ch.groupTitle.contains(q, ignoreCase = true) ||
-                        ch.tvgId.contains(q, ignoreCase = true)
-                matchesGroup && matchesStatus && matchesFav && matchesSafe && matchesQuery
+            val filtered =
+                all.filter { ch ->
+                    val matchesSource = filter.selectedSourceId == null || ch.sourceId == filter.selectedSourceId
+                    val matchesGroup = filter.selectedGroup == null || ch.groupTitle == filter.selectedGroup
+                    val matchesStatus = filter.selectedStatus == null || ch.status == filter.selectedStatus
+                    val matchesCuration = filter.selectedCuration == null || ch.curationStatus == filter.selectedCuration
+                    val matchesFav = !filter.onlyFavorites || ch.isFavorite
+                    val matchesSafe = !filter.hideDangerous || ch.securityLevel != SecurityLevel.DANGEROUS
+                    val matchesQuery =
+                        q.isEmpty() ||
+                            ch.name.contains(q, ignoreCase = true) ||
+                            ch.groupTitle.contains(q, ignoreCase = true) ||
+                            ch.tvgId.contains(q, ignoreCase = true)
+                    matchesSource && matchesGroup && matchesStatus && matchesCuration && matchesFav && matchesSafe && matchesQuery
+                }
+            if (filter.sortByScore) {
+                filtered.sortedWith(
+                    compareByDescending<ChannelEntity> { it.status == ChannelStatus.ONLINE }
+                        .thenByDescending { it.score }
+                        .thenBy { it.latencyMs ?: Long.MAX_VALUE }
+                        .thenBy { it.name.lowercase() }
+                )
+            } else {
+                filtered
             }
         }
             .flowOn(Dispatchers.Default)
@@ -181,6 +267,76 @@ class MinhaTvViewModel(
         combine(repository.allChannels, _activeChannelId) { all, id ->
             if (id == null) null else all.firstOrNull { it.id == id }
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+    val allVodItems: StateFlow<List<VodItemEntity>> =
+        combine(repository.vodItems, repository.allChannels) { storedVods, channels ->
+            val fromChannels =
+                channels
+                    .asSequence()
+                    .filter { VodRepositoryParser.isM3uChannelVod(it.name, it.groupTitle, it.url) }
+                    .map { ch ->
+                        val meta = VodRepositoryParser.extractMetadata(ch.name, ch.groupTitle, ch.url)
+                        VodItemEntity(
+                            id = -ch.id,
+                            sourceId = -ch.sourceId,
+                            title = meta.cleanTitle,
+                            rawTitle = ch.name,
+                            url = ch.url,
+                            posterUrl = ch.logoUrl,
+                            category = ch.groupTitle.ifBlank { meta.mediaType.label },
+                            synopsis = "",
+                            mediaType = meta.mediaType,
+                            linkKind = VodRepositoryParser.classifyLinkKind(ch.url),
+                            year = meta.year,
+                            quality = meta.quality,
+                            seasonEpisode = meta.seasonEpisode,
+                            fileSize = "",
+                            userAgent = ch.userAgent,
+                            referrer = ch.referrer,
+                            securityLevel = ch.securityLevel,
+                            securitySummary = ch.securitySummary,
+                            createdAt = ch.createdAt,
+                        )
+                    }
+                    .toList()
+            val existingUrls = storedVods.asSequence().map { it.url }.toHashSet()
+            storedVods + fromChannels.filter { it.url !in existingUrls }
+        }
+            .flowOn(Dispatchers.Default)
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val vodCategories: StateFlow<List<String>> =
+        allVodItems
+            .map { items ->
+                items.mapNotNull { it.category.trim().takeIf { c -> c.isNotBlank() } }
+                    .distinct()
+                    .sorted()
+            }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    @OptIn(FlowPreview::class)
+    private val debouncedVodQuery =
+        _vodFilterState.map { it.searchQuery }.debounce(150)
+
+    val filteredVodItems: StateFlow<List<VodItemEntity>> =
+        combine(allVodItems, debouncedVodQuery, _vodFilterState) { all, query, filter ->
+            val q = query.trim().lowercase()
+            all.filter { item ->
+                val matchesType = filter.mediaType == null || item.mediaType == filter.mediaType
+                val matchesDirect = !filter.onlyDirectStreams || item.linkKind == VodLinkKind.DIRECT_STREAM
+                val matchesCat = filter.selectedCategory == null || item.category == filter.selectedCategory
+                val matchesQuery =
+                    q.isEmpty() ||
+                        item.title.contains(q, ignoreCase = true) ||
+                        item.rawTitle.contains(q, ignoreCase = true) ||
+                        item.category.contains(q, ignoreCase = true) ||
+                        item.quality.contains(q, ignoreCase = true) ||
+                        item.year.contains(q, ignoreCase = true)
+                matchesType && matchesDirect && matchesCat && matchesQuery
+            }
+        }
+            .flowOn(Dispatchers.Default)
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val playerUiState: StateFlow<PlayerUiState> = playerEngine.uiState
     val batchProgress: StateFlow<BatchTestProgress> = batchTester.progress
@@ -226,12 +382,25 @@ class MinhaTvViewModel(
         _filterState.update { it.copy(searchQuery = query) }
     }
 
+    fun selectSourceFilter(sourceId: Long?) {
+        _filterState.update { it.copy(selectedSourceId = sourceId, selectedGroup = null) }
+    }
+
+    fun openSourceForCuration(sourceId: Long) {
+        _filterState.update { it.copy(selectedSourceId = sourceId, selectedGroup = null) }
+        _selectedTab.value = AppTab.CHANNELS
+    }
+
     fun selectGroupFilter(group: String?) {
         _filterState.update { it.copy(selectedGroup = group) }
     }
 
     fun selectStatusFilter(status: ChannelStatus?) {
         _filterState.update { it.copy(selectedStatus = status) }
+    }
+
+    fun selectCurationFilter(curation: CurationStatus?) {
+        _filterState.update { it.copy(selectedCuration = curation) }
     }
 
     fun toggleFavoritesFilter() {
@@ -242,8 +411,25 @@ class MinhaTvViewModel(
         _filterState.update { it.copy(hideDangerous = !it.hideDangerous) }
     }
 
+    fun toggleSortByScore() {
+        _filterState.update { it.copy(sortByScore = !it.sortByScore) }
+    }
+
     fun clearAllFilters() {
         _filterState.value = ChannelsFilterState()
+    }
+
+    fun setChannelCuration(channelId: Long, curation: CurationStatus) {
+        viewModelScope.launch {
+            repository.setChannelCurationStatus(channelId, curation)
+            emitToast(
+                when (curation) {
+                    CurationStatus.ADDED -> "Catalogado como Adicionado"
+                    CurationStatus.PENDING -> "Catalogado como Pendente"
+                    CurationStatus.NOT_WORKING -> "Catalogado como Não funciona"
+                }
+            )
+        }
     }
 
     fun playChannel(channel: ChannelEntity, expandOnPhone: Boolean = true) {
@@ -284,6 +470,7 @@ class MinhaTvViewModel(
 
     fun confirmWorkingAndAdd() {
         val channel = activeChannel.value ?: return
+        val nextCandidate = findNextChannelCandidate(channel.id)
         viewModelScope.launch {
             repository.markChannelStatus(channel.id, ChannelStatus.ONLINE, "Confirmado manualmente no player")
             var targetId = _targetCurationPlaylistId.value
@@ -296,14 +483,41 @@ class MinhaTvViewModel(
             val listName = customPlaylists.value.firstOrNull { it.id == targetId }?.name ?: "Minha Lista"
             emitToast(
                 if (added) "\"${channel.name}\" adicionado em $listName"
-                else "\"${channel.name}\" já está em $listName"
+                else "\"${channel.name}\" já está em $listName (Adicionado)"
             )
-            playNextChannel()
+            if (nextCandidate != null) {
+                playChannel(nextCandidate, expandOnPhone = _isPlayerExpandedOnPhone.value)
+            } else {
+                playNextChannel()
+            }
+        }
+    }
+
+    fun markNotWorkingAndNext() {
+        val channel = activeChannel.value ?: return
+        val nextCandidate = findNextChannelCandidate(channel.id)
+        viewModelScope.launch {
+            repository.setChannelCurationStatus(channel.id, CurationStatus.NOT_WORKING)
+            emitToast("\"${channel.name}\" marcado como Não funciona")
+            if (nextCandidate != null) {
+                playChannel(nextCandidate, expandOnPhone = _isPlayerExpandedOnPhone.value)
+            } else {
+                playNextChannel()
+            }
         }
     }
 
     fun skipCurrentChannel() {
         playNextChannel()
+    }
+
+    private fun findNextChannelCandidate(currentId: Long): ChannelEntity? {
+        val list = filteredChannels.value
+        if (list.size <= 1) return null
+        val currentIndex = list.indexOfFirst { it.id == currentId }
+        val nextIndex = if (currentIndex in 0 until list.lastIndex) currentIndex + 1 else 0
+        val candidate = list[nextIndex]
+        return if (candidate.id == currentId) null else candidate
     }
 
     fun playNextChannel() {
@@ -466,21 +680,60 @@ class MinhaTvViewModel(
     fun cancelBatchTest() = batchTester.cancel()
 
     // Custom playlists actions
-    fun createPlaylist(name: String) {
+    fun createPlaylist(name: String, initialDivisions: List<String> = emptyList()) {
         viewModelScope.launch {
-            val id = repository.createCustomPlaylist(name)
+            val id = repository.createCustomPlaylist(name, initialDivisions)
             _selectedCustomPlaylistId.value = id
             _targetCurationPlaylistId.value = id
-            emitToast("Playlist criada!")
+            emitToast(
+                if (initialDivisions.isNotEmpty()) "Playlist criada com ${initialDivisions.size} divisão(ões)!"
+                else "Playlist criada!"
+            )
         }
     }
 
-    fun createPlaylistAndAddChannel(name: String, channel: ChannelEntity) {
+    fun addDivisionToPlaylist(playlistId: Long, divisionName: String) {
         viewModelScope.launch {
-            val id = repository.createCustomPlaylist(name)
+            val added = repository.addDivisionToPlaylist(playlistId, divisionName)
+            emitToast(
+                if (added) "Divisão \"$divisionName\" criada na playlist!"
+                else "Divisão já existe ou está vazia."
+            )
+        }
+    }
+
+    fun removeDivisionFromPlaylist(playlistId: Long, divisionName: String) {
+        viewModelScope.launch {
+            repository.removeDivisionFromPlaylist(playlistId, divisionName)
+            emitToast("Divisão \"$divisionName\" removida.")
+        }
+    }
+
+    fun moveEntryToDivision(playlistId: Long, entryId: Long, divisionName: String) {
+        viewModelScope.launch {
+            repository.moveEntryToDivision(playlistId, entryId, divisionName)
+            emitToast("Movido para divisão \"$divisionName\"")
+        }
+    }
+
+    fun groupPlaylistByDivision(playlistId: Long) {
+        viewModelScope.launch {
+            repository.groupPlaylistEntriesByDivision(playlistId)
+            emitToast("Lista organizada por divisões!")
+        }
+    }
+
+    fun createPlaylistAndAddChannel(
+        name: String,
+        channel: ChannelEntity,
+        targetDivision: String? = null,
+    ) {
+        viewModelScope.launch {
+            val divList = targetDivision?.trim()?.takeIf { it.isNotBlank() }?.let { listOf(it) } ?: emptyList()
+            val id = repository.createCustomPlaylist(name, divList)
             _selectedCustomPlaylistId.value = id
             _targetCurationPlaylistId.value = id
-            repository.addChannelToPlaylist(id, channel)
+            repository.addChannelToPlaylist(id, channel, targetDivision)
             emitToast("\"${channel.name}\" adicionado à nova lista $name")
         }
     }
@@ -500,6 +753,31 @@ class MinhaTvViewModel(
         }
     }
 
+    fun createCleanPlaylistFromBest(name: String, minScore: Double) {
+        viewModelScope.launch {
+            repository.createCleanPlaylistFromBestChannels(name, minScore)
+                .onSuccess { (id, count) ->
+                    _selectedCustomPlaylistId.value = id
+                    _targetCurationPlaylistId.value = id
+                    _selectedTab.value = AppTab.PLAYLISTS
+                    emitToast("Lista limpa criada com $count canais únicos e Online!")
+                }
+                .onFailure { err ->
+                    emitToast(err.message ?: "Não foi possível montar lista limpa.")
+                }
+        }
+    }
+
+    fun setPlaylistEpgUrl(playlistId: Long, epgUrl: String) {
+        viewModelScope.launch {
+            repository.setPlaylistEpgUrl(playlistId, epgUrl)
+            emitToast(
+                if (epgUrl.isBlank()) "Link EPG removido da lista."
+                else "EPG (url-tvg) salvo para exportação .m3u!"
+            )
+        }
+    }
+
     fun renamePlaylist(playlistId: Long, newName: String) {
         viewModelScope.launch {
             repository.renameCustomPlaylist(playlistId, newName)
@@ -514,9 +792,13 @@ class MinhaTvViewModel(
         }
     }
 
-    fun addChannelToPlaylist(playlistId: Long, channel: ChannelEntity) {
+    fun addChannelToPlaylist(
+        playlistId: Long,
+        channel: ChannelEntity,
+        targetDivision: String? = null,
+    ) {
         viewModelScope.launch {
-            val added = repository.addChannelToPlaylist(playlistId, channel)
+            val added = repository.addChannelToPlaylist(playlistId, channel, targetDivision)
             emitToast(if (added) "Canal adicionado à playlist!" else "Este canal já está nessa playlist.")
         }
     }
@@ -693,7 +975,195 @@ class MinhaTvViewModel(
 
     fun searchTitleInMyChannels(title: String) {
         _filterState.update { it.copy(searchQuery = title) }
-        _selectedTab.value = AppTab.CHANNELS
+        _vodFilterState.update { it.copy(searchQuery = title) }
+        _selectedTab.value = if (allVodItems.value.isNotEmpty()) AppTab.VOD else AppTab.CHANNELS
+    }
+
+    // VOD Browser & Selection Actions
+    fun updateVodSearchQuery(query: String) {
+        _vodFilterState.update { it.copy(searchQuery = query) }
+    }
+
+    fun selectVodMediaType(type: VodMediaType?) {
+        _vodFilterState.update { it.copy(mediaType = type) }
+    }
+
+    fun toggleVodOnlyDirect() {
+        _vodFilterState.update { it.copy(onlyDirectStreams = !it.onlyDirectStreams) }
+    }
+
+    fun selectVodCategory(category: String?) {
+        _vodFilterState.update { it.copy(selectedCategory = category) }
+    }
+
+    fun clearVodFilters() {
+        _vodFilterState.value = VodFilterState()
+    }
+
+    fun importVodFromUrl(
+        url: String,
+        sourceName: String,
+        customCookie: String,
+        autoUpdate: Boolean,
+        skipDangerous: Boolean,
+    ) {
+        if (url.isBlank()) {
+            emitToast("Cole a URL do repositório ou feed VOD.")
+            return
+        }
+        viewModelScope.launch {
+            _isImportingVod.value = true
+            repository.importVodFromUrl(url, sourceName, customCookie, autoUpdate, skipDangerous)
+                .onSuccess { summary ->
+                    _lastVodImportSummary.value = summary
+                    emitToast("${summary.importedCount} itens VOD lidos (${summary.detectedFormat}).")
+                }
+                .onFailure { err ->
+                    emitToast(err.message ?: "Não foi possível ler o link VOD.")
+                }
+            _isImportingVod.value = false
+        }
+    }
+
+    fun importVodFromText(
+        rawContent: String,
+        sourceName: String,
+        baseUrl: String,
+        skipDangerous: Boolean,
+    ) {
+        if (rawContent.isBlank()) {
+            emitToast("Cole o conteúdo HTML, RSS, JSON ou M3U primeiro.")
+            return
+        }
+        viewModelScope.launch {
+            _isImportingVod.value = true
+            repository.importVodFromText(rawContent, sourceName, baseUrl, skipDangerous)
+                .onSuccess { summary ->
+                    _lastVodImportSummary.value = summary
+                    emitToast("${summary.importedCount} itens VOD lidos (${summary.detectedFormat}).")
+                }
+                .onFailure { err ->
+                    emitToast(err.message ?: "Não foi possível analisar o conteúdo VOD.")
+                }
+            _isImportingVod.value = false
+        }
+    }
+
+    fun refreshVodSource(sourceId: Long) {
+        viewModelScope.launch {
+            _refreshingVodSourceId.value = sourceId
+            repository.refreshVodSource(sourceId)
+                .onSuccess { count -> emitToast("Catálogo VOD atualizado: $count itens.") }
+                .onFailure { err -> emitToast(err.message ?: "Falha ao atualizar catálogo VOD.") }
+            _refreshingVodSourceId.value = null
+        }
+    }
+
+    fun deleteVodSource(sourceId: Long) {
+        viewModelScope.launch {
+            repository.deleteVodSource(sourceId)
+            emitToast("Fonte VOD removida.")
+        }
+    }
+
+    fun toggleVodSelection(vodId: Long) {
+        _selectedVodIds.update { set ->
+            if (vodId in set) set - vodId else set + vodId
+        }
+    }
+
+    fun selectAllVisibleVods() {
+        val visibleIds = filteredVodItems.value.map { it.id }.toSet()
+        _selectedVodIds.value = visibleIds
+    }
+
+    fun clearVodSelection() {
+        _selectedVodIds.value = emptySet()
+    }
+
+    fun playVodItem(vod: VodItemEntity, expandOnPhone: Boolean = true) {
+        viewModelScope.launch {
+            val ch = repository.ensureChannelForVod(vod)
+            playChannel(ch, expandOnPhone = expandOnPhone)
+        }
+    }
+
+    fun addSingleVodToPlaylist(
+        playlistId: Long,
+        vod: VodItemEntity,
+        targetDivision: String? = null,
+    ) {
+        viewModelScope.launch {
+            val count = repository.addVodItemsToPlaylist(playlistId, listOf(vod), targetDivision)
+            emitToast(if (count > 0) "${vod.title} adicionado à playlist!" else "Item já estava na playlist.")
+        }
+    }
+
+    fun createPlaylistAndAddSingleVod(
+        playlistName: String,
+        vod: VodItemEntity,
+        targetDivision: String? = null,
+    ) {
+        viewModelScope.launch {
+            val divList = targetDivision?.trim()?.takeIf { it.isNotBlank() }?.let { listOf(it) } ?: emptyList()
+            val playlistId = repository.createCustomPlaylist(playlistName, divList)
+            val added = repository.addVodItemsToPlaylist(playlistId, listOf(vod), targetDivision)
+            _selectedCustomPlaylistId.value = playlistId
+            _targetCurationPlaylistId.value = playlistId
+            emitToast(
+                if (added > 0) "\"${vod.title}\" adicionado à nova lista $playlistName"
+                else "Lista $playlistName criada."
+            )
+        }
+    }
+
+    fun addSelectedVodsToPlaylist(
+        playlistId: Long,
+        targetDivision: String? = null,
+    ) {
+        val ids = _selectedVodIds.value
+        if (ids.isEmpty()) return
+        val selected = allVodItems.value.filter { it.id in ids }
+        viewModelScope.launch {
+            val added = repository.addVodItemsToPlaylist(playlistId, selected, targetDivision)
+            _selectedVodIds.value = emptySet()
+            emitToast("$added item(ns) VOD adicionado(s) à playlist!")
+        }
+    }
+
+    fun createPlaylistAndAddSelectedVods(
+        playlistName: String,
+        targetDivision: String? = null,
+    ) {
+        val ids = _selectedVodIds.value
+        val selected = allVodItems.value.filter { it.id in ids }
+        if (selected.isEmpty()) return
+        viewModelScope.launch {
+            val divList = targetDivision?.trim()?.takeIf { it.isNotBlank() }?.let { listOf(it) } ?: emptyList()
+            val playlistId = repository.createCustomPlaylist(playlistName, divList)
+            val added = repository.addVodItemsToPlaylist(playlistId, selected, targetDivision)
+            _selectedCustomPlaylistId.value = playlistId
+            _selectedVodIds.value = emptySet()
+            emitToast("Lista criada com $added item(ns) VOD!")
+        }
+    }
+
+    fun exportSelectedVodsM3uToUri(uri: Uri) {
+        val ids = _selectedVodIds.value
+        val selected = allVodItems.value.filter { it.id in ids }
+        if (selected.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val text = repository.serializeVodItemsToM3u(selected)
+                getApplication<Application>().contentResolver.openOutputStream(uri, "wt")?.bufferedWriter()?.use {
+                    it.write(text)
+                } ?: error("Não foi possível salvar o arquivo .m3u.")
+            }.onSuccess {
+                emitToast("${selected.size} links VOD exportados em .m3u!")
+            }.onFailure { err ->
+                emitToast(err.message ?: "Erro ao exportar VODs.")
+            }
+        }
     }
 
     fun emitToast(message: String) {
