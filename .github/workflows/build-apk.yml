@@ -1,4 +1,4 @@
-name: Gerar APK Minha TV
+name: Gerar APK Android, Windows EXE e Web PWA
 
 on:
   push:
@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build-apk:
-    name: Build APK (Atualizável por cima)
+    name: Android APK (Atualizável por cima)
     runs-on: ubuntu-latest
 
     steps:
@@ -30,15 +30,26 @@ jobs:
       - name: Setup Gradle cache
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Check signing secrets
+        id: signing
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "has_keystore=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_keystore=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Cache persistent debug keystore (fallback when release secrets are not set)
-        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 == '' }}
+        if: steps.signing.outputs.has_keystore != 'true'
         uses: actions/cache@v4
         with:
           path: debug.keystore
           key: minhatv-debug-keystore-v1
 
       - name: Ensure debug.keystore exists if release secrets are not configured
-        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 == '' }}
+        if: steps.signing.outputs.has_keystore != 'true'
         run: |
           if [ ! -f debug.keystore ]; then
             keytool -genkeypair -v \
@@ -50,8 +61,8 @@ jobs:
               -dname "CN=MinhaTV,O=Personal,C=BR"
           fi
 
-      - name: Decode release keystore from GitHub Secrets (recommended)
-        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+      - name: Decode release keystore from GitHub Secrets
+        if: steps.signing.outputs.has_keystore == 'true'
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
@@ -77,7 +88,7 @@ jobs:
         run: ./gradlew :app:testDebugUnitTest
 
       - name: Build signed Release APK
-        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+        if: steps.signing.outputs.has_keystore == 'true'
         env:
           KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
@@ -85,27 +96,93 @@ jobs:
           APP_VERSION_CODE: ${{ github.run_number }}
           APP_VERSION_NAME: 1.0.${{ github.run_number }}
         run: |
+          mkdir -p release-files
           ./gradlew :app:assembleRelease
-          cp app/build/outputs/apk/release/app-release.apk MinhaTV-v1.0.${{ github.run_number }}.apk
-          cp app/build/outputs/apk/release/app-release.apk MinhaTV-latest.apk
+          cp app/build/outputs/apk/release/app-release.apk release-files/MinhaTV-v1.0.${{ github.run_number }}.apk
+          cp app/build/outputs/apk/release/app-release.apk release-files/MinhaTV-latest.apk
 
-      - name: Build consistently signed Debug APK (when release keystore secret is not set)
-        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 == '' }}
+      - name: Build consistently signed Debug APK
+        if: steps.signing.outputs.has_keystore != 'true'
         env:
           APP_VERSION_CODE: ${{ github.run_number }}
           APP_VERSION_NAME: 1.0.${{ github.run_number }}
         run: |
+          mkdir -p release-files
           ./gradlew :app:assembleDebug
-          cp app/build/outputs/apk/debug/app-debug.apk MinhaTV-v1.0.${{ github.run_number }}.apk
-          cp app/build/outputs/apk/debug/app-debug.apk MinhaTV-latest.apk
+          cp app/build/outputs/apk/debug/app-debug.apk release-files/MinhaTV-v1.0.${{ github.run_number }}.apk
+          cp app/build/outputs/apk/debug/app-debug.apk release-files/MinhaTV-latest.apk
 
-      - name: Upload APK artifact
+      - name: Upload Android APK artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: MinhaTV-APK-v1.0.${{ github.run_number }}
-          path: |
-            MinhaTV-v1.0.${{ github.run_number }}.apk
-            MinhaTV-latest.apk
+          name: MinhaTV-Android-APK
+          path: release-files/*.apk
+
+  build-windows-and-web:
+    name: Windows EXE e Web PWA
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install dependencies
+        working-directory: web
+        run: npm install
+
+      - name: Typecheck and build Web PWA
+        working-directory: web
+        run: |
+          npm run typecheck
+          npm run build
+
+      - name: Package Web PWA zip
+        working-directory: web
+        shell: pwsh
+        run: |
+          Compress-Archive -Path dist\* -DestinationPath ..\MinhaTV-Web-PWA.zip -Force
+
+      - name: Build Windows Installer and Portable EXE
+        working-directory: web
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: npx electron-builder --win nsis portable
+
+      - name: Collect Windows artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path win-files | Out-Null
+          Copy-Item web\release\*.exe win-files\ -Force
+          Copy-Item MinhaTV-Web-PWA.zip win-files\ -Force
+
+      - name: Upload Windows & Web artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: MinhaTV-Windows-e-Web
+          path: win-files/*
+
+  publish-release:
+    name: Publicar Release (Android + Windows + Web)
+    needs: [ build-apk, build-windows-and-web ]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download Android APKs
+        uses: actions/download-artifact@v4
+        with:
+          name: MinhaTV-Android-APK
+          path: release-assets
+
+      - name: Download Windows EXE & Web PWA
+        uses: actions/download-artifact@v4
+        with:
+          name: MinhaTV-Windows-e-Web
+          path: release-assets
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -113,8 +190,8 @@ jobs:
           tag_name: v1.0.${{ github.run_number }}
           name: Minha TV v1.0.${{ github.run_number }}
           body: |
-            Atualização automática do **Minha TV** (versionCode `${{ github.run_number }}`).
-            Baixe o arquivo `MinhaTV-latest.apk` e instale diretamente por cima da versão anterior sem desinstalar para manter suas playlists e favoritos.
-          files: |
-            MinhaTV-latest.apk
-            MinhaTV-v1.0.${{ github.run_number }}.apk
+            Atualização automática do **Minha TV** (versão `1.0.${{ github.run_number }}`, versionCode `${{ github.run_number }}`):
+            - **Android**: baixe `MinhaTV-latest.apk` e instale diretamente por cima da versão anterior sem desinstalar.
+            - **Windows PC**: baixe `MinhaTV-Windows-portable.exe` (sem instalar) ou `MinhaTV-Windows-nsis.exe` (instalador).
+            - **Web / Navegador**: extraia `MinhaTV-Web-PWA.zip` em qualquer servidor estático ou GitHub Pages.
+          files: release-assets/*

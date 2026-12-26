@@ -1,0 +1,10 @@
+{
+  "name": "Minha TV",
+  "short_name": "Minha TV",
+  "description": "Organizador, reprodutor e testador pessoal de playlists IPTV",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#0B0D14",
+  "theme_color": "#0B0D14",
+  "lang": "pt-BR"
+}
