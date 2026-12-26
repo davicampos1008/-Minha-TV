@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "description": "Minha TV - Organizador e testador pessoal de playlists IPTV (Web PWA e Windows)",
+  "author": "Minha TV",
   "main": "electron/main.cjs",
   "scripts": {
     "dev": "vite",
@@ -48,8 +49,15 @@
           "target": "nsis",
           "arch": ["x64"]
         }
-      ],
-      "artifactName": "MinhaTV-Windows-${target}.${ext}"
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "artifactName": "MinhaTV-Windows-Setup.${ext}"
+    },
+    "portable": {
+      "artifactName": "MinhaTV-Windows-Portable.${ext}"
     }
   }
 }
