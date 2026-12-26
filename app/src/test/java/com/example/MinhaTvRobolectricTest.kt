@@ -18,6 +18,10 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
 class MinhaTvRobolectricTest {
@@ -26,9 +30,21 @@ class MinhaTvRobolectricTest {
     val composeRule = createAndroidComposeRule<MainActivity>()
 
     @Test
-    fun `fresh launch starts empty with no built-in channels`() {
+    fun `fresh launch starts on Netflix profile picker with no built-in channels`() {
+        composeRule.waitUntil(timeoutMillis = 10000) {
+            composeRule.onAllNodesWithTag("profile_card_Principal").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("profile_card_Principal").performClick()
+        composeRule.waitUntil(timeoutMillis = 5000) {
+            composeRule.onAllNodesWithTag("adm_menu_button").fetchSemanticsNodes().isNotEmpty()
+        }
+        // Open lateral ADM drawer -> Importar
+        composeRule.onNodeWithTag("adm_menu_button").performClick()
         composeRule.waitForIdle()
-        // Initial launch with 0 channels redirects cleanly to Import screen
+        composeRule.onNodeWithTag("adm_nav_import").performScrollTo().performClick()
+        composeRule.waitUntil(timeoutMillis = 5000) {
+            composeRule.onAllNodesWithTag("import_url_input").fetchSemanticsNodes().isNotEmpty()
+        }
         composeRule.onNodeWithTag("import_url_input").assertIsDisplayed()
     }
 

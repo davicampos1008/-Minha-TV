@@ -17,7 +17,10 @@ android {
     minSdk = 24
     targetSdk = 37
     versionCode = System.getenv("APP_VERSION_CODE")?.toIntOrNull() ?: 1
-    versionName = System.getenv("APP_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.0"
+    versionName = System.getenv("APP_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.0.0"
+    val githubRepo = System.getenv("GITHUB_REPO")?.takeIf { it.matches(Regex("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")) }
+      ?: "davicampos1008/-Minha-TV"
+    buildConfigField("String", "GITHUB_REPO", "\"$githubRepo\"")
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

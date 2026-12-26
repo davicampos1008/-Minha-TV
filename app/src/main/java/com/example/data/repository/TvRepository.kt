@@ -57,6 +57,7 @@ class TvRepository(
     val distinctGroups: Flow<List<String>> = dao.observeDistinctGroups()
     val totalChannelCount: Flow<Int> = dao.observeTotalChannelCount()
     val customPlaylists: Flow<List<CustomPlaylistEntity>> = dao.observeCustomPlaylists()
+    val allPlaylistEntries: Flow<List<PlaylistEntryWithChannel>> = dao.observeAllPlaylistEntries()
     val playlistCounts: Flow<List<PlaylistCountRow>> = dao.observePlaylistCounts()
     val vodSources: Flow<List<VodSourceEntity>> = dao.observeVodSources()
     val vodItems: Flow<List<VodItemEntity>> = dao.observeVodItems()
@@ -830,7 +831,7 @@ class TvRepository(
                     vodSources = dao.getAllVodSourcesSync(),
                     vodItems = dao.getAllVodItemsSync(),
                 )
-            BackupManager.toJson(payload)
+            com.example.security.SecureCredentialStore.redactSecrets(BackupManager.toJson(payload))
         }
 
     suspend fun restoreBackupJson(rawJson: String): Result<String> =

@@ -26,3 +26,14 @@ val SecurityWarning = Color(0xFFF59E0B)
 val SecurityDanger = Color(0xFFEF4444)
 
 val FocusRingColor = Color(0xFF38BDF8)
+
+// Netflix-inspired Cinema Streaming palette
+val CinemaBlack = Color(0xFF0A0A0D)
+val CinemaSurface = Color(0xFF141418)
+val CinemaCard = Color(0xFF1C1C22)
+val CinemaBorder = Color(0xFF2B2B34)
+val NetflixRed = Color(0xFFE50914)
+val NetflixRedBright = Color(0xFFF6121D)
+val NetflixRedMuted = Color(0xFF6B0F14)
+val SilverMuted = Color(0xFFB3B3B8)
+

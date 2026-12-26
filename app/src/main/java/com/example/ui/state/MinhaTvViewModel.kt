@@ -2,6 +2,7 @@ package com.example.ui.state
 
 import android.app.Application
 import android.net.Uri
+import android.os.Build
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -9,27 +10,47 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.AppContainer
 import com.example.MinhaTvApplication
+import com.example.curation.FailoverSessionState
+import com.example.curation.OpenSubtitleCandidate
+import com.example.curation.RankedStreamOption
 import com.example.data.local.ChannelEntity
+import com.example.data.local.ContentEntity
+import com.example.data.local.CurationJobEntity
 import com.example.data.local.CustomPlaylistEntity
+import com.example.data.local.ExportSnapshotEntity
 import com.example.data.local.PlaylistEntryWithChannel
 import com.example.data.local.PlaylistSourceEntity
+import com.example.data.local.ServerEntity
+import com.example.data.local.ServerLogEntity
+import com.example.data.local.TriageStreamRow
 import com.example.data.local.VodItemEntity
 import com.example.data.local.VodSourceEntity
+import com.example.data.model.AudioPreference
 import com.example.data.model.ChannelStatus
 import com.example.data.model.CurationStatus
+import com.example.data.model.DecisionUndoEntry
+import com.example.data.model.DecryptedServerCredentials
 import com.example.data.model.SecurityLevel
+import com.example.data.model.ServerKind
+import com.example.data.model.ServerTestResult
+import com.example.data.model.StreamDecision
+import com.example.data.model.TriageFilterState
 import com.example.data.repository.ImportSummary
 import com.example.data.repository.TmdbItem
 import com.example.data.repository.TvRepository
 import com.example.data.repository.WatchProvidersResult
+import com.example.domain.AppUpdateUiState
 import com.example.domain.BatchTestProgress
 import com.example.domain.LocalServerStatus
 import com.example.domain.VodLinkKind
 import com.example.domain.VodMediaType
 import com.example.domain.VodRepositoryParser
+import java.io.File
 import com.example.player.MinhaTvPlayerEngine
 import com.example.player.PlayerUiState
+import com.example.player.VideoQualityTrack
 import com.example.ui.screens.CatalogSection
+import com.example.ui.screens.ServerFormSubmission
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -49,12 +70,18 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
+enum class AppMode {
+    WATCH,
+    ADMIN,
+}
+
 enum class AppTab(val label: String) {
     IMPORT("Importar"),
     CHANNELS("Canais"),
     VOD("VOD"),
     CATALOG("Catálogo"),
     PLAYLISTS("Listas"),
+    CURATION("Curadoria"),
 }
 
 data class VodFilterState(
@@ -100,9 +127,49 @@ class MinhaTvViewModel(
 ) : AndroidViewModel(application) {
 
     private val repository = container.repository
+    private val profileRepository = container.profileRepository
     private val tmdbRepository = container.tmdbRepository
     private val batchTester = container.batchTester
     private val localServer = container.localPlaylistServer
+    private val appUpdateManager = container.appUpdateManager
+    private val curationRepository = container.curationRepository
+    private val presetCatalogManager = container.presetCatalogManager
+    private val debridManager = container.debridManager
+    private val serverConnectionTester = container.serverConnectionTester
+    private val curationJobManager = container.curationJobManager
+    private val curationExporter = container.curationExporter
+    private val failoverController = container.playbackFailoverController
+    private val openSubtitlesClient = container.openSubtitlesClient
+
+    private val _updateUiState =
+        MutableStateFlow(AppUpdateUiState(githubRepo = appUpdateManager.getConfiguredRepo()))
+    val updateUiState: StateFlow<AppUpdateUiState> = _updateUiState.asStateFlow()
+
+    // -------- Netflix Profiles, Watch Mode & Single-Playlist State --------
+    private val _appMode = MutableStateFlow(AppMode.WATCH)
+    val appMode: StateFlow<AppMode> = _appMode.asStateFlow()
+
+    private val _showProfilePicker = MutableStateFlow(true)
+    val showProfilePicker: StateFlow<Boolean> = _showProfilePicker.asStateFlow()
+
+    private val _activeProfileId = MutableStateFlow<Long?>(profileRepository.getLastActiveProfileId())
+
+    private val _watchSection = MutableStateFlow(com.example.domain.WatchSection.HOME)
+    val watchSection: StateFlow<com.example.domain.WatchSection> = _watchSection.asStateFlow()
+
+    private val _selectedWatchPlaylistKey = MutableStateFlow<String?>(null)
+    val selectedWatchPlaylistKey: StateFlow<String?> = _selectedWatchPlaylistKey.asStateFlow()
+
+    private val _watchSearchQuery = MutableStateFlow("")
+    val watchSearchQuery: StateFlow<String> = _watchSearchQuery.asStateFlow()
+
+    private val _activeWatchItem = MutableStateFlow<com.example.domain.WatchMediaItem?>(null)
+    val activeWatchItem: StateFlow<com.example.domain.WatchMediaItem?> = _activeWatchItem.asStateFlow()
+
+    private val _isCinemaPlayerOpen = MutableStateFlow(false)
+    val isCinemaPlayerOpen: StateFlow<Boolean> = _isCinemaPlayerOpen.asStateFlow()
+
+    private var lastSavedHistoryPosMs: Long = -1L
 
     val playerEngine =
         MinhaTvPlayerEngine(
@@ -111,6 +178,38 @@ class MinhaTvViewModel(
             onChannelAutoStatus = { channelId, status, reason ->
                 viewModelScope.launch {
                     repository.markChannelStatus(channelId, status, reason)
+                }
+            },
+            onCuratedFailoverTrigger = { reason ->
+                handleCuratedPlaybackFailure(reason)
+            },
+            onPositionUpdate = { contentId, posMs, durMs ->
+                viewModelScope.launch(Dispatchers.IO) {
+                    curationRepository.savePlaybackPosition(contentId, posMs, durMs)
+                }
+            },
+            onAnyPositionUpdate = { posMs, durMs ->
+                val watchItem = _activeWatchItem.value
+                val profileId = activeProfile.value?.id
+                if (watchItem != null && profileId != null && kotlin.math.abs(posMs - lastSavedHistoryPosMs) >= 4000L) {
+                    lastSavedHistoryPosMs = posMs
+                    viewModelScope.launch(Dispatchers.IO) {
+                        profileRepository.recordWatchProgress(
+                            profileId = profileId,
+                            itemKey = watchItem.itemKey,
+                            mediaCategory = watchItem.category.name,
+                            title = watchItem.title,
+                            subtitle = watchItem.episodeCode ?: watchItem.groupTitle,
+                            posterUrl = watchItem.posterUrl,
+                            groupTitle = watchItem.groupTitle,
+                            streamUrl = watchItem.streamUrl,
+                            channelId = watchItem.channelId,
+                            vodId = watchItem.vodId,
+                            contentId = watchItem.contentId,
+                            positionMs = posMs,
+                            durationMs = durMs,
+                        )
+                    }
                 }
             },
         )
@@ -122,6 +221,7 @@ class MinhaTvViewModel(
     val filterState: StateFlow<ChannelsFilterState> = _filterState.asStateFlow()
 
     private val _activeChannelId = MutableStateFlow<Long?>(null)
+    private val _activeCuratedChannel = MutableStateFlow<ChannelEntity?>(null)
     private val _isPlayerExpandedOnPhone = MutableStateFlow(false)
     val isPlayerExpandedOnPhone: StateFlow<Boolean> = _isPlayerExpandedOnPhone.asStateFlow()
 
@@ -164,6 +264,81 @@ class MinhaTvViewModel(
 
     private val _snackbarMessages = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val snackbarMessages: SharedFlow<String> = _snackbarMessages.asSharedFlow()
+
+    // -------- Curation Studio Flows --------
+    private val _isTestingServer = MutableStateFlow(false)
+    val isTestingServer: StateFlow<Boolean> = _isTestingServer.asStateFlow()
+
+    private val _lastServerTestResult = MutableStateFlow<ServerTestResult?>(null)
+    val lastServerTestResult: StateFlow<ServerTestResult?> = _lastServerTestResult.asStateFlow()
+
+    private val _triageFilterState = MutableStateFlow(TriageFilterState())
+    val triageFilterState: StateFlow<TriageFilterState> = _triageFilterState.asStateFlow()
+
+    private val _failoverState = MutableStateFlow<FailoverSessionState?>(null)
+    val failoverState: StateFlow<FailoverSessionState?> = _failoverState.asStateFlow()
+
+    private val _openSubtitleResults = MutableStateFlow<List<OpenSubtitleCandidate>>(emptyList())
+    val openSubtitleResults: StateFlow<List<OpenSubtitleCandidate>> = _openSubtitleResults.asStateFlow()
+
+    private val _isSearchingSubtitles = MutableStateFlow(false)
+    val isSearchingSubtitles: StateFlow<Boolean> = _isSearchingSubtitles.asStateFlow()
+
+    private val _minScoreFloor = MutableStateFlow(curationRepository.getMinServerScoreFloor())
+    val minScoreFloor: StateFlow<Double> = _minScoreFloor.asStateFlow()
+
+    private val _audioPreference = MutableStateFlow(curationRepository.getAudioPreference())
+    val audioPreference: StateFlow<AudioPreference> = _audioPreference.asStateFlow()
+
+    private val _maxStorageMb = MutableStateFlow(curationRepository.getMaxStorageMb())
+    val maxStorageMb: StateFlow<Int> = _maxStorageMb.asStateFlow()
+
+    private val _openSubtitlesKey = MutableStateFlow(curationRepository.getOpenSubtitlesApiKey())
+    val openSubtitlesKey: StateFlow<String> = _openSubtitlesKey.asStateFlow()
+
+    private val _debridValidationState = MutableStateFlow(com.example.data.model.DebridValidationResult())
+    val debridValidationState: StateFlow<com.example.data.model.DebridValidationResult> = _debridValidationState.asStateFlow()
+
+    private val _lastMigrationReport = MutableStateFlow("")
+    val lastMigrationReport: StateFlow<String> = _lastMigrationReport.asStateFlow()
+
+    val curationServers: StateFlow<List<ServerEntity>> =
+        curationRepository.servers.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val presetServers: StateFlow<List<ServerEntity>> =
+        curationRepository.presetServers.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val debridConfigs: StateFlow<List<com.example.data.local.DebridConfigEntity>> =
+        curationRepository.debridConfigs.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val schemaVersions: StateFlow<List<com.example.data.local.SchemaVersionEntity>> =
+        curationRepository.schemaVersions.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val curatedContents: StateFlow<List<ContentEntity>> =
+        curationRepository.contents.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val possibleDuplicates: StateFlow<List<ContentEntity>> =
+        curationRepository.possibleDuplicates.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val streamGroups: StateFlow<List<String>> =
+        curationRepository.streamGroups.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val curationJobs: StateFlow<List<CurationJobEntity>> =
+        curationRepository.jobs.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val serverLogs: StateFlow<List<ServerLogEntity>> =
+        curationRepository.serverLogs.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val exportSnapshots: StateFlow<List<ExportSnapshotEntity>> =
+        curationRepository.exportSnapshots.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val undoStack: StateFlow<List<DecisionUndoEntry>> = curationRepository.undoStack
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    val triageStreams: StateFlow<List<TriageStreamRow>> =
+        _triageFilterState
+            .flatMapLatest { filter -> curationRepository.observeTriageStreams(filter) }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val vodSources: StateFlow<List<VodSourceEntity>> =
         repository.vodSources.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -223,6 +398,67 @@ class MinhaTvViewModel(
             }
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val profiles: StateFlow<List<com.example.data.local.UserProfileEntity>> =
+        profileRepository.profiles.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val activeProfile: StateFlow<com.example.data.local.UserProfileEntity?> =
+        combine(profiles, _activeProfileId) { list, id ->
+            list.firstOrNull { it.id == id } ?: list.firstOrNull()
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    val activeProfileMyList: StateFlow<List<com.example.data.local.ProfileMyListEntity>> =
+        activeProfile
+            .flatMapLatest { p -> if (p == null) flowOf(emptyList()) else profileRepository.observeMyList(p.id) }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    val activeProfileWatchHistory: StateFlow<List<com.example.data.local.ProfileWatchHistoryEntity>> =
+        activeProfile
+            .flatMapLatest { p -> if (p == null) flowOf(emptyList()) else profileRepository.observeWatchHistory(p.id) }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val watchPrimaryInputs =
+        combine(
+            activeProfile,
+            _selectedWatchPlaylistKey,
+            customPlaylists,
+            repository.allPlaylistEntries,
+            sources,
+        ) { profile, selectedKey, playlists, entries, importedSources ->
+            WatchPrimaryInput(profile, selectedKey, playlists, entries, importedSources)
+        }
+
+    private val watchSecondaryInputs =
+        combine(
+            repository.allChannels,
+            repository.vodItems,
+            curatedContents,
+            curationRepository.observeTriageStreams(TriageFilterState()),
+            combine(activeProfileMyList, activeProfileWatchHistory) { ml, wh -> ml to wh },
+        ) { channels, vods, contents, streams, (myList, history) ->
+            WatchSecondaryInput(channels, vods, contents, streams, myList, history)
+        }
+
+    val netflixCatalog: StateFlow<com.example.domain.NetflixCatalogSnapshot> =
+        combine(watchPrimaryInputs, watchSecondaryInputs) { primary, secondary ->
+            com.example.domain.NetflixCatalogEngine.buildCatalog(
+                activeProfile = primary.profile,
+                selectedPlaylistKey = primary.selectedKey,
+                customPlaylists = primary.playlists,
+                allPlaylistEntries = primary.entries,
+                importedSources = primary.sources,
+                allChannels = secondary.channels,
+                allVodItems = secondary.vods,
+                curatedContents = secondary.contents,
+                triageStreams = secondary.streams,
+                myList = secondary.myList,
+                watchHistory = secondary.history,
+            )
+        }
+            .flowOn(Dispatchers.Default)
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), com.example.domain.NetflixCatalogSnapshot())
+
     @OptIn(FlowPreview::class)
     private val debouncedQuery =
         _filterState.map { it.searchQuery }.debounce(150)
@@ -264,8 +500,10 @@ class MinhaTvViewModel(
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val activeChannel: StateFlow<ChannelEntity?> =
-        combine(repository.allChannels, _activeChannelId) { all, id ->
-            if (id == null) null else all.firstOrNull { it.id == id }
+        combine(repository.allChannels, _activeChannelId, _activeCuratedChannel) { all, id, curated ->
+            if (curated != null) curated
+            else if (id == null) null
+            else all.firstOrNull { it.id == id }
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
     val allVodItems: StateFlow<List<VodItemEntity>> =
@@ -344,10 +582,22 @@ class MinhaTvViewModel(
 
     init {
         localServer.start(allowLan = false)
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
+            val seeded = profileRepository.ensureDefaultProfiles()
+            val savedId = profileRepository.getLastActiveProfileId()
+            val chosen = seeded.firstOrNull { it.id == savedId } ?: seeded.firstOrNull()
+            if (chosen != null && _activeProfileId.value == null) {
+                _activeProfileId.value = chosen.id
+            }
             val refreshed = repository.refreshDueAutoUpdateSources()
             if (refreshed > 0) {
                 emitToast("$refreshed playlist(s) atualizada(s) automaticamente.")
+            }
+            runCatching { presetCatalogManager.syncFromAsset() }
+            curationJobManager.initializeOnBoot()
+            appUpdateManager.cleanupStaleApks()
+            if (Build.FINGERPRINT != "robolectric") {
+                checkForAppUpdates(manual = false)
             }
         }
         viewModelScope.launch {
@@ -371,6 +621,273 @@ class MinhaTvViewModel(
                     _selectedTab.value = AppTab.IMPORT
                 }
             }
+        }
+    }
+
+    // -------- Netflix Profiles, Watch Mode & Cinema Player Actions --------
+
+    fun selectProfile(
+        profile: com.example.data.local.UserProfileEntity,
+        pinAttempt: String = "",
+    ): Boolean {
+        if (profile.hasPin && !profileRepository.verifyPin(profile, pinAttempt)) {
+            emitToast("PIN incorreto para ${profile.name}.")
+            return false
+        }
+        _activeProfileId.value = profile.id
+        _selectedWatchPlaylistKey.value =
+            profile.preferredPlaylistId?.let { com.example.domain.NetflixCatalogEngine.customPlaylistKey(it) }
+        _watchSection.value = com.example.domain.WatchSection.HOME
+        _appMode.value = AppMode.WATCH
+        _showProfilePicker.value = false
+        viewModelScope.launch(Dispatchers.IO) {
+            profileRepository.setActiveProfile(profile.id)
+        }
+        return true
+    }
+
+    fun openProfilePicker() {
+        _isCinemaPlayerOpen.value = false
+        _showProfilePicker.value = true
+    }
+
+    fun closeProfilePicker() {
+        if (activeProfile.value != null) {
+            _showProfilePicker.value = false
+        }
+    }
+
+    fun createProfile(
+        name: String,
+        avatarKey: String,
+        accentColorHex: String,
+        isKids: Boolean,
+        isAdmin: Boolean,
+        rawPin: String,
+        preferredPlaylistId: Long?,
+    ) {
+        viewModelScope.launch {
+            profileRepository.createProfile(
+                name = name,
+                avatarKey = avatarKey,
+                accentColorHex = accentColorHex,
+                isKids = isKids,
+                isAdmin = isAdmin,
+                rawPin = rawPin,
+                preferredPlaylistId = preferredPlaylistId,
+            ).onSuccess { created ->
+                emitToast("Perfil \"${created.name}\" criado!")
+            }.onFailure { err ->
+                emitToast(err.message ?: "Não foi possível criar o perfil.")
+            }
+        }
+    }
+
+    fun updateProfile(
+        existing: com.example.data.local.UserProfileEntity,
+        name: String,
+        avatarKey: String,
+        accentColorHex: String,
+        isKids: Boolean,
+        isAdmin: Boolean,
+        newRawPin: String?,
+        preferredPlaylistId: Long?,
+    ) {
+        viewModelScope.launch {
+            profileRepository.updateProfile(
+                existing = existing,
+                name = name,
+                avatarKey = avatarKey,
+                accentColorHex = accentColorHex,
+                isKids = isKids,
+                isAdmin = isAdmin,
+                newRawPin = newRawPin,
+                preferredPlaylistId = preferredPlaylistId,
+            ).onSuccess { updated ->
+                if (_activeProfileId.value == updated.id && updated.preferredPlaylistId != null) {
+                    _selectedWatchPlaylistKey.value =
+                        com.example.domain.NetflixCatalogEngine.customPlaylistKey(updated.preferredPlaylistId)
+                }
+                emitToast("Perfil \"${updated.name}\" atualizado!")
+            }.onFailure { err ->
+                emitToast(err.message ?: "Não foi possível atualizar o perfil.")
+            }
+        }
+    }
+
+    fun deleteProfile(profileId: Long) {
+        viewModelScope.launch {
+            profileRepository.deleteProfile(profileId)
+                .onSuccess {
+                    if (_activeProfileId.value == profileId) {
+                        _activeProfileId.value = null
+                    }
+                    emitToast("Perfil removido.")
+                }
+                .onFailure { err ->
+                    emitToast(err.message ?: "Não foi possível remover o perfil.")
+                }
+        }
+    }
+
+    fun verifyAdminPin(pin: String, onResult: (Boolean) -> Unit) {
+        viewModelScope.launch {
+            val ok = profileRepository.verifyAnyAdminPin(pin)
+            if (!ok) emitToast("PIN de administrador incorreto.")
+            onResult(ok)
+        }
+    }
+
+    fun enterWatchMode(section: com.example.domain.WatchSection = _watchSection.value) {
+        _watchSection.value = section
+        _appMode.value = AppMode.WATCH
+        _showProfilePicker.value = false
+    }
+
+    fun enterAdminTab(tab: AppTab) {
+        _selectedTab.value = tab
+        _appMode.value = AppMode.ADMIN
+        _showProfilePicker.value = false
+        _isCinemaPlayerOpen.value = false
+    }
+
+    fun selectWatchSection(section: com.example.domain.WatchSection) {
+        _watchSection.value = section
+    }
+
+    fun selectSingleWatchPlaylist(playlistKey: String) {
+        _selectedWatchPlaylistKey.value = playlistKey
+        val opt = netflixCatalog.value.availablePlaylists.firstOrNull { it.key == playlistKey }
+        if (opt != null) {
+            emitToast("Exibindo somente: ${opt.name}")
+        }
+    }
+
+    fun updateWatchSearchQuery(query: String) {
+        _watchSearchQuery.value = query
+    }
+
+    fun toggleMyListForWatchItem(item: com.example.domain.WatchMediaItem) {
+        val profileId = activeProfile.value?.id ?: return
+        viewModelScope.launch {
+            val added =
+                profileRepository.toggleMyList(
+                    profileId = profileId,
+                    itemKey = item.itemKey,
+                    mediaCategory = item.category.name,
+                    title = item.title,
+                    posterUrl = item.posterUrl,
+                    groupTitle = item.groupTitle,
+                    streamUrl = item.streamUrl,
+                    channelId = item.channelId,
+                    vodId = item.vodId,
+                    contentId = item.contentId,
+                )
+            emitToast(if (added) "\"${item.title}\" adicionado à Minha Lista" else "\"${item.title}\" removido da Minha Lista")
+        }
+    }
+
+    fun playWatchItem(item: com.example.domain.WatchMediaItem) {
+        _activeWatchItem.value = item
+        _isCinemaPlayerOpen.value = true
+        lastSavedHistoryPosMs = -1L
+
+        val profileId = activeProfile.value?.id
+        if (profileId != null) {
+            viewModelScope.launch(Dispatchers.IO) {
+                profileRepository.recordWatchProgress(
+                    profileId = profileId,
+                    itemKey = item.itemKey,
+                    mediaCategory = item.category.name,
+                    title = item.title,
+                    subtitle = item.episodeCode ?: item.groupTitle,
+                    posterUrl = item.posterUrl,
+                    groupTitle = item.groupTitle,
+                    streamUrl = item.streamUrl,
+                    channelId = item.channelId,
+                    vodId = item.vodId,
+                    contentId = item.contentId,
+                    positionMs = item.resumePositionMs,
+                    durationMs = item.durationMs,
+                )
+            }
+        }
+
+        if (item.contentId != null) {
+            playCuratedContent(item.contentId)
+        } else {
+            _failoverState.value = null
+            val ch =
+                ChannelEntity(
+                    id = item.channelId ?: -(item.vodId ?: item.itemKey.hashCode().toLong()),
+                    sourceId = 0L,
+                    name = item.title,
+                    url = item.streamUrl,
+                    logoUrl = item.posterUrl,
+                    groupTitle = item.groupTitle,
+                    tvgId = "",
+                    userAgent = item.userAgent,
+                    referrer = item.referrer,
+                    rawExtinf = "",
+                    isFavorite = item.isFavorite,
+                )
+            _activeCuratedChannel.value = ch
+            _activeChannelId.value = ch.id
+            playerEngine.playChannel(ch, resumePositionMs = if (item.isLive) 0L else item.resumePositionMs)
+        }
+    }
+
+    fun playNextWatchItem() {
+        val current = _activeWatchItem.value ?: return
+        val catalog = netflixCatalog.value
+        val list =
+            when (current.category) {
+                com.example.domain.WatchMediaCategory.LIVE -> catalog.liveChannels
+                com.example.domain.WatchMediaCategory.MOVIE -> catalog.movies
+                com.example.domain.WatchMediaCategory.SERIES -> {
+                    val series =
+                        catalog.seriesGroups.firstOrNull { grp ->
+                            grp.seasons.values.flatten().any { it.itemKey == current.itemKey }
+                        }
+                    series?.seasons?.values?.flatten() ?: catalog.allItems
+                }
+            }
+        if (list.size <= 1) return
+        val idx = list.indexOfFirst { it.itemKey == current.itemKey }
+        val next = list[(idx + 1).mod(list.size)]
+        playWatchItem(next)
+    }
+
+    fun playPreviousWatchItem() {
+        val current = _activeWatchItem.value ?: return
+        val catalog = netflixCatalog.value
+        val list =
+            when (current.category) {
+                com.example.domain.WatchMediaCategory.LIVE -> catalog.liveChannels
+                com.example.domain.WatchMediaCategory.MOVIE -> catalog.movies
+                com.example.domain.WatchMediaCategory.SERIES -> {
+                    val series =
+                        catalog.seriesGroups.firstOrNull { grp ->
+                            grp.seasons.values.flatten().any { it.itemKey == current.itemKey }
+                        }
+                    series?.seasons?.values?.flatten() ?: catalog.allItems
+                }
+            }
+        if (list.size <= 1) return
+        val idx = list.indexOfFirst { it.itemKey == current.itemKey }
+        val prev = list[(idx - 1).mod(list.size)]
+        playWatchItem(prev)
+    }
+
+    fun closeCinemaPlayer() {
+        playerEngine.stop()
+        _isCinemaPlayerOpen.value = false
+    }
+
+    fun removeFromContinueWatching(itemKey: String) {
+        val profileId = activeProfile.value?.id ?: return
+        viewModelScope.launch {
+            profileRepository.removeFromContinueWatching(profileId, itemKey)
         }
     }
 
@@ -433,6 +950,8 @@ class MinhaTvViewModel(
     }
 
     fun playChannel(channel: ChannelEntity, expandOnPhone: Boolean = true) {
+        _activeCuratedChannel.value = null
+        _failoverState.value = null
         _activeChannelId.value = channel.id
         if (expandOnPhone) {
             _isPlayerExpandedOnPhone.value = true
@@ -453,6 +972,8 @@ class MinhaTvViewModel(
     fun closePhonePlayer() {
         _isPlayerExpandedOnPhone.value = false
         _isFullscreenPlayer.value = false
+        _activeCuratedChannel.value = null
+        _failoverState.value = null
         playerEngine.stop()
     }
 
@@ -1166,6 +1687,580 @@ class MinhaTvViewModel(
         }
     }
 
+    fun checkForAppUpdates(manual: Boolean = true, repoOverride: String? = null) {
+        if (_updateUiState.value.isChecking || _updateUiState.value.isDownloading) return
+        viewModelScope.launch {
+            _updateUiState.update {
+                it.copy(
+                    isChecking = true,
+                    errorMessage = null,
+                    upToDateMessage = null,
+                    githubRepo = repoOverride ?: appUpdateManager.getConfiguredRepo(),
+                )
+            }
+            appUpdateManager.checkForUpdates(repoOverride = repoOverride)
+                .onSuccess { updateInfo ->
+                    if (updateInfo != null) {
+                        _updateUiState.update {
+                            it.copy(
+                                isChecking = false,
+                                availableUpdate = updateInfo,
+                                upToDateMessage = null,
+                                bannerDismissedForTag = if (manual) null else it.bannerDismissedForTag,
+                                errorMessage = null,
+                                lastCheckedAt = System.currentTimeMillis(),
+                            )
+                        }
+                        if (manual) {
+                            emitToast("Nova versão v${updateInfo.versionName} encontrada!")
+                        }
+                    } else {
+                        _updateUiState.update {
+                            it.copy(
+                                isChecking = false,
+                                availableUpdate = null,
+                                downloadedApkPath = null,
+                                upToDateMessage = "Seu Minha TV já está na versão mais recente (v${it.currentVersionName}).",
+                                errorMessage = null,
+                                lastCheckedAt = System.currentTimeMillis(),
+                            )
+                        }
+                        if (manual) {
+                            emitToast("Você já está na versão mais recente!")
+                        }
+                    }
+                }
+                .onFailure { err ->
+                    _updateUiState.update {
+                        it.copy(
+                            isChecking = false,
+                            errorMessage = if (manual) (err.message ?: "Não foi possível verificar atualizações.") else null,
+                            lastCheckedAt = System.currentTimeMillis(),
+                        )
+                    }
+                    if (manual) {
+                        emitToast(err.message ?: "Erro ao verificar atualizações.")
+                    }
+                }
+        }
+    }
+
+    fun saveUpdateRepoAndScan(rawInput: String) {
+        val saved = appUpdateManager.setConfiguredRepo(rawInput)
+        if (saved == null) {
+            _updateUiState.update {
+                it.copy(errorMessage = "Informe um repositório válido no formato usuario/repositorio.")
+            }
+            return
+        }
+        _updateUiState.update { it.copy(githubRepo = saved, errorMessage = null) }
+        checkForAppUpdates(manual = true, repoOverride = saved)
+    }
+
+    fun downloadAndInstallAppUpdate() {
+        val update = _updateUiState.value.availableUpdate ?: return
+        if (_updateUiState.value.isDownloading) return
+        viewModelScope.launch {
+            _updateUiState.update {
+                it.copy(
+                    isDownloading = true,
+                    downloadProgress = 0f,
+                    downloadedBytes = 0L,
+                    totalBytes = update.apkSizeBytes,
+                    errorMessage = null,
+                    needsInstallPermission = false,
+                )
+            }
+            appUpdateManager.downloadUpdateApk(update) { downloaded, total ->
+                val progress = if (total > 0L) (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
+                _updateUiState.update {
+                    it.copy(
+                        downloadedBytes = downloaded,
+                        totalBytes = total,
+                        downloadProgress = progress,
+                    )
+                }
+            }.onSuccess { apkFile ->
+                _updateUiState.update {
+                    it.copy(
+                        isDownloading = false,
+                        downloadProgress = 1f,
+                        downloadedApkPath = apkFile.absolutePath,
+                        errorMessage = null,
+                    )
+                }
+                installDownloadedApk()
+            }.onFailure { err ->
+                _updateUiState.update {
+                    it.copy(
+                        isDownloading = false,
+                        errorMessage = err.message ?: "Erro ao baixar a atualização.",
+                    )
+                }
+                emitToast(err.message ?: "Erro ao baixar atualização.")
+            }
+        }
+    }
+
+    fun installDownloadedApk() {
+        val path = _updateUiState.value.downloadedApkPath ?: return
+        val apkFile = File(path)
+        if (!apkFile.exists()) {
+            _updateUiState.update {
+                it.copy(downloadedApkPath = null, errorMessage = "Arquivo APK não encontrado. Baixe novamente.")
+            }
+            return
+        }
+        if (!appUpdateManager.canInstallPackages()) {
+            _updateUiState.update { it.copy(needsInstallPermission = true) }
+            openInstallPermissionSettings()
+            return
+        }
+        _updateUiState.update { it.copy(needsInstallPermission = false, errorMessage = null) }
+        runCatching {
+            val intent = appUpdateManager.createInstallApkIntent(apkFile)
+            getApplication<Application>().startActivity(intent)
+            emitToast("Abrindo instalador do Android para atualizar por cima...")
+        }.onFailure { err ->
+            _updateUiState.update {
+                it.copy(errorMessage = err.message ?: "Não foi possível abrir o instalador do APK.")
+            }
+        }
+    }
+
+    fun openInstallPermissionSettings() {
+        runCatching {
+            val intent = appUpdateManager.createUnknownSourcesSettingsIntent()
+            getApplication<Application>().startActivity(intent)
+        }.onFailure {
+            emitToast("Abra Configurações > Apps > Minha TV > Instalar apps desconhecidos.")
+        }
+    }
+
+    fun dismissUpdateBanner() {
+        val tag = _updateUiState.value.availableUpdate?.tagName ?: return
+        _updateUiState.update { it.copy(bannerDismissedForTag = tag) }
+    }
+
+    // -------- Curation Studio Actions --------
+    fun testServerConnection(
+        kind: ServerKind,
+        baseUrl: String,
+        username: String,
+        password: String,
+        mac: String,
+        headers: Map<String, String>,
+    ) {
+        if (_isTestingServer.value) return
+        viewModelScope.launch {
+            _isTestingServer.value = true
+            _lastServerTestResult.value =
+                serverConnectionTester.testConnection(
+                    kind = kind,
+                    baseUrl = baseUrl,
+                    username = username,
+                    password = password,
+                    mac = mac,
+                    headers = headers,
+                )
+            _isTestingServer.value = false
+        }
+    }
+
+    fun clearServerTestResult() {
+        _lastServerTestResult.value = null
+    }
+
+    fun saveServer(submission: ServerFormSubmission) {
+        viewModelScope.launch {
+            curationRepository.saveServer(
+                existingId = submission.existingId,
+                label = submission.label,
+                kind = submission.kind,
+                baseUrl = submission.baseUrl,
+                username = submission.username,
+                password = submission.password,
+                mac = submission.mac,
+                headers = submission.headers,
+                enabled = submission.enabled,
+                priority = submission.priority,
+                maxConnections = submission.maxConnections,
+                lastCheckSummary = submission.lastCheckSummary,
+                lastCheckAt = System.currentTimeMillis(),
+            )
+            emitToast("Servidor \"${submission.label}\" salvo com credenciais protegidas!")
+        }
+    }
+
+    fun decryptServerForEdit(server: ServerEntity): DecryptedServerCredentials =
+        curationRepository.decryptServerCredentials(server)
+
+    fun toggleServerEnabled(serverId: Long, enabled: Boolean) {
+        viewModelScope.launch {
+            curationRepository.setServerEnabled(serverId, enabled)
+            emitToast(if (enabled) "Servidor ativado" else "Servidor desativado")
+        }
+    }
+
+    fun deleteServer(serverId: Long) {
+        viewModelScope.launch {
+            curationRepository.deleteServer(serverId)
+            emitToast("Servidor removido")
+        }
+    }
+
+    fun startServerIngest(serverId: Long, allowTmdbLookup: Boolean) {
+        curationJobManager.enqueueIngestJob(serverId, allowTmdbLookup)
+        emitToast("Ingestão em background iniciada!")
+    }
+
+    fun startServerProbe(serverId: Long?) {
+        curationJobManager.enqueueProbeJob(serverId)
+        emitToast("Verificação real de streams iniciada!")
+    }
+
+    fun pauseCurationJob(jobId: Long) = curationJobManager.pauseJob(jobId)
+
+    fun resumeCurationJob(jobId: Long) {
+        curationJobManager.resumeJob(jobId)
+        emitToast("Retomando job do ponto salvo...")
+    }
+
+    fun cancelCurationJob(jobId: Long) = curationJobManager.cancelJob(jobId)
+
+    fun updateTriageFilter(filter: TriageFilterState) {
+        _triageFilterState.value = filter
+    }
+
+    fun setStreamDecision(streamId: Long, decision: StreamDecision, labelForUndo: String = "") {
+        viewModelScope.launch {
+            curationRepository.setStreamDecision(streamId, decision, labelForUndo)
+        }
+    }
+
+    fun undoLastDecision() {
+        viewModelScope.launch {
+            val undone = curationRepository.undoLastDecision()
+            if (undone != null) {
+                emitToast("Desfeito: ${undone.label}")
+            }
+        }
+    }
+
+    fun bulkKeepAlive(serverId: Long?) {
+        viewModelScope.launch {
+            val count = curationRepository.bulkKeepAlive(serverId)
+            emitToast("$count streams vivos marcados como Manter.")
+        }
+    }
+
+    fun bulkKillDead(serverId: Long?) {
+        viewModelScope.launch {
+            val count = curationRepository.bulkKillDead(serverId)
+            emitToast("$count streams mortos marcados como Cortar.")
+        }
+    }
+
+    fun bulkKillSlowAbove(serverId: Long?, maxLatencyMs: Long) {
+        viewModelScope.launch {
+            val count = curationRepository.bulkKillSlowAbove(serverId, maxLatencyMs)
+            emitToast("$count streams acima de ${maxLatencyMs} ms marcados como Cortar.")
+        }
+    }
+
+    fun mergeDuplicateContent(duplicateId: Long, targetId: Long) {
+        viewModelScope.launch {
+            curationRepository.mergeDuplicateContent(duplicateId, targetId)
+            emitToast("Conteúdos mesclados.")
+        }
+    }
+
+    fun confirmDistinctContent(contentId: Long) {
+        viewModelScope.launch {
+            curationRepository.confirmDistinctContent(contentId)
+            emitToast("Marcado como títulos distintos.")
+        }
+    }
+
+    fun setPreferredServer(contentId: Long, serverId: Long?) {
+        viewModelScope.launch {
+            curationRepository.setPreferredServer(contentId, serverId)
+            val current = _failoverState.value
+            if (current != null && current.content?.id == contentId) {
+                val updatedContent = current.content.copy(preferredServerId = serverId)
+                _failoverState.value = current.copy(content = updatedContent)
+            }
+            emitToast(if (serverId == null) "Preferência removida." else "Servidor preferido fixado!")
+        }
+    }
+
+    fun exportCuratedM3uToUri(uri: Uri, includeDead: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val res = curationExporter.exportExtendedM3u(includeDead = includeDead, outputUri = uri.toString())
+                getApplication<Application>().contentResolver.openOutputStream(uri, "wt")?.bufferedWriter()?.use {
+                    it.write(res.contentText)
+                } ?: error("Não foi possível salvar o arquivo .m3u")
+                res.itemCount
+            }.onSuccess { count ->
+                emitToast("$count conteúdos exportados em M3U curado!")
+            }.onFailure { err ->
+                emitToast(err.message ?: "Erro ao exportar M3U curado.")
+            }
+        }
+    }
+
+    fun exportCuratedJsonToUri(uri: Uri, includeDead: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val res = curationExporter.exportInternalJson(includeDead = includeDead, outputUri = uri.toString())
+                getApplication<Application>().contentResolver.openOutputStream(uri, "wt")?.bufferedWriter()?.use {
+                    it.write(res.contentText)
+                } ?: error("Não foi possível salvar o arquivo .json")
+                res.itemCount
+            }.onSuccess { count ->
+                emitToast("$count conteúdos exportados em JSON interno!")
+            }.onFailure { err ->
+                emitToast(err.message ?: "Erro ao exportar JSON.")
+            }
+        }
+    }
+
+    fun saveScoreFloor(floor: Double) {
+        curationRepository.setMinServerScoreFloor(floor)
+        _minScoreFloor.value = floor
+        emitToast("Piso mínimo salvo: ${floor.toInt()}")
+    }
+
+    fun saveAudioPreference(pref: AudioPreference) {
+        curationRepository.setAudioPreference(pref)
+        _audioPreference.value = pref
+        emitToast("Preferência de áudio: ${pref.label}")
+    }
+
+    fun saveMaxStorageMb(mb: Int) {
+        curationRepository.setMaxStorageMb(mb)
+        _maxStorageMb.value = mb
+        emitToast("Limite de armazenamento atualizado: ${mb} MB")
+    }
+
+    fun saveOpenSubtitlesKey(key: String) {
+        curationRepository.setOpenSubtitlesApiKey(key)
+        _openSubtitlesKey.value = key.trim()
+        emitToast("Chave OpenSubtitles salva no Keystore!")
+    }
+
+    fun pruneOldDeadStreams(olderThanDays: Int) {
+        viewModelScope.launch {
+            val (streamsRemoved, contentsRemoved) = curationRepository.pruneDeadStreams(olderThanDays)
+            emitToast("Poda concluída: $streamsRemoved streams DEAD e $contentsRemoved conteúdos órfãos removidos.")
+        }
+    }
+
+    fun clearServerLogs() {
+        viewModelScope.launch {
+            curationRepository.clearLogs()
+            emitToast("Logs limpos.")
+        }
+    }
+
+    // -------- Curated Failover Playback + Quality + Subtitles --------
+    fun playCuratedContent(contentId: Long, expandOnPhone: Boolean = true) {
+        viewModelScope.launch {
+            val session = failoverController.prepareQueue(contentId)
+            _failoverState.value = session
+            _openSubtitleResults.value = emptyList()
+            val activeOpt = session.activeOption
+            if (activeOpt == null) {
+                emitToast(session.lastErrorDetail.ifBlank { "Nenhum servidor disponível." })
+                return@launch
+            }
+            if (expandOnPhone) {
+                _isPlayerExpandedOnPhone.value = true
+            }
+            launchCuratedOption(session, activeOpt)
+        }
+    }
+
+    fun switchCuratedServerManually(streamId: Long) {
+        val current = _failoverState.value ?: return
+        val nextSession = failoverController.switchManuallyToServer(current, streamId)
+        _failoverState.value = nextSession
+        val activeOpt = nextSession.activeOption ?: return
+        launchCuratedOption(nextSession, activeOpt)
+    }
+
+    private fun handleCuratedPlaybackFailure(reason: String) {
+        val current = _failoverState.value ?: return
+        viewModelScope.launch {
+            val updated = failoverController.handleAutomaticFailure(current, reason)
+            _failoverState.value = updated
+            if (updated.allFailed) {
+                playerEngine.showAllServersFailedError(updated.lastErrorDetail)
+            } else {
+                updated.lastSwitchToast?.let { emitToast(it) }
+                updated.activeOption?.let { nextOpt ->
+                    launchCuratedOption(updated, nextOpt)
+                }
+            }
+        }
+    }
+
+    private fun launchCuratedOption(session: FailoverSessionState, opt: RankedStreamOption) {
+        val title = session.content?.title ?: opt.stream.rawTitle.ifBlank { "Curadoria" }
+        val creds = curationRepository.decryptServerCredentials(opt.server)
+        val rawTarget = opt.stream.resolvedUrl.ifBlank { opt.stream.rawUrl }
+        val isHls = rawTarget.lowercase().contains(".m3u8")
+        val playUrl =
+            if (!isHls && localServer.status.value.isRunning) {
+                localServer.status.value.proxyUrlForStream(opt.stream.id)
+            } else {
+                rawTarget
+            }
+        _activeChannelId.value = null
+        _activeCuratedChannel.value =
+            ChannelEntity(
+                id = -opt.stream.contentId,
+                sourceId = opt.server.id,
+                name = title,
+                url = rawTarget,
+                logoUrl = session.content?.poster.orEmpty(),
+                groupTitle = "${opt.server.label} • ${opt.stream.groupTitle}".trim(' ', '•'),
+                tvgId = opt.stream.tvgId,
+                userAgent = creds.headers["User-Agent"].orEmpty(),
+                referrer = creds.headers["Referer"].orEmpty(),
+                rawExtinf = "",
+                latencyMs = opt.stream.latencyMs,
+            )
+        playerEngine.playCuratedStream(
+            contentId = opt.stream.contentId,
+            title = title,
+            streamUrl = playUrl,
+            headers = creds.headers,
+            resumePositionMs = session.resumePositionMs,
+        )
+    }
+
+    fun selectVideoQuality(option: VideoQualityTrack?) = playerEngine.selectVideoQuality(option)
+
+    fun attachLocalSubtitle(uri: Uri, label: String) = playerEngine.attachSubtitle(uri, label)
+
+    fun clearSubtitle() = playerEngine.clearSubtitle()
+
+    fun searchOpenSubtitles(query: String, imdbId: String?) {
+        viewModelScope.launch {
+            _isSearchingSubtitles.value = true
+            openSubtitlesClient.searchSubtitles(
+                query = query,
+                imdbId = imdbId,
+                apiKey = curationRepository.getOpenSubtitlesApiKey(),
+            ).onSuccess { list ->
+                _openSubtitleResults.value = list
+                if (list.isEmpty()) emitToast("Nenhuma legenda encontrada no OpenSubtitles.")
+            }.onFailure { err ->
+                emitToast(err.message ?: "Erro ao buscar legendas.")
+            }
+            _isSearchingSubtitles.value = false
+        }
+    }
+
+    fun applyOpenSubtitle(candidate: OpenSubtitleCandidate) {
+        viewModelScope.launch {
+            openSubtitlesClient.downloadSubtitleToCache(
+                fileId = candidate.fileId,
+                fileName = candidate.fileName,
+                apiKey = curationRepository.getOpenSubtitlesApiKey(),
+            ).onSuccess { uri ->
+                playerEngine.attachSubtitle(uri, candidate.fileName)
+                emitToast("Legenda aplicada: ${candidate.fileName}")
+            }.onFailure { err ->
+                emitToast(err.message ?: "Erro ao baixar legenda.")
+            }
+        }
+    }
+
+    // -------- Preset Catalog, Debrid Config & Schema Migration Actions --------
+    fun adoptPreset(serverId: Long) {
+        viewModelScope.launch {
+            presetCatalogManager.adoptPreset(serverId)
+            emitToast("Fonte recomendada adicionada aos seus servidores!")
+        }
+    }
+
+    fun adoptAllPresetsByTag(tag: String) {
+        viewModelScope.launch {
+            val count = presetCatalogManager.adoptAllByTag(tag)
+            emitToast(
+                if (count > 0) "$count fonte(s) da tag \"$tag\" adicionada(s)!"
+                else "Nenhuma nova fonte sem Debrid pendente na tag \"$tag\"."
+            )
+        }
+    }
+
+    fun unlinkPreset(serverId: Long) {
+        viewModelScope.launch {
+            curationRepository.deleteServer(serverId)
+            emitToast("Vínculo da fonte recomendada removido.")
+        }
+    }
+
+    fun validateDebridKey(provider: com.example.data.model.DebridProvider, apiKey: String) {
+        viewModelScope.launch {
+            _debridValidationState.value = com.example.data.model.DebridValidationResult(isChecking = true)
+            val result = debridManager.validateApiKey(provider, apiKey)
+            _debridValidationState.value = result
+            if (result.isExpiringSoon) {
+                emitToast(result.message)
+            }
+        }
+    }
+
+    fun saveDebridAddon(submission: com.example.ui.screens.DebridAddonSubmission) {
+        viewModelScope.launch {
+            val validation = _debridValidationState.value
+            debridManager.saveValidatedDebridAddon(
+                serverLabel = submission.serverLabel,
+                addonTemplateUrl = submission.addonTemplateUrl,
+                provider = submission.provider,
+                apiKey = submission.apiKey,
+                qualityFilters = submission.qualityFilters,
+                languageFilters = submission.languageFilters,
+                validation = validation,
+            ).onSuccess {
+                _debridValidationState.value = com.example.data.model.DebridValidationResult()
+                emitToast("Addon \"${submission.serverLabel}\" salvo com chave protegida no Keystore!")
+            }.onFailure { err ->
+                emitToast(err.message ?: "Não foi possível salvar o addon Debrid.")
+            }
+        }
+    }
+
+    fun rotateDebridKey(configId: Long, newApiKey: String) {
+        viewModelScope.launch {
+            debridManager.rotateDebridKey(configId, newApiKey)
+                .onSuccess { rebuilt ->
+                    emitToast("Chave rotacionada! $rebuilt addon(s) derivados remontados automaticamente.")
+                }
+                .onFailure { err ->
+                    emitToast(err.message ?: "Falha ao validar nova chave Debrid.")
+                }
+        }
+    }
+
+    fun runMigrationDryRun() {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val db = container.database.openHelper.writableDatabase
+                com.example.data.local.SchemaMigrationEngine.runMigration(db, dryRun = true)
+            }.onSuccess { report ->
+                _lastMigrationReport.value = report.details
+                emitToast("Simulação (Dry-Run) concluída!")
+            }.onFailure { err ->
+                _lastMigrationReport.value = "Erro no Dry-Run: ${err.message}"
+            }
+        }
+    }
+
     fun emitToast(message: String) {
         _snackbarMessages.tryEmit(message)
     }
@@ -1185,3 +2280,21 @@ class MinhaTvViewModel(
         }
     }
 }
+
+private data class WatchPrimaryInput(
+    val profile: com.example.data.local.UserProfileEntity?,
+    val selectedKey: String?,
+    val playlists: List<CustomPlaylistEntity>,
+    val entries: List<PlaylistEntryWithChannel>,
+    val sources: List<PlaylistSourceEntity>,
+)
+
+private data class WatchSecondaryInput(
+    val channels: List<ChannelEntity>,
+    val vods: List<VodItemEntity>,
+    val contents: List<ContentEntity>,
+    val streams: List<TriageStreamRow>,
+    val myList: List<com.example.data.local.ProfileMyListEntity>,
+    val history: List<com.example.data.local.ProfileWatchHistoryEntity>,
+)
+

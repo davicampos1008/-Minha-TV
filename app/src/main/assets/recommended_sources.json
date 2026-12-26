@@ -1,0 +1,32 @@
+[
+  {
+    "id": "cinemeta",
+    "label": "Cinemeta (metadados IMDb)",
+    "kind": "addon",
+    "base_url": "https://v3-cinemeta.strem.io/manifest.json",
+    "tags": ["metadados"],
+    "needs_debrid": false,
+    "enabled_by_default": false,
+    "note": "catálogo apenas"
+  },
+  {
+    "id": "webstreamr",
+    "label": "WebStreamr (HTTP, sem debrid)",
+    "kind": "addon",
+    "base_url": "https://webstreamr.hayd.uk/manifest.json",
+    "tags": ["filmes", "series"],
+    "needs_debrid": false,
+    "enabled_by_default": false,
+    "note": "funciona sem conta paga"
+  },
+  {
+    "id": "torrentio-rd",
+    "label": "Torrentio + Real-Debrid",
+    "kind": "addon",
+    "base_url": "https://torrentio.strem.fun/manifest.json",
+    "tags": ["filmes", "series"],
+    "needs_debrid": true,
+    "enabled_by_default": false,
+    "note": "exige chave de debrid"
+  }
+]

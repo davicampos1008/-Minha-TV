@@ -259,6 +259,38 @@ interface MinhaTvDao {
             c.curationStatus AS curationStatus
         FROM custom_playlist_entries e
         INNER JOIN channels c ON e.channelId = c.id
+        ORDER BY e.playlistId ASC, e.sortOrder ASC
+        """
+    )
+    fun observeAllPlaylistEntries(): Flow<List<PlaylistEntryWithChannel>>
+
+    @Query(
+        """
+        SELECT
+            e.id AS entryId,
+            e.playlistId AS playlistId,
+            e.channelId AS channelId,
+            e.customName AS customName,
+            e.customGroup AS customGroup,
+            e.customLogoUrl AS customLogoUrl,
+            e.sortOrder AS sortOrder,
+            c.url AS url,
+            c.tvgId AS tvgId,
+            c.userAgent AS userAgent,
+            c.referrer AS referrer,
+            c.status AS status,
+            c.statusReason AS statusReason,
+            c.latencyMs AS latencyMs,
+            c.securityLevel AS securityLevel,
+            c.securitySummary AS securitySummary,
+            c.isFavorite AS isFavorite,
+            c.normKey AS normKey,
+            c.resolution AS resolution,
+            c.bestUrl AS bestUrl,
+            c.score AS score,
+            c.curationStatus AS curationStatus
+        FROM custom_playlist_entries e
+        INNER JOIN channels c ON e.channelId = c.id
         WHERE e.playlistId = :playlistId
         ORDER BY e.sortOrder ASC
         """

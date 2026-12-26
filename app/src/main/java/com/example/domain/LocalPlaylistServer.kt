@@ -1,7 +1,13 @@
 package com.example.domain
 
+import com.example.curation.CurationExporter
+import com.example.data.local.CurationDao
 import com.example.data.local.MinhaTvDao
+import com.example.data.local.TriageStreamRow
+import com.example.data.model.ContentKind
 import com.example.data.model.ExportChannel
+import com.example.data.model.SecurityLevel
+import com.example.data.repository.CurationRepository
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.Inet4Address
@@ -9,6 +15,8 @@ import java.net.InetAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.URLDecoder
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -17,6 +25,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
 
 data class LocalServerStatus(
     val isRunning: Boolean = false,
@@ -24,23 +36,47 @@ data class LocalServerStatus(
     val allowLan: Boolean = false,
     val localIp: String = "127.0.0.1",
 ) {
-    fun playlistUrl(playlistId: Long): String {
+    fun baseUrl(): String {
         val host = if (allowLan && localIp.isNotBlank()) localIp else "127.0.0.1"
-        return "http://$host:$port/lista/$playlistId.m3u"
+        return "http://$host:$port"
     }
+
+    fun playlistUrl(playlistId: Long): String = "${baseUrl()}/lista/$playlistId.m3u"
+
+    fun curatedM3uUrl(): String = "${baseUrl()}/curado.m3u"
+
+    fun curatedJsonUrl(): String = "${baseUrl()}/curado.json"
+
+    fun xtreamApiUrl(): String = "${baseUrl()}/player_api.php"
+
+    fun proxyUrlForStream(streamId: Long): String = "http://127.0.0.1:$port/proxy?streamId=$streamId"
 }
 
 /**
- * Lightweight HTTP server on the device so any external player (VLC, Kodi, TiviMate, Smart TV)
- * using the playlist link receives automatic real-time updates whenever the user edits or
- * refreshes playlists inside Minha TV.
+ * Local loopback/LAN HTTP server providing:
+ * 1. Live custom M3U playlists (/lista/{id}.m3u)
+ * 2. Curated M3U (/curado.m3u, /get.php) & Internal JSON (/curado.json)
+ * 3. Virtual Xtream panel endpoints (/player_api.php, /movie/..., /live/..., /series/...)
+ * 4. Range-supporting local HTTP proxy (/proxy?streamId=...) injecting per-server headers
  */
 class LocalPlaylistServer(
     private val dao: MinhaTvDao,
     private val scope: CoroutineScope,
+    private val curationDao: CurationDao? = null,
+    private val curationRepository: CurationRepository? = null,
+    private val curationExporter: CurationExporter? = null,
+    baseHttpClient: OkHttpClient = OkHttpClient(),
 ) {
     private val _status = MutableStateFlow(LocalServerStatus())
     val status: StateFlow<LocalServerStatus> = _status.asStateFlow()
+
+    private val proxyClient =
+        baseHttpClient.newBuilder()
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
 
     private var serverSocket: ServerSocket? = null
     private var acceptJob: Job? = null
@@ -52,8 +88,8 @@ class LocalPlaylistServer(
                 val bindAddr =
                     if (allowLan) InetAddress.getByName("0.0.0.0") else InetAddress.getByName("127.0.0.1")
                 val socket =
-                    runCatching { ServerSocket(8787, 16, bindAddr) }
-                        .getOrElse { ServerSocket(0, 16, bindAddr) }
+                    runCatching { ServerSocket(8787, 32, bindAddr) }
+                        .getOrElse { ServerSocket(0, 32, bindAddr) }
                 serverSocket = socket
                 val port = socket.localPort
                 val lanIp = if (allowLan) findLocalIpv4() else "127.0.0.1"
@@ -78,7 +114,11 @@ class LocalPlaylistServer(
         if (_status.value.isRunning) {
             start(allowLan)
         } else {
-            _status.value = _status.value.copy(allowLan = allowLan, localIp = if (allowLan) findLocalIpv4() else "127.0.0.1")
+            _status.value =
+                _status.value.copy(
+                    allowLan = allowLan,
+                    localIp = if (allowLan) findLocalIpv4() else "127.0.0.1",
+                )
         }
     }
 
@@ -92,14 +132,33 @@ class LocalPlaylistServer(
 
     private suspend fun handleClient(client: Socket) {
         client.use { socket ->
-            socket.soTimeout = 5000
+            socket.soTimeout = 15_000
             val reader = BufferedReader(InputStreamReader(socket.getInputStream()))
             val requestLine = reader.readLine() ?: return
-            val path = requestLine.split(' ').getOrNull(1)?.substringBefore('?') ?: "/"
+            val rawTarget = requestLine.split(' ').getOrNull(1) ?: "/"
+            val path = rawTarget.substringBefore('?')
+            val queryParams = parseQuery(rawTarget.substringAfter('?', ""))
 
-            val responseBody: String
-            val contentType: String
+            val requestHeaders = LinkedHashMap<String, String>()
+            while (true) {
+                val hLine = reader.readLine() ?: break
+                if (hLine.isBlank()) break
+                val colon = hLine.indexOf(':')
+                if (colon > 0) {
+                    requestHeaders[hLine.substring(0, colon).trim().lowercase()] =
+                        hLine.substring(colon + 1).trim()
+                }
+            }
+
+            if (path == "/proxy") {
+                handleProxyStream(socket, queryParams, requestHeaders)
+                return
+            }
+
             var statusLine = "200 OK"
+            var contentType = "text/plain; charset=utf-8"
+            var extraHeader = ""
+            val responseBody: String
 
             when {
                 path.startsWith("/lista/") && path.endsWith(".m3u") -> {
@@ -125,36 +184,335 @@ class LocalPlaylistServer(
                     } else {
                         statusLine = "404 Not Found"
                         responseBody = "#EXTM3U\n# Playlist nao encontrada\n"
-                        contentType = "text/plain; charset=utf-8"
                     }
                 }
+
+                path == "/curado.m3u" || path == "/get.php" -> {
+                    val includeDead = queryParams["includeDead"] == "1"
+                    val res = curationExporter?.exportExtendedM3u(includeDead = includeDead)
+                    responseBody = res?.contentText ?: "#EXTM3U\n"
+                    contentType = "audio/x-mpegurl; charset=utf-8"
+                }
+
+                path == "/curado.json" -> {
+                    val includeDead = queryParams["includeDead"] == "1"
+                    val res = curationExporter?.exportInternalJson(includeDead = includeDead)
+                    responseBody = res?.contentText ?: "[]"
+                    contentType = "application/json; charset=utf-8"
+                }
+
+                path == "/player_api.php" -> {
+                    responseBody = buildVirtualXtreamResponse(queryParams)
+                    contentType = "application/json; charset=utf-8"
+                }
+
+                path.startsWith("/movie/") || path.startsWith("/live/") || path.startsWith("/series/") -> {
+                    val lastSeg = path.substringAfterLast('/').substringBefore('.')
+                    val streamId = lastSeg.toLongOrNull()
+                    val stream = if (streamId != null) curationDao?.getStreamById(streamId) else null
+                    if (stream != null) {
+                        val target = "${_status.value.baseUrl()}/proxy?streamId=${stream.id}"
+                        statusLine = "302 Found"
+                        extraHeader = "Location: $target\r\n"
+                        responseBody = ""
+                    } else {
+                        statusLine = "404 Not Found"
+                        responseBody = "Stream nao encontrado"
+                    }
+                }
+
                 else -> {
                     val playlists = dao.getAllCustomPlaylists()
                     val base = _status.value
                     responseBody =
                         buildString {
-                            appendLine("Minha TV - Servidor Local de Playlists")
+                            appendLine("Minha TV - Servidor Local (Curadoria & Xtream Virtual)")
+                            appendLine("- Curado M3U: ${base.curatedM3uUrl()}")
+                            appendLine("- Curado JSON: ${base.curatedJsonUrl()}")
+                            appendLine("- Xtream Virtual API: ${base.xtreamApiUrl()}")
                             playlists.forEach { p ->
                                 appendLine("- ${p.name}: ${base.playlistUrl(p.id)}")
                             }
                         }
-                    contentType = "text/plain; charset=utf-8"
                 }
             }
 
             val bytes = responseBody.toByteArray(Charsets.UTF_8)
             val headers =
                 "HTTP/1.1 $statusLine\r\n" +
+                    extraHeader +
                     "Content-Type: $contentType\r\n" +
                     "Content-Length: ${bytes.size}\r\n" +
+                    "Access-Control-Allow-Origin: *\r\n" +
                     "Cache-Control: no-store, no-cache, must-revalidate\r\n" +
                     "Connection: close\r\n\r\n"
             socket.getOutputStream().apply {
                 write(headers.toByteArray(Charsets.US_ASCII))
-                write(bytes)
+                if (bytes.isNotEmpty()) write(bytes)
                 flush()
             }
         }
+    }
+
+    private suspend fun buildVirtualXtreamResponse(params: Map<String, String>): String {
+        val action = params["action"].orEmpty().lowercase()
+        val rows = curationDao?.getExportableStreamsSync(includeDead = false).orEmpty()
+        val bestByContent = deduplicateBest(rows)
+
+        return when (action) {
+            "get_vod_categories", "get_live_categories", "get_series_categories" -> {
+                val targetKinds =
+                    when (action) {
+                        "get_live_categories" -> setOf(ContentKind.CHANNEL)
+                        "get_series_categories" -> setOf(ContentKind.SERIES, ContentKind.EPISODE)
+                        else -> setOf(ContentKind.MOVIE)
+                    }
+                val groups =
+                    bestByContent
+                        .filter { it.contentKind in targetKinds }
+                        .map { it.groupTitle.ifBlank { "Geral" } }
+                        .distinct()
+                        .sorted()
+                val arr = JSONArray()
+                groups.forEachIndexed { idx, grp ->
+                    arr.put(
+                        JSONObject()
+                            .put("category_id", "${idx + 1}")
+                            .put("category_name", grp)
+                            .put("parent_id", 0)
+                    )
+                }
+                arr.toString()
+            }
+
+            "get_vod_streams" -> {
+                val arr = JSONArray()
+                bestByContent
+                    .filter { it.contentKind == ContentKind.MOVIE }
+                    .forEach { row ->
+                        arr.put(
+                            JSONObject()
+                                .put("num", row.streamId)
+                                .put("name", row.contentTitle)
+                                .put("stream_type", "movie")
+                                .put("stream_id", row.streamId)
+                                .put("stream_icon", row.tvgLogo.ifBlank { row.poster })
+                                .put("category_id", "1")
+                                .put("container_extension", row.container.ifBlank { "mp4" })
+                                .put("rating", (row.score / 10.0))
+                        )
+                    }
+                arr.toString()
+            }
+
+            "get_live_streams" -> {
+                val arr = JSONArray()
+                bestByContent
+                    .filter { it.contentKind == ContentKind.CHANNEL }
+                    .forEach { row ->
+                        arr.put(
+                            JSONObject()
+                                .put("num", row.streamId)
+                                .put("name", row.contentTitle)
+                                .put("stream_type", "live")
+                                .put("stream_id", row.streamId)
+                                .put("stream_icon", row.tvgLogo.ifBlank { row.poster })
+                                .put("epg_channel_id", row.tvgId)
+                                .put("category_id", "1")
+                        )
+                    }
+                arr.toString()
+            }
+
+            "get_series" -> {
+                val arr = JSONArray()
+                bestByContent
+                    .filter { it.contentKind == ContentKind.SERIES || it.contentKind == ContentKind.EPISODE }
+                    .groupBy { it.contentTitle }
+                    .entries
+                    .forEachIndexed { idx, (title, eps) ->
+                        val first = eps.first()
+                        arr.put(
+                            JSONObject()
+                                .put("num", idx + 1)
+                                .put("series_id", first.contentId)
+                                .put("name", title)
+                                .put("cover", first.poster)
+                                .put("category_id", "1")
+                        )
+                    }
+                arr.toString()
+            }
+
+            "get_series_info" -> {
+                val seriesId = params["series_id"]?.toLongOrNull()
+                val targetContent = if (seriesId != null) curationDao?.getContentById(seriesId) else null
+                val matchingEps =
+                    if (targetContent != null) {
+                        bestByContent.filter {
+                            it.contentTitle.equals(targetContent.title, ignoreCase = true) &&
+                                (it.contentKind == ContentKind.EPISODE || it.contentKind == ContentKind.SERIES)
+                        }
+                    } else {
+                        emptyList()
+                    }
+                val episodesObj = JSONObject()
+                matchingEps.groupBy { it.season ?: 1 }.forEach { (season, list) ->
+                    val epArr = JSONArray()
+                    list.sortedBy { it.episode ?: 0 }.forEach { ep ->
+                        epArr.put(
+                            JSONObject()
+                                .put("id", ep.streamId.toString())
+                                .put("episode_num", ep.episode ?: 1)
+                                .put("season", season)
+                                .put("title", ep.contentTitle)
+                                .put("container_extension", ep.container.ifBlank { "mp4" })
+                        )
+                    }
+                    episodesObj.put(season.toString(), epArr)
+                }
+                JSONObject()
+                    .put("episodes", episodesObj)
+                    .put("info", JSONObject().put("name", targetContent?.title.orEmpty()))
+                    .toString()
+            }
+
+            else -> {
+                // Standard Xtream Auth Handshake Info
+                val status = _status.value
+                JSONObject()
+                    .put(
+                        "user_info",
+                        JSONObject()
+                            .put("username", "minhatv")
+                            .put("status", "Active")
+                            .put("auth", 1)
+                            .put("exp_date", "4102444800")
+                            .put("max_connections", "10")
+                            .put("active_cons", "1"),
+                    )
+                    .put(
+                        "server_info",
+                        JSONObject()
+                            .put("url", status.localIp)
+                            .put("port", status.port.toString())
+                            .put("server_protocol", "http"),
+                    )
+                    .toString()
+            }
+        }
+    }
+
+    /**
+     * Local HTTP proxy with Range passthrough and per-server decrypted header injection.
+     * Restricted strictly to streams registered in the local SQLite database.
+     */
+    private suspend fun handleProxyStream(
+        socket: Socket,
+        queryParams: Map<String, String>,
+        inboundHeaders: Map<String, String>,
+    ) {
+        val streamId = queryParams["streamId"]?.toLongOrNull()
+        val stream = if (streamId != null) curationDao?.getStreamById(streamId) else null
+        if (stream == null) {
+            writeErrorResponse(socket, "404 Not Found", "Stream nao encontrado no banco")
+            return
+        }
+        val targetUrl = stream.resolvedUrl.ifBlank { stream.rawUrl }
+        if (LinkSecurityAnalyzer.analyzeUrl(targetUrl).level == SecurityLevel.DANGEROUS) {
+            writeErrorResponse(socket, "403 Forbidden", "URL bloqueada por seguranca")
+            return
+        }
+
+        val server = curationDao?.getServerById(stream.serverId)
+        val serverHeaders =
+            if (server != null && curationRepository != null) {
+                curationRepository.decryptServerCredentials(server).headers
+            } else {
+                emptyMap()
+            }
+
+        val reqBuilder = Request.Builder().url(targetUrl).get()
+        var hasUa = false
+        serverHeaders.forEach { (k, v) ->
+            if (k.equals("User-Agent", ignoreCase = true)) hasUa = true
+            if (k.isNotBlank() && v.isNotBlank()) reqBuilder.header(k, v)
+        }
+        if (!hasUa) reqBuilder.header("User-Agent", "MinhaTV/1.0 (Android Proxy)")
+        inboundHeaders["range"]?.let { reqBuilder.header("Range", it) }
+
+        runCatching {
+            proxyClient.newCall(reqBuilder.build()).execute().use { upstream ->
+                val out = socket.getOutputStream()
+                val ct = upstream.header("Content-Type") ?: "application/octet-stream"
+                val contentRange = upstream.header("Content-Range")
+                val acceptRanges = upstream.header("Accept-Ranges") ?: "bytes"
+                val contentLen = upstream.header("Content-Length")
+
+                val headerBlock =
+                    buildString {
+                        append("HTTP/1.1 ${upstream.code} ${upstream.message.ifBlank { "OK" }}\r\n")
+                        append("Content-Type: $ct\r\n")
+                        append("Accept-Ranges: $acceptRanges\r\n")
+                        if (!contentRange.isNullOrBlank()) append("Content-Range: $contentRange\r\n")
+                        if (!contentLen.isNullOrBlank()) append("Content-Length: $contentLen\r\n")
+                        append("Access-Control-Allow-Origin: *\r\n")
+                        append("Connection: close\r\n\r\n")
+                    }
+                out.write(headerBlock.toByteArray(Charsets.US_ASCII))
+
+                val buf = ByteArray(32 * 1024)
+                upstream.body?.byteStream()?.use { input ->
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                    }
+                }
+                out.flush()
+            }
+        }.onFailure {
+            runCatching { writeErrorResponse(socket, "502 Bad Gateway", it.message ?: "Erro proxy") }
+        }
+    }
+
+    private fun writeErrorResponse(socket: Socket, status: String, body: String) {
+        val bytes = body.toByteArray(Charsets.UTF_8)
+        val headers =
+            "HTTP/1.1 $status\r\n" +
+                "Content-Type: text/plain; charset=utf-8\r\n" +
+                "Content-Length: ${bytes.size}\r\n" +
+                "Connection: close\r\n\r\n"
+        socket.getOutputStream().apply {
+            write(headers.toByteArray(Charsets.US_ASCII))
+            write(bytes)
+            flush()
+        }
+    }
+
+    private fun deduplicateBest(rows: List<TriageStreamRow>): List<TriageStreamRow> {
+        val best = LinkedHashMap<String, TriageStreamRow>()
+        for (row in rows) {
+            val cur = best[row.canonicalKey]
+            if (cur == null || row.score > cur.score) {
+                best[row.canonicalKey] = row
+            }
+        }
+        return best.values.toList()
+    }
+
+    private fun parseQuery(query: String): Map<String, String> {
+        if (query.isBlank()) return emptyMap()
+        val map = LinkedHashMap<String, String>()
+        query.split('&').forEach { pair ->
+            val idx = pair.indexOf('=')
+            if (idx > 0) {
+                val k = runCatching { URLDecoder.decode(pair.substring(0, idx), "UTF-8") }.getOrDefault(pair.substring(0, idx))
+                val v = runCatching { URLDecoder.decode(pair.substring(idx + 1), "UTF-8") }.getOrDefault(pair.substring(idx + 1))
+                map[k] = v
+            }
+        }
+        return map
     }
 
     private fun findLocalIpv4(): String {

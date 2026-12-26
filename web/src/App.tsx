@@ -1,16 +1,25 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { CloudDownload, Film, ListMusic, Tv } from 'lucide-react';
+import { CloudDownload, Film, ListMusic, RefreshCw, Tv, X } from 'lucide-react';
 import { AppTab, BatchTestProgress, Channel, CurationStatus, CustomPlaylist, PlaylistSource, VodItem, VodSource } from './types';
 import { loadSnapshot, saveSnapshot } from './utils/db';
 import { computeChannelScore, formatExtinfBlock, normalizeChannelKey, parseM3u } from './utils/m3u';
 import { analyzeUrlSecurity } from './utils/security';
 import { probeChannelStream } from './utils/batchTester';
 import { classifyVodLinkKind, extractVodMetadata, isM3uChannelVod, parseVodRepository } from './utils/vodParser';
+import {
+  checkForWindowsUpdate,
+  DesktopUpdateInfo,
+  getDefaultAppVersion,
+  getDefaultGithubRepo,
+  isAllowedGitHubUrl,
+  saveGithubRepo,
+} from './utils/updater';
 import { ImportView } from './components/ImportView';
 import { VirtualizedChannels } from './components/VirtualizedChannels';
 import { PlaylistsView } from './components/PlaylistsView';
 import { PlayerView } from './components/PlayerView';
 import { VodView } from './components/VodView';
+import { UpdateModal } from './components/UpdateModal';
 
 function uid(): string {
   return Math.random().toString(36).slice(2) + Date.now().toString(36);
@@ -31,6 +40,24 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
 
+  // Auto-update & in-place overwrite state (Windows Desktop + Web PWA)
+  const isDesktop = Boolean(typeof window !== 'undefined' && window.minhaTvDesktop?.isDesktop);
+  const [appVersion, setAppVersion] = useState<string>(() => getDefaultAppVersion());
+  const [isPortable, setIsPortable] = useState<boolean>(false);
+  const [githubRepo, setGithubRepo] = useState<string>(() => getDefaultGithubRepo());
+  const [updateModalOpen, setUpdateModalOpen] = useState<boolean>(false);
+  const [isCheckingUpdate, setIsCheckingUpdate] = useState<boolean>(false);
+  const [availableUpdate, setAvailableUpdate] = useState<DesktopUpdateInfo | null>(null);
+  const [updateBannerDismissedTag, setUpdateBannerDismissedTag] = useState<string | null>(null);
+  const [upToDateMessage, setUpToDateMessage] = useState<string | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [isDownloadingUpdate, setIsDownloadingUpdate] = useState<boolean>(false);
+  const [downloadProgress, setDownloadProgress] = useState<{ downloaded: number; total: number; percent: number }>({
+    downloaded: 0,
+    total: 0,
+    percent: 0,
+  });
+
   const [batchProgress, setBatchProgress] = useState<BatchTestProgress>({
     isRunning: false,
     isPaused: false,
@@ -48,6 +75,133 @@ export default function App() {
     setToast(msg);
     setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3200);
   };
+
+  const scanForUpdates = async (
+    manual: boolean,
+    opts?: { repo?: string; version?: string; portable?: boolean }
+  ) => {
+    if (isCheckingUpdate || isDownloadingUpdate) return;
+    const repoToCheck = opts?.repo ?? githubRepo;
+    const verToCheck = opts?.version ?? appVersion;
+    const portableMode = opts?.portable ?? isPortable;
+
+    setIsCheckingUpdate(true);
+    setUpdateError(null);
+    if (manual) setUpToDateMessage(null);
+
+    try {
+      const found = await checkForWindowsUpdate(repoToCheck, verToCheck, portableMode);
+      if (found) {
+        setAvailableUpdate(found);
+        setUpToDateMessage(null);
+        if (manual) {
+          setUpdateBannerDismissedTag(null);
+          showToast(`Nova versão v${found.version} encontrada!`);
+        }
+      } else {
+        setAvailableUpdate(null);
+        setUpToDateMessage(`Seu Minha TV já está na versão mais recente (v${verToCheck}).`);
+        if (manual) showToast('Você já está na versão mais recente!');
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Erro ao verificar atualizações.';
+      if (manual) {
+        setUpdateError(message);
+        showToast(message);
+      }
+    } finally {
+      setIsCheckingUpdate(false);
+    }
+  };
+
+  const handleSaveRepoAndScan = (rawRepo: string) => {
+    const saved = saveGithubRepo(rawRepo);
+    if (!saved) {
+      setUpdateError('Informe um repositório válido no formato usuario/repositorio.');
+      return;
+    }
+    setGithubRepo(saved);
+    setUpdateError(null);
+    scanForUpdates(true, { repo: saved });
+  };
+
+  const handleDownloadAndInstallUpdate = async () => {
+    if (!availableUpdate || isDownloadingUpdate) return;
+    if (window.minhaTvDesktop?.downloadAndInstallUpdate) {
+      setIsDownloadingUpdate(true);
+      setUpdateError(null);
+      setDownloadProgress({ downloaded: 0, total: availableUpdate.assetSize || 0, percent: 0 });
+      try {
+        const result = await window.minhaTvDesktop.downloadAndInstallUpdate({
+          downloadUrl: availableUpdate.downloadUrl,
+          assetKind: availableUpdate.assetKind,
+          version: availableUpdate.version,
+        });
+        if (!result.ok) {
+          setIsDownloadingUpdate(false);
+          setUpdateError(result.error || 'Erro ao baixar/instalar atualização.');
+          showToast(result.error || 'Falha ao instalar atualização.');
+        } else {
+          showToast('Atualização baixada! Reiniciando e sobrescrevendo o app...');
+        }
+      } catch (err) {
+        setIsDownloadingUpdate(false);
+        const msg = err instanceof Error ? err.message : 'Erro ao instalar atualização.';
+        setUpdateError(msg);
+      }
+      return;
+    }
+
+    // Web browser fallback: direct HTTPS download strictly from GitHub Release
+    if (!isAllowedGitHubUrl(availableUpdate.downloadUrl)) {
+      setUpdateError('Link de download fora dos domínios autorizados do GitHub.');
+      return;
+    }
+    window.open(availableUpdate.downloadUrl, '_blank', 'noopener,noreferrer');
+    showToast(`Baixando ${availableUpdate.assetName}...`);
+  };
+
+  const handleOpenReleasePage = (url: string) => {
+    if (!isAllowedGitHubUrl(url)) return;
+    if (window.minhaTvDesktop?.openExternal) {
+      window.minhaTvDesktop.openExternal(url).catch(() => {});
+    } else {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    }
+  };
+
+  useEffect(() => {
+    let cleanupProgress: (() => void) | undefined;
+    if (window.minhaTvDesktop?.onUpdateProgress) {
+      cleanupProgress = window.minhaTvDesktop.onUpdateProgress((p) => {
+        setDownloadProgress(p);
+      });
+    }
+
+    const initUpdater = async () => {
+      let currentVer = getDefaultAppVersion();
+      let portableMode = false;
+      if (window.minhaTvDesktop?.getAppInfo) {
+        try {
+          const info = await window.minhaTvDesktop.getAppInfo();
+          if (info?.version) {
+            currentVer = info.version;
+            setAppVersion(info.version);
+          }
+          portableMode = Boolean(info?.isPortable);
+          setIsPortable(portableMode);
+        } catch {
+          // fallback to env version
+        }
+      }
+      scanForUpdates(false, { version: currentVer, portable: portableMode });
+    };
+
+    initUpdater();
+    return () => {
+      if (cleanupProgress) cleanupProgress();
+    };
+  }, []);
 
   useEffect(() => {
     loadSnapshot().then((snap) => {
@@ -752,8 +906,59 @@ export default function App() {
             <span className="hidden rounded-full border border-slate-800 bg-[#121726] px-2.5 py-1 font-medium text-cyan-300 lg:inline-flex">
               {playlists.length} listas
             </span>
+            <button
+              onClick={() => {
+                setUpdateModalOpen(true);
+                if (!availableUpdate && !isCheckingUpdate && !isDownloadingUpdate) {
+                  scanForUpdates(true);
+                }
+              }}
+              title="Verificar atualizações no GitHub"
+              className={`relative inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-semibold transition ${
+                availableUpdate
+                  ? 'border-cyan-400/60 bg-cyan-400/15 text-cyan-300 hover:bg-cyan-400/25'
+                  : 'border-slate-700 bg-[#121726] text-slate-300 hover:border-cyan-500/40 hover:text-cyan-300'
+              }`}
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${isCheckingUpdate ? 'animate-spin text-cyan-400' : ''}`} />
+              <span>{availableUpdate ? `v${availableUpdate.version}` : 'Atualizar'}</span>
+              {availableUpdate && (
+                <span className="h-2 w-2 rounded-full bg-cyan-400 shadow-[0_0_8px_rgba(34,211,238,0.85)]" />
+              )}
+            </button>
           </div>
         </header>
+
+        {availableUpdate && updateBannerDismissedTag !== availableUpdate.tagName && (
+          <div className="flex shrink-0 items-center justify-between gap-3 border-b border-cyan-500/30 bg-gradient-to-r from-cyan-500/15 via-[#111829] to-emerald-500/10 px-4 py-2 text-xs">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <span className="flex h-2 w-2 shrink-0 rounded-full bg-cyan-400 shadow-[0_0_8px_rgba(34,211,238,0.9)]" />
+              <span className="truncate font-semibold text-white">
+                Nova versão <span className="font-mono text-cyan-300">v{availableUpdate.version}</span> disponível no GitHub!
+              </span>
+              <span className="hidden truncate text-slate-300 lg:inline">
+                {isDownloadingUpdate
+                  ? `Baixando (${downloadProgress.percent}%)...`
+                  : 'Baixa e instala por cima sem perder suas playlists.'}
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                onClick={() => setUpdateModalOpen(true)}
+                className="rounded-lg bg-cyan-400 px-3 py-1 text-[11px] font-bold text-slate-950 transition hover:bg-cyan-300"
+              >
+                {isDownloadingUpdate ? `Baixando ${downloadProgress.percent}%` : 'Atualizar agora'}
+              </button>
+              <button
+                onClick={() => setUpdateBannerDismissedTag(availableUpdate.tagName)}
+                aria-label="Fechar aviso de atualização"
+                className="rounded-lg p-1 text-slate-400 transition hover:bg-slate-800 hover:text-white"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
 
         <main className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row">
           <section className="min-h-0 flex-1 overflow-hidden border-slate-800/80 bg-[#0C101A]/90 md:w-[420px] md:flex-none md:border-r lg:w-[460px] xl:w-[500px]">
@@ -1197,6 +1402,25 @@ export default function App() {
           ))}
         </nav>
       </div>
+
+      <UpdateModal
+        open={updateModalOpen}
+        currentVersion={appVersion}
+        isDesktop={isDesktop}
+        isPortable={isPortable}
+        githubRepo={githubRepo}
+        isChecking={isCheckingUpdate}
+        availableUpdate={availableUpdate}
+        upToDateMessage={upToDateMessage}
+        errorMessage={updateError}
+        isDownloading={isDownloadingUpdate}
+        downloadProgress={downloadProgress}
+        onScanNow={() => scanForUpdates(true)}
+        onSaveRepoAndScan={handleSaveRepoAndScan}
+        onDownloadAndInstall={handleDownloadAndInstallUpdate}
+        onOpenReleasePage={handleOpenReleasePage}
+        onClose={() => setUpdateModalOpen(false)}
+      />
 
       {toast && (
         <div className="fixed bottom-16 right-4 z-50 rounded-xl border border-cyan-300/30 bg-cyan-400 px-4 py-2.5 text-xs font-bold text-slate-950 shadow-xl md:bottom-5">

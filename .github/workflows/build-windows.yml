@@ -27,8 +27,17 @@ jobs:
         working-directory: web
         run: npm install --no-audit --no-fund
 
+      - name: Sync app version for Windows and Web
+        working-directory: web
+        shell: pwsh
+        run: |
+          npm version "1.0.${{ github.run_number }}" --no-git-tag-version --allow-same-version
+
       - name: Typecheck and build Web PWA
         working-directory: web
+        env:
+          VITE_APP_VERSION: 1.0.${{ github.run_number }}
+          VITE_GITHUB_REPO: ${{ github.repository }}
         run: |
           npm run typecheck
           npm run build
@@ -65,7 +74,8 @@ jobs:
           name: Minha TV Windows e Web v1.0.${{ github.run_number }}
           body: |
             Versão **PC Windows e Web PWA** do **Minha TV** (`1.0.${{ github.run_number }}`):
-            - **Windows Portátil (sem instalar)**: `MinhaTV-Windows-Portable.exe`
+            - **Atualização automática por cima**: instala/sobrescreve a versão anterior sem desinstalar e mantendo todas as playlists.
+            - **Windows Portátil**: `MinhaTV-Windows-Portable.exe`
             - **Windows Instalador**: `MinhaTV-Windows-Setup.exe`
             - **Web / Navegador PWA**: `MinhaTV-Web-PWA.zip`
           files: win-files/*

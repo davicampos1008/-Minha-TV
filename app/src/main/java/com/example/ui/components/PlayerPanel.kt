@@ -1,9 +1,13 @@
 package com.example.ui.components
 
+import android.net.Uri
 import android.view.ViewGroup
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,7 +30,10 @@ import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import com.example.curation.FailoverSessionState
+import com.example.curation.OpenSubtitleCandidate
 import com.example.ui.icons.AppIcons
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -37,6 +44,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -62,9 +70,11 @@ import androidx.media3.ui.PlayerView
 import com.example.data.local.ChannelEntity
 import com.example.data.local.CustomPlaylistEntity
 import com.example.data.model.ExportChannel
+import com.example.data.model.StreamStatus
 import com.example.domain.M3uParser
 import com.example.player.MinhaTvPlayerEngine
 import com.example.player.PlayerUiState
+import com.example.player.VideoQualityTrack
 import com.example.ui.theme.CardElevated
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.MonoTextStyle
@@ -98,10 +108,106 @@ fun PlayerPanel(
     onClose: () -> Unit,
     onCopyFeedback: (String) -> Unit,
     modifier: Modifier = Modifier,
+    failoverState: FailoverSessionState? = null,
+    openSubtitleResults: List<OpenSubtitleCandidate> = emptyList(),
+    isSearchingSubtitles: Boolean = false,
+    onSwitchServerManually: (Long) -> Unit = {},
+    onPinPreferredServer: (Long, Long?) -> Unit = { _, _ -> },
+    onSelectVideoQuality: (VideoQualityTrack?) -> Unit = { playerEngine.selectVideoQuality(it) },
+    onAttachLocalSubtitle: (Uri, String) -> Unit = { uri, label -> playerEngine.attachSubtitle(uri, label) },
+    onSearchOpenSubtitles: (String, String?) -> Unit = { _, _ -> },
+    onApplyOpenSubtitle: (OpenSubtitleCandidate) -> Unit = {},
+    onClearSubtitle: () -> Unit = { playerEngine.clearSubtitle() },
 ) {
     val context = LocalContext.current
     var showSecurityModal by remember { mutableStateOf(false) }
     var showPlaylistDropdown by remember { mutableStateOf(false) }
+    var showServerMenu by remember { mutableStateOf(false) }
+    var showQualityMenu by remember { mutableStateOf(false) }
+    var showSubtitleDialog by remember { mutableStateOf(false) }
+    var subtitleQuery by remember(channel?.name) { mutableStateOf(channel?.name.orEmpty()) }
+
+    val localSubtitlePicker =
+        rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) {
+                onAttachLocalSubtitle(uri, uri.lastPathSegment ?: "Legenda local")
+                showSubtitleDialog = false
+            }
+        }
+
+    if (showSubtitleDialog) {
+        AlertDialog(
+            onDismissRequest = { showSubtitleDialog = false },
+            containerColor = SlateSurface,
+            title = { Text("Legendas (.srt / .vtt / .ass)", color = TextPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = { localSubtitlePicker.launch(arrayOf("*/*")) },
+                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("subtitle_pick_local_button"),
+                    ) {
+                        Icon(AppIcons.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Carregar arquivo local (.srt / .vtt / .ass)")
+                    }
+                    if (playerUiState.activeSubtitleLabel != null) {
+                        TextButton(
+                            onClick = {
+                                onClearSubtitle()
+                                showSubtitleDialog = false
+                            },
+                        ) {
+                            Text("Remover legenda ativa (${playerUiState.activeSubtitleLabel})", color = StatusOffline)
+                        }
+                    }
+                    OutlinedTextField(
+                        value = subtitleQuery,
+                        onValueChange = { subtitleQuery = it },
+                        label = { Text("Buscar no OpenSubtitles") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Button(
+                        onClick = {
+                            onSearchOpenSubtitles(subtitleQuery, failoverState?.content?.imdbId)
+                        },
+                        enabled = !isSearchingSubtitles && subtitleQuery.isNotBlank(),
+                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("subtitle_search_opensub_button"),
+                    ) {
+                        Text(if (isSearchingSubtitles) "Buscando..." else "Buscar OpenSubtitles")
+                    }
+                    openSubtitleResults.forEach { candidate ->
+                        Surface(
+                            color = SlateSurfaceVariant,
+                            shape = RoundedCornerShape(8.dp),
+                            modifier =
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        onApplyOpenSubtitle(candidate)
+                                        showSubtitleDialog = false
+                                    },
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp)) {
+                                Text(candidate.fileName, color = TextPrimary, style = MaterialTheme.typography.labelMedium)
+                                Text(
+                                    text = "${candidate.language.uppercase()} • ${candidate.release} • ${candidate.downloadCount}x",
+                                    color = TextSecondary,
+                                    style = MaterialTheme.typography.labelSmall,
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showSubtitleDialog = false }) { Text("Fechar") }
+            },
+        )
+    }
 
     if (channel != null && showSecurityModal) {
         SecurityInspectionDialog(
@@ -206,13 +312,14 @@ fun PlayerPanel(
                             modifier =
                                 Modifier
                                     .fillMaxSize()
-                                    .background(ObsidianBg.copy(alpha = 0.90f))
+                                    .background(ObsidianBg.copy(alpha = 0.92f))
                                     .padding(16.dp),
                             contentAlignment = Alignment.Center,
                         ) {
                             Column(
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.verticalScroll(rememberScrollState()),
                             ) {
                                 Icon(
                                     imageVector = AppIcons.ErrorOutline,
@@ -231,6 +338,22 @@ fun PlayerPanel(
                                     style = MaterialTheme.typography.bodySmall,
                                     color = TextSecondary,
                                 )
+                                if (failoverState != null && failoverState.allFailed && failoverState.queue.isNotEmpty()) {
+                                    Text(
+                                        text = "Escolha manualmente outro servidor disponível:",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = ElectricCyan,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                    failoverState.queue.forEach { opt ->
+                                        OutlinedButton(
+                                            onClick = { onSwitchServerManually(opt.stream.id) },
+                                            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("all_failed_server_${opt.server.id}"),
+                                        ) {
+                                            Text("${opt.server.label} • ${opt.stream.status.label} • Score ${opt.effectiveScore.toInt()}")
+                                        }
+                                    }
+                                }
                                 FilledTonalButton(
                                     onClick = { playerEngine.reload() },
                                     modifier = Modifier.tvFocusRing().testTag("player_retry_button"),
@@ -368,6 +491,105 @@ fun PlayerPanel(
                                 if (channel.isFavorite) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
                             contentDescription = "Favoritar",
                             tint = if (channel.isFavorite) StatusOffline else TextSecondary,
+                        )
+                    }
+                }
+
+                // Server Failover Selector + Video Quality + Subtitles Bar
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (failoverState != null && failoverState.queue.isNotEmpty()) {
+                        val activeOpt = failoverState.activeOption
+                        val contentId = failoverState.content?.id ?: 0L
+                        Box {
+                            OutlinedButton(
+                                onClick = { showServerMenu = true },
+                                modifier = Modifier.height(48.dp).testTag("player_server_selector_button"),
+                            ) {
+                                Icon(AppIcons.Dns, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = "Servidor: ${activeOpt?.server?.label ?: "Padrão"} (${failoverState.queue.size})",
+                                    maxLines = 1,
+                                )
+                            }
+                            DropdownMenu(expanded = showServerMenu, onDismissRequest = { showServerMenu = false }) {
+                                failoverState.queue.forEachIndexed { idx, opt ->
+                                    val isCurrent = idx == failoverState.currentIndex
+                                    val isPinned = failoverState.content?.preferredServerId == opt.server.id
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                "${if (isCurrent) "▶ " else ""}${opt.server.label} • ${opt.stream.height ?: "?"}p • ${opt.stream.latencyMs ?: "-"} ms • Score ${opt.effectiveScore.toInt()}" +
+                                                    if (isPinned) " (Fixado)" else ""
+                                            )
+                                        },
+                                        onClick = {
+                                            onSwitchServerManually(opt.stream.id)
+                                            showServerMenu = false
+                                        },
+                                    )
+                                }
+                                activeOpt?.let { opt ->
+                                    val currentlyPinned = failoverState.content?.preferredServerId == opt.server.id
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(if (currentlyPinned) "Remover fixação de ${opt.server.label}" else "Preferir sempre ${opt.server.label}")
+                                        },
+                                        onClick = {
+                                            onPinPreferredServer(contentId, if (currentlyPinned) null else opt.server.id)
+                                            showServerMenu = false
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Box {
+                        val selectedQualityLabel =
+                            playerUiState.videoQualities.firstOrNull { it.isSelected }?.label ?: "Auto"
+                        OutlinedButton(
+                            onClick = { showQualityMenu = true },
+                            enabled = playerUiState.videoQualities.isNotEmpty(),
+                            modifier = Modifier.height(48.dp).testTag("player_quality_selector_button"),
+                        ) {
+                            Icon(AppIcons.HighQuality, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Qualidade: $selectedQualityLabel", maxLines = 1)
+                        }
+                        DropdownMenu(expanded = showQualityMenu, onDismissRequest = { showQualityMenu = false }) {
+                            DropdownMenuItem(
+                                text = { Text("Automática") },
+                                onClick = {
+                                    onSelectVideoQuality(null)
+                                    showQualityMenu = false
+                                },
+                            )
+                            playerUiState.videoQualities.forEach { q ->
+                                DropdownMenuItem(
+                                    text = { Text("${if (q.isSelected) "✓ " else ""}${q.label}") },
+                                    onClick = {
+                                        onSelectVideoQuality(q)
+                                        showQualityMenu = false
+                                    },
+                                )
+                            }
+                        }
+                    }
+
+                    OutlinedButton(
+                        onClick = { showSubtitleDialog = true },
+                        modifier = Modifier.height(48.dp).testTag("player_subtitles_button"),
+                    ) {
+                        Icon(AppIcons.Subtitles, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = playerUiState.activeSubtitleLabel?.let { "Legenda: $it" } ?: "Legendas",
+                            maxLines = 1,
                         )
                     }
                 }

@@ -1,9 +1,18 @@
 package com.example
 
 import android.app.Application
+import com.example.curation.CurationExporter
+import com.example.curation.CurationJobManager
+import com.example.curation.OpenSubtitlesClient
+import com.example.curation.PlaybackFailoverController
+import com.example.curation.ServerConnectionTester
+import com.example.curation.ServerIngestionEngine
+import com.example.curation.StreamVerifier
 import com.example.data.local.MinhaTvDatabase
+import com.example.data.repository.CurationRepository
 import com.example.data.repository.TmdbRepository
 import com.example.data.repository.TvRepository
+import com.example.domain.AppUpdateManager
 import com.example.domain.BatchTester
 import com.example.domain.LocalPlaylistServer
 import kotlinx.coroutines.CoroutineScope
@@ -16,6 +25,9 @@ class AppContainer(application: Application) {
     val httpClient: OkHttpClient by lazy { OkHttpClient.Builder().build() }
     val database: MinhaTvDatabase by lazy { MinhaTvDatabase.getInstance(application) }
     val dao by lazy { database.minhaTvDao() }
+    val curationDao by lazy { database.curationDao() }
+    val profileDao by lazy { database.profileDao() }
+
     val repository: TvRepository by lazy {
         TvRepository(
             context = application,
@@ -24,8 +36,79 @@ class AppContainer(application: Application) {
             httpClient = httpClient,
         )
     }
+    val profileRepository: com.example.data.repository.ProfileRepository by lazy {
+        com.example.data.repository.ProfileRepository(
+            context = application,
+            dao = profileDao,
+        )
+    }
     val tmdbRepository: TmdbRepository by lazy {
         TmdbRepository(baseHttpClient = httpClient)
+    }
+    val curationRepository: CurationRepository by lazy {
+        CurationRepository(
+            context = application,
+            dao = curationDao,
+        )
+    }
+    val presetCatalogManager: com.example.curation.PresetCatalogManager by lazy {
+        com.example.curation.PresetCatalogManager(
+            context = application,
+            dao = curationDao,
+        )
+    }
+    val debridManager: com.example.curation.DebridManager by lazy {
+        com.example.curation.DebridManager(
+            baseHttpClient = httpClient,
+            dao = curationDao,
+            repository = curationRepository,
+        )
+    }
+    val serverConnectionTester: ServerConnectionTester by lazy {
+        ServerConnectionTester(
+            context = application,
+            baseHttpClient = httpClient,
+        )
+    }
+    val serverIngestionEngine: ServerIngestionEngine by lazy {
+        ServerIngestionEngine(
+            context = application,
+            baseHttpClient = httpClient,
+            repository = curationRepository,
+            tmdbRepository = tmdbRepository,
+            onDebridAuthFailure = { serverId, code, detail ->
+                debridManager.handleDebridAuthFailure(serverId, code, detail)
+            },
+        )
+    }
+    val streamVerifier: StreamVerifier by lazy {
+        StreamVerifier(
+            baseHttpClient = httpClient,
+            repository = curationRepository,
+            onDebridAuthFailure = { serverId, code, detail ->
+                debridManager.handleDebridAuthFailure(serverId, code, detail)
+            },
+        )
+    }
+    val curationJobManager: CurationJobManager by lazy {
+        CurationJobManager(
+            repository = curationRepository,
+            ingestionEngine = serverIngestionEngine,
+            streamVerifier = streamVerifier,
+            scope = appScope,
+        )
+    }
+    val curationExporter: CurationExporter by lazy {
+        CurationExporter(repository = curationRepository)
+    }
+    val playbackFailoverController: PlaybackFailoverController by lazy {
+        PlaybackFailoverController(repository = curationRepository)
+    }
+    val openSubtitlesClient: OpenSubtitlesClient by lazy {
+        OpenSubtitlesClient(
+            context = application,
+            baseHttpClient = httpClient,
+        )
     }
     val batchTester: BatchTester by lazy {
         BatchTester(
@@ -38,6 +121,16 @@ class AppContainer(application: Application) {
         LocalPlaylistServer(
             dao = dao,
             scope = appScope,
+            curationDao = curationDao,
+            curationRepository = curationRepository,
+            curationExporter = curationExporter,
+            baseHttpClient = httpClient,
+        )
+    }
+    val appUpdateManager: AppUpdateManager by lazy {
+        AppUpdateManager(
+            context = application,
+            baseHttpClient = httpClient,
         )
     }
 }

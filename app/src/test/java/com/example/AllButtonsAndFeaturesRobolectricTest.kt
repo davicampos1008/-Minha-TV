@@ -10,6 +10,7 @@ import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -51,11 +52,36 @@ class AllButtonsAndFeaturesRobolectricTest {
 
     @Test
     fun `all navigation tabs, nova playlist with divisions, import, channels, vod, catalog, and player buttons work end-to-end`() {
-        composeRule.waitForIdle()
+        composeRule.waitUntil(timeoutMillis = 10000) {
+            composeRule.onAllNodesWithTag("profile_card_Principal").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("profile_card_Principal").performClick()
+        composeRule.waitUntil(timeoutMillis = 5000) {
+            composeRule.onAllNodesWithTag("adm_menu_button").fetchSemanticsNodes().isNotEmpty()
+        }
 
-        // 1. Navigate across all 5 main tabs
-        composeRule.onNodeWithTag("nav_playlists").performClick()
-        composeRule.waitForIdle()
+        fun dismissActiveSnackbarIfAny() {
+            repeat(5) {
+                if (composeRule.onAllNodesWithTag("snackbar_dismiss_button").fetchSemanticsNodes().isEmpty()) {
+                    return
+                }
+                composeRule.onNodeWithTag("snackbar_dismiss_button").performClick()
+                composeRule.mainClock.advanceTimeBy(250)
+                composeRule.waitForIdle()
+            }
+        }
+
+        fun openAdmTab(admNavTag: String) {
+            composeRule.onNodeWithTag("adm_menu_button").performClick()
+            composeRule.mainClock.advanceTimeBy(300)
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag(admNavTag).performScrollTo().performClick()
+            composeRule.mainClock.advanceTimeBy(350)
+            composeRule.waitForIdle()
+        }
+
+        // 1. Navigate to Playlists via Lateral ADM Drawer
+        openAdmTab("adm_nav_playlists")
         composeRule.onNodeWithTag("new_playlist_button").assertIsDisplayed()
 
         // 2. Test "Nova lista" button + pre-creating divisions directly on creation!
@@ -72,10 +98,10 @@ class AllButtonsAndFeaturesRobolectricTest {
         }
         composeRule.onNodeWithText("Minha TV Dividida (0)").assertIsDisplayed()
         composeRule.onNodeWithTag("playlists_screen_list").performScrollToNode(hasTestTag("new_division_button"))
-        composeRule.onNodeWithText("Filmes (0)").assertIsDisplayed()
-        composeRule.onNodeWithText("Esportes (0)").assertIsDisplayed()
-        composeRule.onNodeWithText("Animes (0)").assertIsDisplayed()
-        composeRule.onNodeWithText("Documentários (0)").assertIsDisplayed()
+        composeRule.onNodeWithText("Filmes (0)").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Esportes (0)").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Animes (0)").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Documentários (0)").performScrollTo().assertIsDisplayed()
 
         // 3. Test "+ Divisão" button inside existing playlist
         composeRule.onNodeWithTag("new_division_button").performClick()
@@ -85,7 +111,7 @@ class AllButtonsAndFeaturesRobolectricTest {
         composeRule.waitUntil(timeoutMillis = 5000) {
             composeRule.onAllNodesWithText("Infantil (0)").fetchSemanticsNodes().isNotEmpty()
         }
-        composeRule.onNodeWithText("Infantil (0)").assertIsDisplayed()
+        composeRule.onNodeWithText("Infantil (0)").performScrollTo().assertIsDisplayed()
 
         // 4. Test Rename Playlist button
         composeRule.onNodeWithTag("playlists_screen_list").performScrollToNode(hasTestTag("rename_playlist_button"))
@@ -99,8 +125,7 @@ class AllButtonsAndFeaturesRobolectricTest {
         }
 
         // 5. Test Import Tab (Mode switcher + Paste M3U + Import button)
-        composeRule.onNodeWithTag("nav_import").performClick()
-        composeRule.waitForIdle()
+        openAdmTab("adm_nav_import")
         composeRule.onNodeWithTag("import_mode_text").performClick()
         composeRule.waitForIdle()
         val m3uSample =
@@ -116,6 +141,7 @@ class AllButtonsAndFeaturesRobolectricTest {
         composeRule.onNodeWithTag("import_name_input").performTextReplacement("Fonte Teste")
         composeRule.onNodeWithTag("import_text_input").performTextReplacement(m3uSample)
         composeRule.onNodeWithTag("import_screen_list").performScrollToNode(hasTestTag("import_text_button"))
+        dismissActiveSnackbarIfAny()
         composeRule.onNodeWithTag("import_text_button").assertIsEnabled().assertIsDisplayed().performClick()
 
         // Should automatically navigate to Channels tab and list 3 channels
@@ -151,17 +177,6 @@ class AllButtonsAndFeaturesRobolectricTest {
             composeRule.onAllNodesWithText("3 de 3 canais").fetchSemanticsNodes().isNotEmpty()
         }
 
-        fun dismissActiveSnackbarIfAny() {
-            repeat(5) {
-                if (composeRule.onAllNodesWithTag("snackbar_dismiss_button").fetchSemanticsNodes().isEmpty()) {
-                    return
-                }
-                composeRule.onNodeWithTag("snackbar_dismiss_button").performClick()
-                composeRule.mainClock.advanceTimeBy(250)
-                composeRule.waitForIdle()
-            }
-        }
-
         dismissActiveSnackbarIfAny()
 
         // Favorite first channel & filter favorites
@@ -183,7 +198,7 @@ class AllButtonsAndFeaturesRobolectricTest {
         // Add channel to "Lista Principal" via picker dialog -> auto-marks channel as CurationStatus.ADDED
         composeRule.onAllNodesWithContentDescription("Adicionar à playlist").onFirst().performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("Lista Principal").performClick()
+        composeRule.onAllNodesWithText("Lista Principal").onLast().performClick()
         composeRule.waitUntil(timeoutMillis = 5000) {
             composeRule.onAllNodesWithText("Adicionados (1)").fetchSemanticsNodes().isNotEmpty()
         }
@@ -203,8 +218,7 @@ class AllButtonsAndFeaturesRobolectricTest {
         }
 
         // 7. Test VOD Tab: Import HTML/RSS VOD catalog, filter Movies/Series/Direct, multi-select, and add to playlist
-        composeRule.onNodeWithTag("nav_vod").performClick()
-        composeRule.waitForIdle()
+        openAdmTab("adm_nav_vod")
         composeRule.onNodeWithTag("vod_filter_movie").assertIsDisplayed()
 
         // Open VOD importer (since Cinema Brasil 4K MP4 came from M3U, totalVodCount may already be 1)
@@ -247,15 +261,13 @@ class AllButtonsAndFeaturesRobolectricTest {
         composeRule.onNodeWithText("Fechar").performClick()
 
         // 8. Test Catalog Tab (TMDB UI tabs + search input)
-        composeRule.onNodeWithTag("nav_catalog").performClick()
-        composeRule.waitForIdle()
+        openAdmTab("adm_nav_catalog")
         composeRule.onNodeWithTag("catalog_tab_search").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("tmdb_search_input").assertIsDisplayed()
 
         // 9. Return to Channels -> Play Channel -> Test PlayerPanel curation buttons!
-        composeRule.onNodeWithTag("nav_channels").performClick()
-        composeRule.waitForIdle()
+        openAdmTab("adm_nav_channels")
         dismissActiveSnackbarIfAny()
         composeRule.onNodeWithTag("channels_lazy_list").performScrollToNode(hasText("Canal Jornal"))
         composeRule.onNodeWithText("Canal Jornal").performClick()
@@ -275,8 +287,7 @@ class AllButtonsAndFeaturesRobolectricTest {
         }
 
         // 10. Return to Playlists Tab -> verify entries, "Organizar ordem por divisões", "Montar melhores", "Montar com favoritos", and Delete Playlist
-        composeRule.onNodeWithTag("nav_playlists").performClick()
-        composeRule.waitForIdle()
+        openAdmTab("adm_nav_playlists")
         composeRule.onNodeWithTag("build_clean_playlist_button").assertIsDisplayed()
         composeRule.onNodeWithTag("playlists_screen_list").performScrollToNode(hasTestTag("export_m3u_button"))
         composeRule.onNodeWithTag("export_m3u_button").assertIsEnabled()

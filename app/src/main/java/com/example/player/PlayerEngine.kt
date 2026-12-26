@@ -1,12 +1,16 @@
 package com.example.player
 
 import android.content.Context
+import android.net.Uri
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.TrackGroup
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
@@ -16,10 +20,16 @@ import com.example.data.model.ChannelStatus
 import com.example.data.model.SecurityLevel
 import com.example.domain.LinkSecurityAnalyzer
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 
 data class PlayerDiagnostics(
@@ -29,12 +39,28 @@ data class PlayerDiagnostics(
     val isProtocolOrCorsNote: Boolean = false,
 )
 
+data class VideoQualityTrack(
+    val id: String,
+    val label: String,
+    val height: Int,
+    val bitrate: Int,
+    val groupIndex: Int,
+    val trackIndex: Int,
+    val isSelected: Boolean,
+)
+
 data class PlayerUiState(
     val isPlaying: Boolean = false,
     val isBuffering: Boolean = false,
     val isMuted: Boolean = false,
+    val playbackSpeed: Float = 1.0f,
     val videoWidth: Int = 0,
     val videoHeight: Int = 0,
+    val currentPositionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val activeStreamUrl: String = "",
+    val activeSubtitleLabel: String? = null,
+    val videoQualities: List<VideoQualityTrack> = emptyList(),
     val error: PlayerDiagnostics? = null,
 )
 
@@ -43,28 +69,75 @@ class MinhaTvPlayerEngine(
     private val context: Context,
     private val baseHttpClient: OkHttpClient,
     private val onChannelAutoStatus: (channelId: Long, status: ChannelStatus, reason: String) -> Unit,
+    private val onCuratedFailoverTrigger: ((reason: String) -> Unit)? = null,
+    private val onPositionUpdate: ((contentId: Long, positionMs: Long, durationMs: Long) -> Unit)? = null,
+    private val onAnyPositionUpdate: ((positionMs: Long, durationMs: Long) -> Unit)? = null,
 ) {
     private val _uiState = MutableStateFlow(PlayerUiState())
     val uiState: StateFlow<PlayerUiState> = _uiState.asStateFlow()
 
+    private val watchdogScope = CoroutineScope(Dispatchers.Main.immediate + Job())
+    private var firstFrameWatchdogJob: Job? = null
+    private var stallWatchdogJob: Job? = null
+    private var positionTickerJob: Job? = null
+
     private var currentChannel: ChannelEntity? = null
+    private var activeContentId: Long? = null
+    private var pendingResumePositionMs: Long = 0L
+    private var activeHeaders: Map<String, String> = emptyMap()
+    private var activeMediaUrl: String = ""
+    private var activeSubtitles: List<MediaItem.SubtitleConfiguration> = emptyList()
+    private var hasRenderedFirstFrame = false
     private var exoPlayer: ExoPlayer? = null
+    private var lastTracks: Tracks = Tracks.EMPTY
 
     private val listener =
         object : Player.Listener {
+            override fun onRenderedFirstFrame() {
+                hasRenderedFirstFrame = true
+                firstFrameWatchdogJob?.cancel()
+            }
+
             override fun onPlaybackStateChanged(playbackState: Int) {
                 val buffering = playbackState == Player.STATE_BUFFERING
                 _uiState.update { it.copy(isBuffering = buffering) }
+                if (buffering && activeContentId != null) {
+                    startStallWatchdog()
+                } else {
+                    stallWatchdogJob?.cancel()
+                }
                 if (playbackState == Player.STATE_READY) {
+                    hasRenderedFirstFrame = true
+                    firstFrameWatchdogJob?.cancel()
+                    stallWatchdogJob?.cancel()
                     _uiState.update { it.copy(error = null) }
+                    val pendingSeek = pendingResumePositionMs
+                    if (pendingSeek > 2000L) {
+                        pendingResumePositionMs = 0L
+                        exoPlayer?.seekTo(pendingSeek)
+                    }
                     currentChannel?.let { ch ->
-                        onChannelAutoStatus(ch.id, ChannelStatus.ONLINE, "Reproduzido com sucesso no player")
+                        if (ch.id > 0L) {
+                            onChannelAutoStatus(ch.id, ChannelStatus.ONLINE, "Reproduzido com sucesso no player")
+                        }
                     }
                 }
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 _uiState.update { it.copy(isPlaying = isPlaying) }
+                if (isPlaying) {
+                    startPositionTicker()
+                } else {
+                    positionTickerJob?.cancel()
+                    saveCurrentPositionNow()
+                }
+            }
+
+            override fun onTracksChanged(tracks: Tracks) {
+                lastTracks = tracks
+                val qualities = extractVideoQualities(tracks)
+                _uiState.update { it.copy(videoQualities = qualities) }
             }
 
             override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
@@ -74,6 +147,8 @@ class MinhaTvPlayerEngine(
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                firstFrameWatchdogJob?.cancel()
+                stallWatchdogJob?.cancel()
                 val ch = currentChannel
                 val diag = classifyPlaybackError(error, ch)
                 _uiState.update {
@@ -83,8 +158,11 @@ class MinhaTvPlayerEngine(
                         error = diag,
                     )
                 }
-                if (ch != null) {
+                if (ch != null && ch.id > 0L) {
                     onChannelAutoStatus(ch.id, diag.suggestedStatus, diag.title)
+                }
+                if (activeContentId != null) {
+                    onCuratedFailoverTrigger?.invoke(diag.title)
                 }
             }
         }
@@ -103,9 +181,116 @@ class MinhaTvPlayerEngine(
         return player
     }
 
-    fun playChannel(channel: ChannelEntity) {
+    fun playChannel(channel: ChannelEntity, resumePositionMs: Long = 0L) {
+        activeContentId = null
+        pendingResumePositionMs = resumePositionMs
+        activeSubtitles = emptyList()
+        firstFrameWatchdogJob?.cancel()
+        stallWatchdogJob?.cancel()
         currentChannel = channel
-        val security = LinkSecurityAnalyzer.analyzeUrl(channel.url)
+
+        val headers = HashMap<String, String>()
+        if (channel.referrer.isNotBlank()) headers["Referer"] = channel.referrer
+        if (channel.userAgent.isNotBlank()) headers["User-Agent"] = channel.userAgent
+        playUrlInternal(channel.url, headers, resumeMs = resumePositionMs)
+    }
+
+    fun playCuratedStream(
+        contentId: Long,
+        title: String,
+        streamUrl: String,
+        headers: Map<String, String>,
+        resumePositionMs: Long = 0L,
+    ) {
+        activeContentId = contentId
+        pendingResumePositionMs = resumePositionMs
+        currentChannel =
+            ChannelEntity(
+                id = -contentId,
+                sourceId = 0L,
+                name = title,
+                url = streamUrl,
+                logoUrl = "",
+                groupTitle = "",
+                tvgId = "",
+                userAgent = headers["User-Agent"].orEmpty(),
+                referrer = headers["Referer"].orEmpty(),
+                rawExtinf = "",
+            )
+        playUrlInternal(streamUrl, headers, resumePositionMs)
+        startFirstFrameWatchdog()
+    }
+
+    fun attachSubtitle(uri: Uri, label: String, mimeType: String? = null) {
+        val detectedMime =
+            mimeType ?: when {
+                uri.toString().lowercase().contains(".vtt") -> MimeTypes.TEXT_VTT
+                uri.toString().lowercase().contains(".ass") -> MimeTypes.TEXT_SSA
+                else -> MimeTypes.APPLICATION_SUBRIP
+            }
+        val config =
+            MediaItem.SubtitleConfiguration.Builder(uri)
+                .setMimeType(detectedMime)
+                .setLanguage("pt")
+                .setLabel(label)
+                .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+                .build()
+        activeSubtitles = listOf(config)
+        val curPos = exoPlayer?.currentPosition ?: 0L
+        _uiState.update { it.copy(activeSubtitleLabel = label) }
+        if (activeMediaUrl.isNotBlank()) {
+            playUrlInternal(activeMediaUrl, activeHeaders, resumeMs = curPos)
+        }
+    }
+
+    fun clearSubtitle() {
+        activeSubtitles = emptyList()
+        val curPos = exoPlayer?.currentPosition ?: 0L
+        _uiState.update { it.copy(activeSubtitleLabel = null) }
+        if (activeMediaUrl.isNotBlank()) {
+            playUrlInternal(activeMediaUrl, activeHeaders, resumeMs = curPos)
+        }
+    }
+
+    fun selectVideoQuality(option: VideoQualityTrack?) {
+        val player = exoPlayer ?: return
+        val builder = player.trackSelectionParameters.buildUpon()
+        if (option == null) {
+            builder.clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+        } else {
+            val videoGroups = lastTracks.groups.filter { it.type == C.TRACK_TYPE_VIDEO }
+            val targetGroup: TrackGroup? = videoGroups.getOrNull(option.groupIndex)?.mediaTrackGroup
+            if (targetGroup != null) {
+                builder.setOverrideForType(TrackSelectionOverride(targetGroup, option.trackIndex))
+            }
+        }
+        player.trackSelectionParameters = builder.build()
+    }
+
+    fun showAllServersFailedError(detail: String) {
+        firstFrameWatchdogJob?.cancel()
+        stallWatchdogJob?.cancel()
+        exoPlayer?.stop()
+        _uiState.update {
+            it.copy(
+                isPlaying = false,
+                isBuffering = false,
+                error =
+                    PlayerDiagnostics(
+                        title = "Todos os servidores falharam",
+                        detail = detail,
+                        suggestedStatus = ChannelStatus.OFFLINE,
+                    ),
+            )
+        }
+    }
+
+    private fun playUrlInternal(
+        streamUrl: String,
+        headers: Map<String, String>,
+        resumeMs: Long,
+    ) {
+        val security = LinkSecurityAnalyzer.analyzeUrl(streamUrl)
         if (security.level == SecurityLevel.DANGEROUS) {
             exoPlayer?.stop()
             exoPlayer?.clearMediaItems()
@@ -124,12 +309,18 @@ class MinhaTvPlayerEngine(
             return
         }
 
+        activeMediaUrl = streamUrl
+        activeHeaders = headers
+        pendingResumePositionMs = resumeMs
+        hasRenderedFirstFrame = false
+
         val player = getOrCreatePlayer()
-        val headers = HashMap<String, String>()
-        if (channel.referrer.isNotBlank()) {
-            headers["Referer"] = channel.referrer
+        val reqHeaders = HashMap<String, String>()
+        var ua = "MinhaTV/1.0 (Android ExoPlayer)"
+        headers.forEach { (k, v) ->
+            if (k.equals("User-Agent", ignoreCase = true) && v.isNotBlank()) ua = v
+            else if (k.isNotBlank() && v.isNotBlank()) reqHeaders[k] = v
         }
-        val ua = channel.userAgent.ifBlank { "MinhaTV/1.0 (Android ExoPlayer)" }
 
         val callClient =
             baseHttpClient.newBuilder()
@@ -142,21 +333,113 @@ class MinhaTvPlayerEngine(
         val dataSourceFactory =
             OkHttpDataSource.Factory(callClient)
                 .setUserAgent(ua)
-                .setDefaultRequestProperties(headers)
+                .setDefaultRequestProperties(reqHeaders)
 
         val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
-        val mediaItemBuilder = MediaItem.Builder().setUri(channel.url)
-        val lower = channel.url.lowercase()
+        val mediaItemBuilder = MediaItem.Builder().setUri(streamUrl)
+        val lower = streamUrl.lowercase()
         when {
             lower.contains(".m3u8") -> mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
             lower.contains(".mpd") -> mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_MPD)
         }
+        if (activeSubtitles.isNotEmpty()) {
+            mediaItemBuilder.setSubtitleConfigurations(activeSubtitles)
+        }
 
-        _uiState.update { it.copy(isBuffering = true, error = null) }
+        _uiState.update {
+            it.copy(
+                isBuffering = true,
+                error = null,
+                activeStreamUrl = streamUrl,
+                videoQualities = emptyList(),
+            )
+        }
         val mediaSource = mediaSourceFactory.createMediaSource(mediaItemBuilder.build())
         player.setMediaSource(mediaSource)
         player.prepare()
         player.playWhenReady = true
+    }
+
+    private fun startFirstFrameWatchdog() {
+        firstFrameWatchdogJob?.cancel()
+        firstFrameWatchdogJob =
+            watchdogScope.launch {
+                delay(10_000L)
+                if (!hasRenderedFirstFrame && activeContentId != null) {
+                    onCuratedFailoverTrigger?.invoke("Timeout de 10s sem primeiro quadro")
+                }
+            }
+    }
+
+    private fun startStallWatchdog() {
+        stallWatchdogJob?.cancel()
+        stallWatchdogJob =
+            watchdogScope.launch {
+                delay(8_000L)
+                val player = exoPlayer
+                if (player != null && player.playbackState == Player.STATE_BUFFERING && activeContentId != null) {
+                    onCuratedFailoverTrigger?.invoke("Buffer travado por mais de 8s")
+                }
+            }
+    }
+
+    private fun startPositionTicker() {
+        positionTickerJob?.cancel()
+        positionTickerJob =
+            watchdogScope.launch {
+                while (isActive) {
+                    val player = exoPlayer
+                    if (player != null) {
+                        val pos = player.currentPosition.coerceAtLeast(0L)
+                        val dur = player.duration.takeIf { it > 0L } ?: 0L
+                        _uiState.update { it.copy(currentPositionMs = pos, durationMs = dur) }
+                        if (pos > 0L) {
+                            activeContentId?.let { cid -> onPositionUpdate?.invoke(cid, pos, dur) }
+                            onAnyPositionUpdate?.invoke(pos, dur)
+                        }
+                    }
+                    delay(1000L)
+                }
+            }
+    }
+
+    private fun saveCurrentPositionNow() {
+        val player = exoPlayer ?: return
+        val pos = player.currentPosition.coerceAtLeast(0L)
+        val dur = player.duration.takeIf { it > 0L } ?: 0L
+        if (pos > 0L) {
+            activeContentId?.let { cid -> onPositionUpdate?.invoke(cid, pos, dur) }
+            onAnyPositionUpdate?.invoke(pos, dur)
+        }
+    }
+
+    private fun extractVideoQualities(tracks: Tracks): List<VideoQualityTrack> {
+        val out = mutableListOf<VideoQualityTrack>()
+        val videoGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_VIDEO }
+        videoGroups.forEachIndexed { gIdx, group ->
+            for (tIdx in 0 until group.length) {
+                if (!group.isTrackSupported(tIdx)) continue
+                val fmt = group.getTrackFormat(tIdx)
+                val h = fmt.height.takeIf { it > 0 } ?: 0
+                val br = fmt.bitrate.takeIf { it > 0 } ?: 0
+                val label =
+                    buildString {
+                        if (h > 0) append("${h}p") else append("Vídeo")
+                        if (br > 0) append(" (${br / 1000} kbps)")
+                    }
+                out +=
+                    VideoQualityTrack(
+                        id = "$gIdx:$tIdx",
+                        label = label,
+                        height = h,
+                        bitrate = br,
+                        groupIndex = gIdx,
+                        trackIndex = tIdx,
+                        isSelected = group.isTrackSelected(tIdx),
+                    )
+            }
+        }
+        return out.sortedByDescending { it.height * 10_000 + it.bitrate }
     }
 
     fun togglePlayPause() {
@@ -165,7 +448,7 @@ class MinhaTvPlayerEngine(
             player.pause()
         } else {
             if (player.playbackState == Player.STATE_IDLE || player.playbackState == Player.STATE_ENDED) {
-                currentChannel?.let { playChannel(it) }
+                reload()
             } else {
                 player.play()
             }
@@ -179,16 +462,48 @@ class MinhaTvPlayerEngine(
         _uiState.update { it.copy(isMuted = nextMuted) }
     }
 
+    fun seekTo(positionMs: Long) {
+        val player = exoPlayer ?: return
+        val dur = player.duration.takeIf { it > 0L } ?: Long.MAX_VALUE
+        val target = positionMs.coerceIn(0L, dur)
+        player.seekTo(target)
+        _uiState.update { it.copy(currentPositionMs = target) }
+    }
+
+    fun seekBy(deltaMs: Long) {
+        val player = exoPlayer ?: return
+        val cur = player.currentPosition.coerceAtLeast(0L)
+        seekTo(cur + deltaMs)
+    }
+
+    fun setPlaybackSpeed(speed: Float) {
+        val clamped = speed.coerceIn(0.5f, 2.0f)
+        exoPlayer?.setPlaybackSpeed(clamped)
+        _uiState.update { it.copy(playbackSpeed = clamped) }
+    }
+
     fun reload() {
-        currentChannel?.let { playChannel(it) }
+        if (activeMediaUrl.isNotBlank()) {
+            playUrlInternal(activeMediaUrl, activeHeaders, resumeMs = exoPlayer?.currentPosition ?: 0L)
+        } else {
+            currentChannel?.let { playChannel(it) }
+        }
     }
 
     fun stop() {
+        firstFrameWatchdogJob?.cancel()
+        stallWatchdogJob?.cancel()
+        positionTickerJob?.cancel()
+        saveCurrentPositionNow()
         exoPlayer?.stop()
         _uiState.update { it.copy(isPlaying = false, isBuffering = false) }
     }
 
     fun release() {
+        firstFrameWatchdogJob?.cancel()
+        stallWatchdogJob?.cancel()
+        positionTickerJob?.cancel()
+        saveCurrentPositionNow()
         exoPlayer?.removeListener(listener)
         exoPlayer?.release()
         exoPlayer = null
@@ -204,13 +519,12 @@ class MinhaTvPlayerEngine(
 
         return when (error.errorCode) {
             PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS -> {
-                val codeMatch = Regex("""Response code:\s*(\d{3})""").find(msg)
-                val code = codeMatch?.groupValues?.getOrNull(1)?.toIntOrNull()
+                val code = Regex("""Response code:\s*(\d{3})""").find(msg)?.groupValues?.getOrNull(1)?.toIntOrNull()
                 when (code) {
                     401, 403, 429 ->
                         PlayerDiagnostics(
                             title = "Acesso recusado pelo servidor (HTTP $code)",
-                            detail = "O servidor bloqueou a reprodução (token expirado, User-Agent/Referer obrigatório ou restrição geográfica). Não foi marcado como offline.",
+                            detail = "O servidor bloqueou a reprodução (token expirado, User-Agent/Referer obrigatório ou restrição geográfica).",
                             suggestedStatus = ChannelStatus.UNVERIFIABLE,
                             isProtocolOrCorsNote = true,
                         )
@@ -228,41 +542,37 @@ class MinhaTvPlayerEngine(
                         )
                 }
             }
-
             PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
             PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ->
                 PlayerDiagnostics(
                     title = "Falha de conexão ou tempo esgotado",
                     detail =
                         buildString {
-                            append("Não foi possível conectar ao servidor do canal.")
+                            append("Não foi possível conectar ao servidor.")
                             if (isHttpCleartext) {
-                                append("\nNota: este link usa HTTP simples; em navegadores HTTPS ele também falharia por bloqueio de conteúdo misto.")
+                                append("\nNota: este link usa HTTP simples.")
                             }
                         },
                     suggestedStatus = ChannelStatus.OFFLINE,
                 )
-
             PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
             PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED,
             PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
             PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ->
                 PlayerDiagnostics(
                     title = "Formato ou codec não suportado",
-                    detail = "O servidor respondeu, mas o formato do vídeo/áudio não é suportado por este dispositivo ou não é um stream válido. Não foi marcado como offline.",
+                    detail = "O formato de vídeo/áudio não é suportado por este dispositivo.",
                     suggestedStatus = ChannelStatus.UNVERIFIABLE,
                     isProtocolOrCorsNote = true,
                 )
-
             PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
             PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ->
                 PlayerDiagnostics(
-                    title = "Playlist ou fluxo HLS malformado",
-                    detail = "O servidor retornou conteúdo inválido (ex.: página HTML, erro de redirecionamento ou manifesto corrompido).",
+                    title = "Playlist ou fluxo malformado",
+                    detail = "O servidor retornou conteúdo inválido ou corrompido.",
                     suggestedStatus = ChannelStatus.UNVERIFIABLE,
                     isProtocolOrCorsNote = true,
                 )
-
             else ->
                 PlayerDiagnostics(
                     title = "Não foi possível reproduzir (${error.errorCodeName})",

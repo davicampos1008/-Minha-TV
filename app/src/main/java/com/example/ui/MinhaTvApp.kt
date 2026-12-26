@@ -14,15 +14,20 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import com.example.ui.icons.AppIcons
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationRail
-import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
@@ -31,11 +36,17 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -47,20 +58,34 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.domain.WatchMediaCategory
+import com.example.domain.WatchSection
+import com.example.ui.components.AdminLateralDrawerSheet
+import com.example.ui.components.CinemaPlayerOverlay
 import com.example.ui.components.PlayerPanel
+import com.example.ui.components.UpdateCenterDialog
+import com.example.ui.components.UpdateNotificationBanner
 import com.example.ui.components.tvFocusRing
+import com.example.ui.icons.AppIcons
 import com.example.ui.screens.CatalogScreen
 import com.example.ui.screens.ChannelsScreen
+import com.example.ui.screens.CurationStudioScreen
 import com.example.ui.screens.ImportScreen
+import com.example.ui.screens.NetflixWatchScreen
 import com.example.ui.screens.PlaylistsScreen
+import com.example.ui.screens.ProfilePickerScreen
+import com.example.ui.screens.ProfilePinDialog
 import com.example.ui.screens.VodScreen
+import com.example.ui.state.AppMode
 import com.example.ui.state.AppTab
 import com.example.ui.state.CatalogUiState
 import com.example.ui.state.MinhaTvViewModel
+import com.example.ui.theme.CinemaBlack
 import com.example.ui.theme.ElectricCyan
+import com.example.ui.theme.NetflixRed
 import com.example.ui.theme.ObsidianBg
-import com.example.ui.theme.SlateSurface
 import com.example.ui.theme.TextPrimary
+import com.example.ui.theme.TextSecondary
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
@@ -69,6 +94,16 @@ import kotlinx.coroutines.launch
 fun MinhaTvApp(
     viewModel: MinhaTvViewModel = viewModel(factory = MinhaTvViewModel.Factory),
 ) {
+    val appMode by viewModel.appMode.collectAsStateWithLifecycle()
+    val showProfilePicker by viewModel.showProfilePicker.collectAsStateWithLifecycle()
+    val profiles by viewModel.profiles.collectAsStateWithLifecycle()
+    val activeProfile by viewModel.activeProfile.collectAsStateWithLifecycle()
+    val watchSection by viewModel.watchSection.collectAsStateWithLifecycle()
+    val watchSearchQuery by viewModel.watchSearchQuery.collectAsStateWithLifecycle()
+    val netflixCatalog by viewModel.netflixCatalog.collectAsStateWithLifecycle()
+    val activeWatchItem by viewModel.activeWatchItem.collectAsStateWithLifecycle()
+    val isCinemaPlayerOpen by viewModel.isCinemaPlayerOpen.collectAsStateWithLifecycle()
+
     val selectedTab by viewModel.selectedTab.collectAsStateWithLifecycle()
     val sources by viewModel.sources.collectAsStateWithLifecycle()
     val isImporting by viewModel.isImporting.collectAsStateWithLifecycle()
@@ -103,8 +138,18 @@ fun MinhaTvApp(
     val isImportingVod by viewModel.isImportingVod.collectAsStateWithLifecycle()
     val refreshingVodSourceId by viewModel.refreshingVodSourceId.collectAsStateWithLifecycle()
     val lastVodImportSummary by viewModel.lastVodImportSummary.collectAsStateWithLifecycle()
+    val updateUiState by viewModel.updateUiState.collectAsStateWithLifecycle()
+    val failoverState by viewModel.failoverState.collectAsStateWithLifecycle()
+    val openSubtitleResults by viewModel.openSubtitleResults.collectAsStateWithLifecycle()
+    val isSearchingSubtitles by viewModel.isSearchingSubtitles.collectAsStateWithLifecycle()
 
+    var showUpdateDialog by remember { mutableStateOf(false) }
+    var pendingAdminTabAfterPin by remember { mutableStateOf<AppTab?>(null) }
+
+    val drawerState = rememberDrawerState(DrawerValue.Closed)
+    val coroutineScope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
+
     LaunchedEffect(Unit) {
         var activeSnackbarJob: Job? = null
         viewModel.snackbarMessages.collect { message ->
@@ -116,76 +161,138 @@ fun MinhaTvApp(
         }
     }
 
-    // Handle Back button when fullscreen or phone player overlay is active
-    BackHandler(enabled = isFullscreenPlayer || isPlayerExpandedOnPhone) {
-        if (isFullscreenPlayer) {
-            viewModel.setFullscreenPlayer(false)
-        } else if (isPlayerExpandedOnPhone) {
-            viewModel.closePhonePlayer()
+    if (showUpdateDialog) {
+        UpdateCenterDialog(
+            state = updateUiState,
+            onScanNow = { viewModel.checkForAppUpdates(manual = true) },
+            onSaveRepoAndScan = viewModel::saveUpdateRepoAndScan,
+            onDownloadAndInstall = viewModel::downloadAndInstallAppUpdate,
+            onInstallDownloadedApk = viewModel::installDownloadedApk,
+            onOpenPermissionSettings = viewModel::openInstallPermissionSettings,
+            onDismiss = { showUpdateDialog = false },
+        )
+    }
+
+    if (pendingAdminTabAfterPin != null) {
+        val targetTab = pendingAdminTabAfterPin!!
+        ProfilePinDialog(
+            title = "Acesso ao Painel ADM",
+            subtitle = "Este perfil não é ADM. Digite o PIN de um administrador para continuar.",
+            onConfirm = { pin ->
+                viewModel.verifyAdminPin(pin) { ok ->
+                    if (ok) {
+                        pendingAdminTabAfterPin = null
+                        viewModel.enterAdminTab(targetTab)
+                    }
+                }
+            },
+            onDismiss = { pendingAdminTabAfterPin = null },
+        )
+    }
+
+    fun requestAdminTab(tab: AppTab) {
+        val prof = activeProfile
+        val hasAdminWithPin = profiles.any { it.isAdmin && it.hasPin }
+        if (prof != null && !prof.isAdmin && hasAdminWithPin) {
+            pendingAdminTabAfterPin = tab
+        } else {
+            viewModel.enterAdminTab(tab)
         }
     }
 
-    // Keyboard & Remote Control shortcuts (only unconsumed key events so TextFields remain free to type)
-    val rootKeyModifier =
-        Modifier.onKeyEvent { event ->
-            if (event.type != KeyEventType.KeyDown || activeChannel == null) return@onKeyEvent false
-            when (event.key) {
-                Key.Spacebar, Key.MediaPlayPause -> {
-                    viewModel.playerEngine.togglePlayPause()
-                    true
-                }
-                Key.A -> {
-                    viewModel.confirmWorkingAndAdd()
-                    true
-                }
-                Key.X -> {
-                    viewModel.markNotWorkingAndNext()
-                    true
-                }
-                Key.P -> {
-                    viewModel.skipCurrentChannel()
-                    true
-                }
-                Key.N, Key.MediaNext -> {
-                    viewModel.playNextChannel()
-                    true
-                }
-                Key.MediaPrevious -> {
-                    viewModel.playPreviousChannel()
-                    true
-                }
-                Key.F -> {
-                    viewModel.setFullscreenPlayer(!isFullscreenPlayer)
-                    true
-                }
-                Key.M -> {
-                    viewModel.playerEngine.toggleMute()
-                    true
-                }
-                Key.L -> {
-                    activeChannel?.let { viewModel.toggleFavorite(it) }
-                    true
-                }
-                Key.Escape, Key.Back -> {
-                    if (isFullscreenPlayer) {
-                        viewModel.setFullscreenPlayer(false)
-                        true
-                    } else {
-                        false
-                    }
-                }
-                else -> false
-            }
+    // 1. Netflix "Quem está assistindo?" Profile Gate
+    if (showProfilePicker) {
+        Scaffold(
+            containerColor = CinemaBlack,
+            contentWindowInsets = WindowInsets.safeDrawing,
+            snackbarHost = { SnackbarHost(snackbarHostState) },
+        ) { innerPadding ->
+            ProfilePickerScreen(
+                profiles = profiles,
+                customPlaylists = customPlaylists,
+                canDismiss = activeProfile != null,
+                onSelectProfile = viewModel::selectProfile,
+                onCreateProfile = viewModel::createProfile,
+                onUpdateProfile = viewModel::updateProfile,
+                onDeleteProfile = viewModel::deleteProfile,
+                onDismiss = viewModel::closeProfilePicker,
+                modifier = Modifier.padding(innerPadding),
+            )
         }
+        return
+    }
 
+    // 2. Unified Netflix Cinema Player Overlay
+    if (isCinemaPlayerOpen && activeWatchItem != null) {
+        BackHandler { viewModel.closeCinemaPlayer() }
+        val watchItem = activeWatchItem!!
+        val queue =
+            remember(watchItem, netflixCatalog) {
+                when (watchItem.category) {
+                    WatchMediaCategory.LIVE -> netflixCatalog.liveChannels
+                    WatchMediaCategory.MOVIE -> netflixCatalog.movies
+                    WatchMediaCategory.SERIES ->
+                        netflixCatalog.seriesGroups
+                            .firstOrNull { grp -> grp.seasons.values.flatten().any { it.itemKey == watchItem.itemKey } }
+                            ?.seasons?.values?.flatten() ?: netflixCatalog.allItems
+                }
+            }
+        val cinemaKeyModifier =
+            Modifier.onKeyEvent { ev ->
+                if (ev.type != KeyEventType.KeyDown) return@onKeyEvent false
+                when (ev.key) {
+                    Key.Spacebar, Key.MediaPlayPause -> {
+                        viewModel.playerEngine.togglePlayPause()
+                        true
+                    }
+                    Key.MediaNext -> {
+                        viewModel.playNextWatchItem()
+                        true
+                    }
+                    Key.MediaPrevious -> {
+                        viewModel.playPreviousWatchItem()
+                        true
+                    }
+                    Key.M -> {
+                        viewModel.playerEngine.toggleMute()
+                        true
+                    }
+                    Key.Escape, Key.Back -> {
+                        viewModel.closeCinemaPlayer()
+                        true
+                    }
+                    else -> false
+                }
+            }
+        CinemaPlayerOverlay(
+            item = watchItem,
+            queueItems = queue,
+            playerEngine = viewModel.playerEngine,
+            playerUiState = playerUiState,
+            failoverState = failoverState,
+            openSubtitleResults = openSubtitleResults,
+            isSearchingSubtitles = isSearchingSubtitles,
+            onClose = viewModel::closeCinemaPlayer,
+            onPlayItem = viewModel::playWatchItem,
+            onNext = viewModel::playNextWatchItem,
+            onPrevious = viewModel::playPreviousWatchItem,
+            onToggleMyList = viewModel::toggleMyListForWatchItem,
+            onSwitchServerManually = viewModel::switchCuratedServerManually,
+            onPinPreferredServer = viewModel::setPreferredServer,
+            onSelectVideoQuality = viewModel::selectVideoQuality,
+            onAttachLocalSubtitle = viewModel::attachLocalSubtitle,
+            onSearchOpenSubtitles = viewModel::searchOpenSubtitles,
+            onApplyOpenSubtitle = viewModel::applyOpenSubtitle,
+            onClearSubtitle = viewModel::clearSubtitle,
+            modifier = cinemaKeyModifier,
+        )
+        return
+    }
+
+    // 3. Fullscreen Player from ADM Curation Mode
     if (isFullscreenPlayer && activeChannel != null) {
-        Box(
-            modifier =
-                Modifier
-                    .fillMaxSize()
-                    .background(ObsidianBg)
-                    .then(rootKeyModifier),
-        ) {
+        BackHandler { viewModel.setFullscreenPlayer(false) }
+        Box(modifier = Modifier.fillMaxSize().background(ObsidianBg)) {
             PlayerPanel(
                 channel = activeChannel,
                 playerEngine = viewModel.playerEngine,
@@ -204,22 +311,74 @@ fun MinhaTvApp(
                 onToggleFullscreen = { viewModel.setFullscreenPlayer(false) },
                 onClose = { viewModel.setFullscreenPlayer(false) },
                 onCopyFeedback = viewModel::emitToast,
+                failoverState = failoverState,
+                openSubtitleResults = openSubtitleResults,
+                isSearchingSubtitles = isSearchingSubtitles,
+                onSwitchServerManually = viewModel::switchCuratedServerManually,
+                onPinPreferredServer = viewModel::setPreferredServer,
+                onSelectVideoQuality = viewModel::selectVideoQuality,
+                onAttachLocalSubtitle = viewModel::attachLocalSubtitle,
+                onSearchOpenSubtitles = viewModel::searchOpenSubtitles,
+                onApplyOpenSubtitle = viewModel::applyOpenSubtitle,
+                onClearSubtitle = viewModel::clearSubtitle,
             )
         }
         return
     }
 
-    BoxWithConstraints(
-        modifier =
-            Modifier
-                .fillMaxSize()
-                .background(ObsidianBg)
-                .then(rootKeyModifier),
+    // Back handling: close drawer -> close phone player -> return from ADM to Netflix Watch -> return to HOME section
+    BackHandler(
+        enabled = drawerState.isOpen || isPlayerExpandedOnPhone || appMode == AppMode.ADMIN || watchSection != WatchSection.HOME,
     ) {
-        val isWideLayout = maxWidth >= 840.dp
+        when {
+            drawerState.isOpen -> coroutineScope.launch { drawerState.close() }
+            isPlayerExpandedOnPhone -> viewModel.closePhonePlayer()
+            appMode == AppMode.ADMIN -> viewModel.enterWatchMode(WatchSection.HOME)
+            watchSection != WatchSection.HOME -> viewModel.selectWatchSection(WatchSection.HOME)
+        }
+    }
 
+    // 4. Main App Shell wrapped in the Lateral ADM Navigation Drawer
+    ModalNavigationDrawer(
+        drawerState = drawerState,
+        drawerContent = {
+            AdminLateralDrawerSheet(
+                activeProfile = activeProfile,
+                appMode = appMode,
+                selectedWatchSection = watchSection,
+                selectedAdminTab = selectedTab,
+                availablePlaylists = netflixCatalog.availablePlaylists,
+                activePlaylistKey = netflixCatalog.activePlaylist?.key,
+                hasUpdateAvailable = updateUiState.availableUpdate != null,
+                onSelectWatchSection = { sec ->
+                    viewModel.enterWatchMode(sec)
+                    coroutineScope.launch { drawerState.close() }
+                },
+                onSelectSinglePlaylist = { key ->
+                    viewModel.selectSingleWatchPlaylist(key)
+                    viewModel.enterWatchMode(watchSection)
+                    coroutineScope.launch { drawerState.close() }
+                },
+                onSelectAdminTab = { tab ->
+                    coroutineScope.launch { drawerState.close() }
+                    requestAdminTab(tab)
+                },
+                onOpenProfilePicker = {
+                    coroutineScope.launch { drawerState.close() }
+                    viewModel.openProfilePicker()
+                },
+                onOpenUpdates = {
+                    coroutineScope.launch { drawerState.close() }
+                    showUpdateDialog = true
+                    if (!updateUiState.isChecking && !updateUiState.isDownloading && updateUiState.availableUpdate == null) {
+                        viewModel.checkForAppUpdates(manual = true)
+                    }
+                },
+            )
+        },
+    ) {
         Scaffold(
-            containerColor = ObsidianBg,
+            containerColor = if (appMode == AppMode.WATCH) CinemaBlack else ObsidianBg,
             contentWindowInsets = WindowInsets.safeDrawing,
             snackbarHost = {
                 SnackbarHost(snackbarHostState) { data ->
@@ -230,7 +389,7 @@ fun MinhaTvApp(
                                 onClick = { data.dismiss() },
                                 modifier = Modifier.testTag("snackbar_dismiss_button"),
                             ) {
-                                Text("OK", color = ElectricCyan)
+                                Text("OK", color = if (appMode == AppMode.WATCH) NetflixRed else ElectricCyan)
                             }
                         },
                     ) {
@@ -239,219 +398,250 @@ fun MinhaTvApp(
                 }
             },
             topBar = {
-                if (!isWideLayout && !(isPlayerExpandedOnPhone && activeChannel != null)) {
+                if (appMode == AppMode.ADMIN) {
                     TopAppBar(
+                        navigationIcon = {
+                            IconButton(
+                                onClick = { coroutineScope.launch { drawerState.open() } },
+                                modifier = Modifier.tvFocusRing().testTag("adm_menu_button"),
+                            ) {
+                                Icon(AppIcons.Menu, contentDescription = "Abrir Menu ADM", tint = TextPrimary)
+                            }
+                        },
                         title = {
-                            Row {
+                            Column {
                                 Text(
-                                    text = "Minha ",
-                                    style = MaterialTheme.typography.headlineSmall,
+                                    text = "ADM • ${selectedTab.label}",
+                                    style = MaterialTheme.typography.titleMedium,
                                     color = TextPrimary,
                                     fontWeight = FontWeight.Bold,
-                                )
-                                Text(
-                                    text = "TV",
-                                    style = MaterialTheme.typography.headlineSmall,
-                                    color = ElectricCyan,
-                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                         },
-                        colors =
-                            TopAppBarDefaults.topAppBarColors(
-                                containerColor = ObsidianBg,
-                                titleContentColor = TextPrimary,
-                            ),
+                        actions = {
+                            FilledTonalButton(
+                                onClick = { viewModel.enterWatchMode(WatchSection.HOME) },
+                                colors = ButtonDefaults.filledTonalButtonColors(containerColor = NetflixRed, contentColor = Color.White),
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.padding(end = 4.dp).testTag("adm_back_to_watch_button"),
+                            ) {
+                                Icon(AppIcons.Home, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Assistir", fontWeight = FontWeight.Bold)
+                            }
+                            IconButton(
+                                onClick = {
+                                    showUpdateDialog = true
+                                    if (!updateUiState.isChecking && !updateUiState.isDownloading && updateUiState.availableUpdate == null) {
+                                        viewModel.checkForAppUpdates(manual = true)
+                                    }
+                                },
+                                modifier = Modifier.tvFocusRing().testTag("check_updates_button"),
+                            ) {
+                                if (updateUiState.isChecking || updateUiState.isDownloading) {
+                                    CircularProgressIndicator(color = ElectricCyan, strokeWidth = 2.dp, modifier = Modifier.size(20.dp))
+                                } else {
+                                    BadgedBox(
+                                        badge = {
+                                            if (updateUiState.availableUpdate != null) Badge(containerColor = ElectricCyan)
+                                        },
+                                    ) {
+                                        Icon(
+                                            imageVector = AppIcons.SystemUpdate,
+                                            contentDescription = "Verificar atualizações",
+                                            tint = if (updateUiState.availableUpdate != null) ElectricCyan else TextSecondary,
+                                        )
+                                    }
+                                }
+                            }
+                        },
+                        colors = TopAppBarDefaults.topAppBarColors(containerColor = ObsidianBg),
                     )
                 }
             },
-            bottomBar = {
-                if (!isWideLayout) {
-                    NavigationBar(containerColor = SlateSurface) {
-                        AppTab.entries.forEach { tab ->
-                            val icon = tabIcon(tab)
-                            NavigationBarItem(
-                                selected = selectedTab == tab,
-                                onClick = {
-                                    viewModel.selectTab(tab)
-                                    if (isPlayerExpandedOnPhone && tab != AppTab.CHANNELS && tab != AppTab.VOD) {
-                                        viewModel.closePhonePlayer()
-                                    }
-                                },
-                                icon = { Icon(icon, contentDescription = tab.label) },
-                                label = {
-                                    Text(
-                                        text = tab.label,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                },
-                                modifier = Modifier.tvFocusRing().testTag("nav_${tab.name.lowercase()}"),
-                            )
-                        }
-                    }
-                }
-            },
         ) { innerPadding ->
-            if (isWideLayout) {
-                // Wide / PC / Tablet / Landscape Layout: NavigationRail + List Left + Player Right
-                Row(
-                    modifier = Modifier.fillMaxSize().padding(innerPadding),
-                ) {
-                    NavigationRail(
-                        containerColor = SlateSurface,
-                        header = {
-                            Text(
-                                text = "TV",
-                                style = MaterialTheme.typography.titleLarge,
-                                color = ElectricCyan,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(vertical = 12.dp),
-                            )
-                        },
-                    ) {
-                        AppTab.entries.forEach { tab ->
-                            NavigationRailItem(
-                                selected = selectedTab == tab,
-                                onClick = { viewModel.selectTab(tab) },
-                                icon = { Icon(tabIcon(tab), contentDescription = tab.label) },
-                                label = {
-                                    Text(
-                                        text = tab.label,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                },
-                                modifier = Modifier.tvFocusRing().testTag("rail_${tab.name.lowercase()}"),
-                            )
-                        }
-                    }
-
-                    // Left Pane (Import / Channels / My Lists)
-                    Box(
-                        modifier = Modifier.weight(0.45f).fillMaxHeight(),
-                    ) {
-                        TabContent(
-                            selectedTab = selectedTab,
-                            viewModel = viewModel,
-                            sources = sources,
-                            isImporting = isImporting,
-                            refreshingSourceId = refreshingSourceId,
-                            lastImportSummary = lastImportSummary,
-                            filteredChannels = filteredChannels,
-                            totalChannelCount = totalChannelCount,
-                            curationCounts = curationCounts,
-                            groups = groups,
-                            filterState = filterState,
-                            activeChannelId = activeChannel?.id,
-                            customPlaylists = customPlaylists,
-                            playlistCounts = playlistCounts,
-                            selectedCustomPlaylistId = selectedCustomPlaylistId,
-                            selectedPlaylistEntries = selectedPlaylistEntries,
-                            batchProgress = batchProgress,
-                            localServerStatus = localServerStatus,
-                            catalogState = catalogState,
-                            vodSources = vodSources,
-                            vodItems = filteredVodItems,
-                            totalVodCount = allVodItems.size,
-                            vodCategories = vodCategories,
-                            vodFilterState = vodFilterState,
-                            selectedVodIds = selectedVodIds,
-                            isImportingVod = isImportingVod,
-                            refreshingVodSourceId = refreshingVodSourceId,
-                            lastVodImportSummary = lastVodImportSummary,
-                            expandPlayerOnPhone = false,
-                        )
-                    }
-
-                    Spacer(Modifier.width(8.dp))
-
-                    // Right Pane: Persistent Player + Curation Panel
-                    Box(
-                        modifier = Modifier.weight(0.55f).fillMaxHeight().padding(end = 12.dp, top = 8.dp, bottom = 8.dp),
-                    ) {
-                        PlayerPanel(
-                            channel = activeChannel,
-                            playerEngine = viewModel.playerEngine,
-                            playerUiState = playerUiState,
-                            customPlaylists = customPlaylists,
-                            targetPlaylistId = targetCurationPlaylistId,
-                            isFullscreen = false,
-                            showCloseButton = false,
-                            showKeyboardLegend = true,
-                            onSelectTargetPlaylist = viewModel::selectTargetCurationPlaylist,
-                            onConfirmWorkingAndAdd = viewModel::confirmWorkingAndAdd,
-                            onMarkNotWorkingAndNext = viewModel::markNotWorkingAndNext,
-                            onSkip = viewModel::skipCurrentChannel,
-                            onNext = viewModel::playNextChannel,
-                            onToggleFavorite = viewModel::toggleFavorite,
-                            onToggleFullscreen = { viewModel.setFullscreenPlayer(true) },
-                            onClose = {},
-                            onCopyFeedback = viewModel::emitToast,
-                        )
-                    }
+            if (appMode == AppMode.WATCH) {
+                Column(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
+                    UpdateNotificationBanner(
+                        state = updateUiState,
+                        onOpenDialog = { showUpdateDialog = true },
+                        onDismiss = viewModel::dismissUpdateBanner,
+                    )
+                    NetflixWatchScreen(
+                        activeProfile = activeProfile,
+                        catalog = netflixCatalog,
+                        selectedSection = watchSection,
+                        searchQuery = watchSearchQuery,
+                        onOpenAdmDrawer = { coroutineScope.launch { drawerState.open() } },
+                        onOpenProfilePicker = viewModel::openProfilePicker,
+                        onSelectSection = viewModel::selectWatchSection,
+                        onSelectSinglePlaylist = viewModel::selectSingleWatchPlaylist,
+                        onSearchQueryChange = viewModel::updateWatchSearchQuery,
+                        onPlayItem = viewModel::playWatchItem,
+                        onToggleMyList = viewModel::toggleMyListForWatchItem,
+                        onRemoveContinueWatching = viewModel::removeFromContinueWatching,
+                        onGoToAdmImport = { requestAdminTab(AppTab.IMPORT) },
+                        onGoToAdmPlaylists = { requestAdminTab(AppTab.PLAYLISTS) },
+                        modifier = Modifier.weight(1f),
+                    )
                 }
             } else {
-                // Phone / Compact Layout
-                Column(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
-                    if (isPlayerExpandedOnPhone && activeChannel != null) {
-                        PlayerPanel(
-                            channel = activeChannel,
-                            playerEngine = viewModel.playerEngine,
-                            playerUiState = playerUiState,
-                            customPlaylists = customPlaylists,
-                            targetPlaylistId = targetCurationPlaylistId,
-                            isFullscreen = false,
-                            showCloseButton = true,
-                            showKeyboardLegend = false,
-                            onSelectTargetPlaylist = viewModel::selectTargetCurationPlaylist,
-                            onConfirmWorkingAndAdd = viewModel::confirmWorkingAndAdd,
-                            onMarkNotWorkingAndNext = viewModel::markNotWorkingAndNext,
-                            onSkip = viewModel::skipCurrentChannel,
-                            onNext = viewModel::playNextChannel,
-                            onToggleFavorite = viewModel::toggleFavorite,
-                            onToggleFullscreen = { viewModel.setFullscreenPlayer(true) },
-                            onClose = viewModel::closePhonePlayer,
-                            onCopyFeedback = viewModel::emitToast,
-                            modifier = Modifier.fillMaxWidth().weight(0.56f).padding(horizontal = 10.dp, vertical = 6.dp),
-                        )
-                        Spacer(Modifier.height(4.dp))
-                    }
-
-                    Box(modifier = Modifier.fillMaxWidth().weight(if (isPlayerExpandedOnPhone && activeChannel != null) 0.44f else 1f)) {
-                        TabContent(
-                            selectedTab = selectedTab,
-                            viewModel = viewModel,
-                            sources = sources,
-                            isImporting = isImporting,
-                            refreshingSourceId = refreshingSourceId,
-                            lastImportSummary = lastImportSummary,
-                            filteredChannels = filteredChannels,
-                            totalChannelCount = totalChannelCount,
-                            curationCounts = curationCounts,
-                            groups = groups,
-                            filterState = filterState,
-                            activeChannelId = activeChannel?.id,
-                            customPlaylists = customPlaylists,
-                            playlistCounts = playlistCounts,
-                            selectedCustomPlaylistId = selectedCustomPlaylistId,
-                            selectedPlaylistEntries = selectedPlaylistEntries,
-                            batchProgress = batchProgress,
-                            localServerStatus = localServerStatus,
-                            catalogState = catalogState,
-                            vodSources = vodSources,
-                            vodItems = filteredVodItems,
-                            totalVodCount = allVodItems.size,
-                            vodCategories = vodCategories,
-                            vodFilterState = vodFilterState,
-                            selectedVodIds = selectedVodIds,
-                            isImportingVod = isImportingVod,
-                            refreshingVodSourceId = refreshingVodSourceId,
-                            lastVodImportSummary = lastVodImportSummary,
-                            expandPlayerOnPhone = true,
-                        )
+                // ADM Mode: All Import / Channels / VOD / TMDB / Playlists / Curation Studio tools
+                BoxWithConstraints(
+                    modifier = Modifier.fillMaxSize().padding(innerPadding).background(ObsidianBg),
+                ) {
+                    val isWideLayout = maxWidth >= 840.dp
+                    if (isWideLayout) {
+                        Row(modifier = Modifier.fillMaxSize()) {
+                            Column(modifier = Modifier.weight(0.48f).fillMaxHeight()) {
+                                UpdateNotificationBanner(
+                                    state = updateUiState,
+                                    onOpenDialog = { showUpdateDialog = true },
+                                    onDismiss = viewModel::dismissUpdateBanner,
+                                )
+                                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                                    AdminTabContent(
+                                        selectedTab = selectedTab,
+                                        viewModel = viewModel,
+                                        sources = sources,
+                                        isImporting = isImporting,
+                                        refreshingSourceId = refreshingSourceId,
+                                        lastImportSummary = lastImportSummary,
+                                        filteredChannels = filteredChannels,
+                                        totalChannelCount = totalChannelCount,
+                                        curationCounts = curationCounts,
+                                        groups = groups,
+                                        filterState = filterState,
+                                        activeChannelId = activeChannel?.id,
+                                        customPlaylists = customPlaylists,
+                                        playlistCounts = playlistCounts,
+                                        selectedCustomPlaylistId = selectedCustomPlaylistId,
+                                        selectedPlaylistEntries = selectedPlaylistEntries,
+                                        batchProgress = batchProgress,
+                                        localServerStatus = localServerStatus,
+                                        catalogState = catalogState,
+                                        vodSources = vodSources,
+                                        vodItems = filteredVodItems,
+                                        totalVodCount = allVodItems.size,
+                                        vodCategories = vodCategories,
+                                        vodFilterState = vodFilterState,
+                                        selectedVodIds = selectedVodIds,
+                                        isImportingVod = isImportingVod,
+                                        refreshingVodSourceId = refreshingVodSourceId,
+                                        lastVodImportSummary = lastVodImportSummary,
+                                        expandPlayerOnPhone = false,
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Box(modifier = Modifier.weight(0.52f).fillMaxHeight().padding(end = 12.dp, top = 8.dp, bottom = 8.dp)) {
+                                PlayerPanel(
+                                    channel = activeChannel,
+                                    playerEngine = viewModel.playerEngine,
+                                    playerUiState = playerUiState,
+                                    customPlaylists = customPlaylists,
+                                    targetPlaylistId = targetCurationPlaylistId,
+                                    isFullscreen = false,
+                                    showCloseButton = false,
+                                    showKeyboardLegend = true,
+                                    onSelectTargetPlaylist = viewModel::selectTargetCurationPlaylist,
+                                    onConfirmWorkingAndAdd = viewModel::confirmWorkingAndAdd,
+                                    onMarkNotWorkingAndNext = viewModel::markNotWorkingAndNext,
+                                    onSkip = viewModel::skipCurrentChannel,
+                                    onNext = viewModel::playNextChannel,
+                                    onToggleFavorite = viewModel::toggleFavorite,
+                                    onToggleFullscreen = { viewModel.setFullscreenPlayer(true) },
+                                    onClose = {},
+                                    onCopyFeedback = viewModel::emitToast,
+                                    failoverState = failoverState,
+                                    openSubtitleResults = openSubtitleResults,
+                                    isSearchingSubtitles = isSearchingSubtitles,
+                                    onSwitchServerManually = viewModel::switchCuratedServerManually,
+                                    onPinPreferredServer = viewModel::setPreferredServer,
+                                    onSelectVideoQuality = viewModel::selectVideoQuality,
+                                    onAttachLocalSubtitle = viewModel::attachLocalSubtitle,
+                                    onSearchOpenSubtitles = viewModel::searchOpenSubtitles,
+                                    onApplyOpenSubtitle = viewModel::applyOpenSubtitle,
+                                    onClearSubtitle = viewModel::clearSubtitle,
+                                )
+                            }
+                        }
+                    } else {
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            UpdateNotificationBanner(
+                                state = updateUiState,
+                                onOpenDialog = { showUpdateDialog = true },
+                                onDismiss = viewModel::dismissUpdateBanner,
+                            )
+                            if (isPlayerExpandedOnPhone && activeChannel != null) {
+                                PlayerPanel(
+                                    channel = activeChannel,
+                                    playerEngine = viewModel.playerEngine,
+                                    playerUiState = playerUiState,
+                                    customPlaylists = customPlaylists,
+                                    targetPlaylistId = targetCurationPlaylistId,
+                                    isFullscreen = false,
+                                    showCloseButton = true,
+                                    showKeyboardLegend = false,
+                                    onSelectTargetPlaylist = viewModel::selectTargetCurationPlaylist,
+                                    onConfirmWorkingAndAdd = viewModel::confirmWorkingAndAdd,
+                                    onMarkNotWorkingAndNext = viewModel::markNotWorkingAndNext,
+                                    onSkip = viewModel::skipCurrentChannel,
+                                    onNext = viewModel::playNextChannel,
+                                    onToggleFavorite = viewModel::toggleFavorite,
+                                    onToggleFullscreen = { viewModel.setFullscreenPlayer(true) },
+                                    onClose = viewModel::closePhonePlayer,
+                                    onCopyFeedback = viewModel::emitToast,
+                                    modifier = Modifier.fillMaxWidth().weight(0.54f).padding(horizontal = 10.dp, vertical = 6.dp),
+                                    failoverState = failoverState,
+                                    openSubtitleResults = openSubtitleResults,
+                                    isSearchingSubtitles = isSearchingSubtitles,
+                                    onSwitchServerManually = viewModel::switchCuratedServerManually,
+                                    onPinPreferredServer = viewModel::setPreferredServer,
+                                    onSelectVideoQuality = viewModel::selectVideoQuality,
+                                    onAttachLocalSubtitle = viewModel::attachLocalSubtitle,
+                                    onSearchOpenSubtitles = viewModel::searchOpenSubtitles,
+                                    onApplyOpenSubtitle = viewModel::applyOpenSubtitle,
+                                    onClearSubtitle = viewModel::clearSubtitle,
+                                )
+                                Spacer(Modifier.height(4.dp))
+                            }
+                            Box(modifier = Modifier.fillMaxWidth().weight(if (isPlayerExpandedOnPhone && activeChannel != null) 0.46f else 1f)) {
+                                AdminTabContent(
+                                    selectedTab = selectedTab,
+                                    viewModel = viewModel,
+                                    sources = sources,
+                                    isImporting = isImporting,
+                                    refreshingSourceId = refreshingSourceId,
+                                    lastImportSummary = lastImportSummary,
+                                    filteredChannels = filteredChannels,
+                                    totalChannelCount = totalChannelCount,
+                                    curationCounts = curationCounts,
+                                    groups = groups,
+                                    filterState = filterState,
+                                    activeChannelId = activeChannel?.id,
+                                    customPlaylists = customPlaylists,
+                                    playlistCounts = playlistCounts,
+                                    selectedCustomPlaylistId = selectedCustomPlaylistId,
+                                    selectedPlaylistEntries = selectedPlaylistEntries,
+                                    batchProgress = batchProgress,
+                                    localServerStatus = localServerStatus,
+                                    catalogState = catalogState,
+                                    vodSources = vodSources,
+                                    vodItems = filteredVodItems,
+                                    totalVodCount = allVodItems.size,
+                                    vodCategories = vodCategories,
+                                    vodFilterState = vodFilterState,
+                                    selectedVodIds = selectedVodIds,
+                                    isImportingVod = isImportingVod,
+                                    refreshingVodSourceId = refreshingVodSourceId,
+                                    lastVodImportSummary = lastVodImportSummary,
+                                    expandPlayerOnPhone = true,
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -459,17 +649,8 @@ fun MinhaTvApp(
     }
 }
 
-private fun tabIcon(tab: AppTab) =
-    when (tab) {
-        AppTab.IMPORT -> AppIcons.CloudDownload
-        AppTab.CHANNELS -> AppIcons.LiveTv
-        AppTab.VOD -> AppIcons.VideoLibrary
-        AppTab.CATALOG -> AppIcons.Movie
-        AppTab.PLAYLISTS -> AppIcons.FeaturedPlayList
-    }
-
 @Composable
-private fun TabContent(
+private fun AdminTabContent(
     selectedTab: AppTab,
     viewModel: MinhaTvViewModel,
     sources: List<com.example.data.local.PlaylistSourceEntity>,
@@ -545,7 +726,7 @@ private fun TabContent(
                 onStartBatchTest = viewModel::startBatchTest,
                 onToggleBatchPause = viewModel::toggleBatchPause,
                 onCancelBatchTest = viewModel::cancelBatchTest,
-                onGoToImport = { viewModel.selectTab(AppTab.IMPORT) },
+                onGoToImport = { viewModel.enterAdminTab(AppTab.IMPORT) },
                 onToast = viewModel::emitToast,
             )
 
@@ -663,5 +844,93 @@ private fun TabContent(
                 onSetChannelCuration = viewModel::setChannelCuration,
                 onToast = viewModel::emitToast,
             )
+
+        AppTab.CURATION -> {
+            val curationServers by viewModel.curationServers.collectAsStateWithLifecycle()
+            val presetServers by viewModel.presetServers.collectAsStateWithLifecycle()
+            val debridConfigs by viewModel.debridConfigs.collectAsStateWithLifecycle()
+            val debridValidationState by viewModel.debridValidationState.collectAsStateWithLifecycle()
+            val schemaVersions by viewModel.schemaVersions.collectAsStateWithLifecycle()
+            val lastMigrationReport by viewModel.lastMigrationReport.collectAsStateWithLifecycle()
+            val isTestingServer by viewModel.isTestingServer.collectAsStateWithLifecycle()
+            val lastServerTestResult by viewModel.lastServerTestResult.collectAsStateWithLifecycle()
+            val triageStreams by viewModel.triageStreams.collectAsStateWithLifecycle()
+            val curatedContents by viewModel.curatedContents.collectAsStateWithLifecycle()
+            val possibleDuplicates by viewModel.possibleDuplicates.collectAsStateWithLifecycle()
+            val streamGroups by viewModel.streamGroups.collectAsStateWithLifecycle()
+            val triageFilter by viewModel.triageFilterState.collectAsStateWithLifecycle()
+            val undoStack by viewModel.undoStack.collectAsStateWithLifecycle()
+            val curationJobs by viewModel.curationJobs.collectAsStateWithLifecycle()
+            val serverLogs by viewModel.serverLogs.collectAsStateWithLifecycle()
+            val exportSnapshots by viewModel.exportSnapshots.collectAsStateWithLifecycle()
+            val minScoreFloor by viewModel.minScoreFloor.collectAsStateWithLifecycle()
+            val audioPreference by viewModel.audioPreference.collectAsStateWithLifecycle()
+            val maxStorageMb by viewModel.maxStorageMb.collectAsStateWithLifecycle()
+            val openSubtitlesKey by viewModel.openSubtitlesKey.collectAsStateWithLifecycle()
+
+            CurationStudioScreen(
+                servers = curationServers,
+                presetServers = presetServers,
+                debridConfigs = debridConfigs,
+                debridValidationState = debridValidationState,
+                schemaVersions = schemaVersions,
+                lastMigrationReport = lastMigrationReport,
+                isTestingServer = isTestingServer,
+                lastServerTestResult = lastServerTestResult,
+                triageStreams = triageStreams,
+                contents = curatedContents,
+                possibleDuplicates = possibleDuplicates,
+                streamGroups = streamGroups,
+                triageFilter = triageFilter,
+                undoStack = undoStack,
+                jobs = curationJobs,
+                logs = serverLogs,
+                snapshots = exportSnapshots,
+                localServerStatus = localServerStatus,
+                minScoreFloor = minScoreFloor,
+                audioPreference = audioPreference,
+                maxStorageMb = maxStorageMb,
+                openSubtitlesKey = openSubtitlesKey,
+                onTestServerConnection = viewModel::testServerConnection,
+                onSaveServer = viewModel::saveServer,
+                onClearServerTestResult = viewModel::clearServerTestResult,
+                onToggleServerEnabled = viewModel::toggleServerEnabled,
+                onDeleteServer = viewModel::deleteServer,
+                onStartIngest = viewModel::startServerIngest,
+                onStartProbe = viewModel::startServerProbe,
+                onDecryptServerForEdit = viewModel::decryptServerForEdit,
+                onAdoptPreset = viewModel::adoptPreset,
+                onAdoptAllPresetsByTag = viewModel::adoptAllPresetsByTag,
+                onUnlinkPreset = viewModel::unlinkPreset,
+                onValidateDebridKey = viewModel::validateDebridKey,
+                onSaveDebridAddon = viewModel::saveDebridAddon,
+                onRotateDebridKey = viewModel::rotateDebridKey,
+                onUpdateTriageFilter = viewModel::updateTriageFilter,
+                onSetStreamDecision = viewModel::setStreamDecision,
+                onUndoDecision = viewModel::undoLastDecision,
+                onBulkKeepAlive = viewModel::bulkKeepAlive,
+                onBulkKillDead = viewModel::bulkKillDead,
+                onBulkKillSlowAbove = viewModel::bulkKillSlowAbove,
+                onMergeDuplicate = viewModel::mergeDuplicateContent,
+                onConfirmDistinct = viewModel::confirmDistinctContent,
+                onSetPreferredServer = viewModel::setPreferredServer,
+                onPlayContent = { cid -> viewModel.playCuratedContent(cid, expandOnPhone = expandPlayerOnPhone) },
+                onToggleLocalServer = viewModel::toggleLocalServer,
+                onToggleLan = viewModel::setLocalServerAllowLan,
+                onExportM3uToUri = viewModel::exportCuratedM3uToUri,
+                onExportJsonToUri = viewModel::exportCuratedJsonToUri,
+                onPauseJob = viewModel::pauseCurationJob,
+                onResumeJob = viewModel::resumeCurationJob,
+                onCancelJob = viewModel::cancelCurationJob,
+                onSaveScoreFloor = viewModel::saveScoreFloor,
+                onSaveAudioPreference = viewModel::saveAudioPreference,
+                onSaveMaxStorageMb = viewModel::saveMaxStorageMb,
+                onSaveOpenSubtitlesKey = viewModel::saveOpenSubtitlesKey,
+                onPruneDeadStreams = viewModel::pruneOldDeadStreams,
+                onRunMigrationDryRun = viewModel::runMigrationDryRun,
+                onClearLogs = viewModel::clearServerLogs,
+                onToast = viewModel::emitToast,
+            )
+        }
     }
 }

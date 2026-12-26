@@ -75,6 +75,8 @@ jobs:
         with:
           path: my-upload-key.jks
           key: minhatv-release-keystore-v1
+          restore-keys: |
+            minhatv-release-keystore-
 
       - name: Ensure release keystore exists
         env:
@@ -110,6 +112,7 @@ jobs:
         env:
           APP_VERSION_CODE: ${{ github.run_number }}
           APP_VERSION_NAME: 1.0.${{ github.run_number }}
+          GITHUB_REPO: ${{ github.repository }}
         run: |
           "$GRADLE_CMD" :app:testDebugUnitTest --no-daemon
 
@@ -121,6 +124,7 @@ jobs:
           HAS_KEYSTORE: ${{ steps.signing.outputs.has_keystore }}
           APP_VERSION_CODE: ${{ github.run_number }}
           APP_VERSION_NAME: 1.0.${{ github.run_number }}
+          GITHUB_REPO: ${{ github.repository }}
         run: |
           if [ "$HAS_KEYSTORE" = "true" ]; then
             export STORE_PASSWORD="$SECRET_STORE_PASS"
@@ -133,20 +137,30 @@ jobs:
           "$GRADLE_CMD" :app:assembleRelease --no-daemon
           cp app/build/outputs/apk/release/app-release.apk release-files/MinhaTV-v1.0.${{ github.run_number }}.apk
           cp app/build/outputs/apk/release/app-release.apk release-files/MinhaTV-latest.apk
+          cp app/build/outputs/apk/release/app-release.apk release-files/MinhaTV-AndroidTV-Projetor.apk
+          cp app/build/outputs/apk/release/app-release.apk release-files/MinhaTV-AndroidTV-Projetor-v1.0.${{ github.run_number }}.apk
+          SHA256=$(sha256sum release-files/MinhaTV-latest.apk | awk '{print $1}')
+          echo "APK_SHA256=$SHA256" >> "$GITHUB_ENV"
+          echo "$SHA256  MinhaTV-latest.apk" > release-files/SHA256SUMS.txt
+          echo "$SHA256  MinhaTV-AndroidTV-Projetor.apk" >> release-files/SHA256SUMS.txt
           ls -lh release-files/*.apk
 
       - name: Upload Android APK artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: MinhaTV-Android-APK
-          path: release-files/*.apk
+          name: MinhaTV-Android-e-TV-Projetor-APK
+          path: release-files/*
 
       - name: Publish Android Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: android-v1.0.${{ github.run_number }}
-          name: Minha TV Android v1.0.${{ github.run_number }}
+          name: Minha TV Android & TV/Projetor v1.0.${{ github.run_number }}
           body: |
-            Atualização leve e otimizada do **Minha TV (Android)** — versão `1.0.${{ github.run_number }}` (`versionCode: ${{ github.run_number }}`).
-            - Baixe `MinhaTV-latest.apk` e instale diretamente por cima da versão anterior sem precisar desinstalar.
-          files: release-files/*.apk
+            Atualização automática do **Minha TV (Celular, Android TV e Projetor Android)** — versão `1.0.${{ github.run_number }}` (`versionCode: ${{ github.run_number }}`).
+            - Compatível com Android TV, Projetores Android (Leanback + Controle Remoto D-Pad) e Celulares/Tablets.
+            - Instala diretamente por cima da versão anterior sem desinstalar e mantendo seus perfis e playlists salvas.
+            - Celular/Tablet: `MinhaTV-latest.apk`
+            - Android TV / Projetor: `MinhaTV-AndroidTV-Projetor.apk`
+            - SHA-256 (`MinhaTV-latest.apk` / `MinhaTV-AndroidTV-Projetor.apk`): `${{ env.APK_SHA256 }}`
+          files: release-files/*
