@@ -11,7 +11,7 @@ import {
   Play,
   RefreshCw,
   Shield,
-  SkipNext,
+  SkipForward,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -339,7 +339,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({
               onClick={onNext}
               className="flex items-center justify-center gap-1.5 rounded-xl bg-cyan-500/20 px-3 py-3 text-sm font-semibold text-cyan-300 hover:bg-cyan-500/30"
             >
-              <SkipNext className="h-4 w-4" /> Próximo
+              <SkipForward className="h-4 w-4" /> Próximo
             </button>
           </div>
 
