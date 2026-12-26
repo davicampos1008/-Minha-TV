@@ -1,0 +1,6 @@
+{
+  "name": "Minha TV",
+  "description": "Organizador, reprodutor e testador pessoal de playlists IPTV M3U/M3U8.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
