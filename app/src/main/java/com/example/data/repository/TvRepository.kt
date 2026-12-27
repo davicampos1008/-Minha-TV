@@ -18,9 +18,14 @@ import com.example.data.model.ExportChannel
 import com.example.data.model.SecurityLevel
 import com.example.data.model.SecurityReport
 import com.example.domain.BackupManager
+import com.example.domain.CategorizedPlaylistCatalog
+import com.example.domain.LanguageFilterOption
 import com.example.domain.LinkSecurityAnalyzer
 import com.example.domain.M3uDoctorAnalyzer
 import com.example.domain.M3uParser
+import com.example.domain.MultiLinkExtractor
+import com.example.domain.PlaylistLanguageSection
+import com.example.domain.StreamLanguageClassifier
 import com.example.domain.VodLinkKind
 import com.example.domain.VodRepositoryParser
 import java.util.concurrent.TimeUnit
@@ -37,6 +42,20 @@ data class ImportSummary(
     val warningCount: Int,
     val warnings: List<String>,
     val sourceSecurity: SecurityReport,
+    val filteredOutByLanguageCount: Int = 0,
+    val linksProcessedCount: Int = 1,
+    val failedLinksCount: Int = 0,
+    val detectedAddonUrls: List<String> = emptyList(),
+)
+
+data class BatchLinkImportProgress(
+    val isRunning: Boolean = false,
+    val currentIndex: Int = 0,
+    val totalLinks: Int = 0,
+    val currentUrl: String = "",
+    val importedChannels: Int = 0,
+    val filteredByLanguage: Int = 0,
+    val failedLinks: Int = 0,
 )
 
 data class SourceRefreshSummary(
@@ -72,6 +91,7 @@ class TvRepository(
         updateIntervalHours: Int,
         replaceExisting: Boolean,
         skipDangerousLinks: Boolean,
+        languageFilter: LanguageFilterOption = LanguageFilterOption.ALL,
     ): Result<ImportSummary> =
         withContext(Dispatchers.IO) {
             runCatching {
@@ -88,7 +108,7 @@ class TvRepository(
 
                 val finalName =
                     sourceName.trim().ifBlank {
-                        url.substringBefore('?').substringAfterLast('/').ifBlank { "Playlist Web" }
+                        deriveSourceNameFromUrl(url)
                     }
 
                 saveParsedContent(
@@ -100,6 +120,7 @@ class TvRepository(
                     replaceExisting = replaceExisting,
                     skipDangerousLinks = skipDangerousLinks,
                     sourceSecurity = responseSecurity,
+                    languageFilter = languageFilter,
                 )
             }
         }
@@ -109,6 +130,7 @@ class TvRepository(
         sourceName: String,
         replaceExisting: Boolean,
         skipDangerousLinks: Boolean,
+        languageFilter: LanguageFilterOption = LanguageFilterOption.ALL,
     ): Result<ImportSummary> =
         withContext(Dispatchers.IO) {
             runCatching {
@@ -125,6 +147,7 @@ class TvRepository(
                     replaceExisting = replaceExisting,
                     skipDangerousLinks = skipDangerousLinks,
                     sourceSecurity = SecurityReport(SecurityLevel.SAFE, 100, listOf("Arquivo local"), "Arquivo local"),
+                    languageFilter = languageFilter,
                 )
             }
         }
@@ -134,6 +157,7 @@ class TvRepository(
         sourceName: String,
         replaceExisting: Boolean,
         skipDangerousLinks: Boolean,
+        languageFilter: LanguageFilterOption = LanguageFilterOption.ALL,
     ): Result<ImportSummary> =
         withContext(Dispatchers.IO) {
             runCatching {
@@ -147,9 +171,258 @@ class TvRepository(
                     replaceExisting = replaceExisting,
                     skipDangerousLinks = skipDangerousLinks,
                     sourceSecurity = SecurityReport(SecurityLevel.SAFE, 100, listOf("Texto colado"), "Texto colado"),
+                    languageFilter = languageFilter,
                 )
             }
         }
+
+    suspend fun importMultipleLinksFromUri(
+        uri: Uri,
+        sourceNamePrefix: String,
+        replaceExisting: Boolean,
+        skipDangerousLinks: Boolean,
+        languageFilter: LanguageFilterOption = LanguageFilterOption.ALL,
+        onProgress: (BatchLinkImportProgress) -> Unit = {},
+    ): Result<ImportSummary> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val rawText =
+                    context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                        ?: error("Não foi possível ler o arquivo .txt selecionado.")
+                importMultipleLinksFromText(
+                    rawText = rawText,
+                    sourceNamePrefix = sourceNamePrefix,
+                    replaceExisting = replaceExisting,
+                    skipDangerousLinks = skipDangerousLinks,
+                    languageFilter = languageFilter,
+                    onProgress = onProgress,
+                ).getOrThrow()
+            }
+        }
+
+    suspend fun importMultipleLinksFromText(
+        rawText: String,
+        sourceNamePrefix: String,
+        replaceExisting: Boolean,
+        skipDangerousLinks: Boolean,
+        languageFilter: LanguageFilterOption = LanguageFilterOption.ALL,
+        onProgress: (BatchLinkImportProgress) -> Unit = {},
+    ): Result<ImportSummary> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val extracted = MultiLinkExtractor.extract(rawText)
+                if (extracted.playlistOrStreamUrls.isEmpty() && extracted.inlineExtinfText.isBlank()) {
+                    error("Nenhum link de playlist (.m3u/.m3u8) ou bloco #EXTINF foi encontrado no texto.")
+                }
+
+                if (replaceExisting) {
+                    dao.deleteAllChannels()
+                    dao.deleteAllSources()
+                }
+
+                var totalImported = 0
+                var totalBlocked = 0
+                var totalWarnings = 0
+                var totalFilteredLang = 0
+                var failedLinks = 0
+                val summaryWarnings = mutableListOf<String>()
+                val directStreamBuffer = mutableListOf<Pair<String, SecurityReport>>()
+                val totalSteps =
+                    extracted.playlistOrStreamUrls.size + (if (extracted.inlineExtinfText.isNotBlank()) 1 else 0)
+                var currentStep = 0
+
+                if (extracted.inlineExtinfText.isNotBlank()) {
+                    currentStep++
+                    onProgress(
+                        BatchLinkImportProgress(
+                            isRunning = true,
+                            currentIndex = currentStep,
+                            totalLinks = totalSteps,
+                            currentUrl = "Canais #EXTINF do arquivo",
+                            importedChannels = totalImported,
+                            filteredByLanguage = totalFilteredLang,
+                            failedLinks = failedLinks,
+                        ),
+                    )
+                    runCatching {
+                        saveParsedContent(
+                            rawContent = extracted.inlineExtinfText,
+                            sourceName = sourceNamePrefix.trim().ifBlank { "Canais do arquivo (.txt)" },
+                            sourceUrl = null,
+                            autoUpdate = false,
+                            updateIntervalHours = 12,
+                            replaceExisting = false,
+                            skipDangerousLinks = skipDangerousLinks,
+                            sourceSecurity = SecurityReport(SecurityLevel.SAFE, 100, listOf("Arquivo .txt"), "Arquivo .txt"),
+                            languageFilter = languageFilter,
+                            allowEmptyResult = true,
+                        )
+                    }.onSuccess { part ->
+                        totalImported += part.importedCount
+                        totalBlocked += part.blockedDangerCount
+                        totalWarnings += part.warningCount
+                        totalFilteredLang += part.filteredOutByLanguageCount
+                    }.onFailure {
+                        failedLinks++
+                    }
+                }
+
+                for (url in extracted.playlistOrStreamUrls) {
+                    currentStep++
+                    onProgress(
+                        BatchLinkImportProgress(
+                            isRunning = true,
+                            currentIndex = currentStep,
+                            totalLinks = totalSteps,
+                            currentUrl = url,
+                            importedChannels = totalImported,
+                            filteredByLanguage = totalFilteredLang,
+                            failedLinks = failedLinks,
+                        ),
+                    )
+
+                    val staticSec = LinkSecurityAnalyzer.analyzeUrl(url)
+                    if (skipDangerousLinks && staticSec.level == SecurityLevel.DANGEROUS) {
+                        totalBlocked++
+                        continue
+                    }
+
+                    val lowerPath = url.substringBefore('?').lowercase()
+                    if (lowerPath.endsWith(".mp4") || lowerPath.endsWith(".mkv") || lowerPath.endsWith(".ts") || lowerPath.endsWith(".avi")) {
+                        directStreamBuffer += url to staticSec
+                        continue
+                    }
+
+                    val fetched =
+                        runCatching {
+                            fetchPlaylistContent(url)
+                        }.getOrNull()
+
+                    if (fetched == null) {
+                        failedLinks++
+                        continue
+                    }
+
+                    val (rawContent, respSec) = fetched
+                    if (skipDangerousLinks && respSec.level == SecurityLevel.DANGEROUS) {
+                        totalBlocked++
+                        continue
+                    }
+
+                    val isDirectHlsStream =
+                        rawContent.contains("#EXT-X-TARGETDURATION", ignoreCase = true) ||
+                            (rawContent.contains("#EXT-X-STREAM-INF", ignoreCase = true) && !rawContent.contains("#EXTINF:-1"))
+                    if (isDirectHlsStream) {
+                        directStreamBuffer += url to respSec
+                        continue
+                    }
+
+                    val labelPrefix = sourceNamePrefix.trim()
+                    val derivedName = deriveSourceNameFromUrl(url)
+                    val finalSourceName =
+                        if (labelPrefix.isNotBlank() && !derivedName.contains(labelPrefix, ignoreCase = true)) {
+                            "$labelPrefix • $derivedName"
+                        } else {
+                            derivedName
+                        }
+
+                    val saved =
+                        runCatching {
+                            saveParsedContent(
+                                rawContent = rawContent,
+                                sourceName = finalSourceName,
+                                sourceUrl = url,
+                                autoUpdate = true,
+                                updateIntervalHours = 12,
+                                replaceExisting = false,
+                                skipDangerousLinks = skipDangerousLinks,
+                                sourceSecurity = respSec,
+                                languageFilter = languageFilter,
+                                allowEmptyResult = true,
+                            )
+                        }
+                    saved.onSuccess { part ->
+                        totalImported += part.importedCount
+                        totalBlocked += part.blockedDangerCount
+                        totalWarnings += part.warningCount
+                        totalFilteredLang += part.filteredOutByLanguageCount
+                        if (part.warnings.isNotEmpty() && summaryWarnings.size < 10) {
+                            summaryWarnings += part.warnings.take(2)
+                        }
+                    }.onFailure {
+                        failedLinks++
+                    }
+                }
+
+                if (directStreamBuffer.isNotEmpty()) {
+                    val syntheticM3u =
+                        buildString {
+                            appendLine("#EXTM3U")
+                            directStreamBuffer.forEachIndexed { idx, (streamUrl, _) ->
+                                val title = deriveSourceNameFromUrl(streamUrl).ifBlank { "Stream ${idx + 1}" }
+                                appendLine("#EXTINF:-1 group-title=\"Streams do Lote\",$title")
+                                appendLine(streamUrl)
+                            }
+                        }
+                    runCatching {
+                        saveParsedContent(
+                            rawContent = syntheticM3u,
+                            sourceName = sourceNamePrefix.trim().ifBlank { "Streams diretos (.txt)" },
+                            sourceUrl = null,
+                            autoUpdate = false,
+                            updateIntervalHours = 12,
+                            replaceExisting = false,
+                            skipDangerousLinks = skipDangerousLinks,
+                            sourceSecurity = SecurityReport(SecurityLevel.SAFE, 100, listOf("Streams diretos"), "Streams diretos"),
+                            languageFilter = languageFilter,
+                            allowEmptyResult = true,
+                        )
+                    }.onSuccess { part ->
+                        totalImported += part.importedCount
+                        totalFilteredLang += part.filteredOutByLanguageCount
+                    }
+                }
+
+                onProgress(
+                    BatchLinkImportProgress(
+                        isRunning = false,
+                        currentIndex = totalSteps,
+                        totalLinks = totalSteps,
+                        currentUrl = "",
+                        importedChannels = totalImported,
+                        filteredByLanguage = totalFilteredLang,
+                        failedLinks = failedLinks,
+                    ),
+                )
+
+                ImportSummary(
+                    sourceName = sourceNamePrefix.trim().ifBlank { "Importação em lote (.txt)" },
+                    importedCount = totalImported,
+                    blockedDangerCount = totalBlocked,
+                    warningCount = totalWarnings,
+                    warnings = summaryWarnings,
+                    sourceSecurity = SecurityReport(SecurityLevel.SAFE, 100, listOf("Lote de links"), "Lote de links"),
+                    filteredOutByLanguageCount = totalFilteredLang,
+                    linksProcessedCount = totalSteps,
+                    failedLinksCount = failedLinks,
+                    detectedAddonUrls = extracted.addonManifestUrls,
+                )
+            }
+        }
+
+    private fun deriveSourceNameFromUrl(url: String): String {
+        val clean = url.substringBefore('?').substringBefore('#')
+        val lastSeg = clean.substringAfterLast('/').removeSuffix(".m3u8").removeSuffix(".m3u")
+        val prevSeg = clean.substringBeforeLast('/', "").substringAfterLast('/')
+        return when {
+            lastSeg.isBlank() -> "Playlist Web"
+            prevSeg.equals("countries", ignoreCase = true) -> "IPTV País (${lastSeg.uppercase()})"
+            prevSeg.equals("categories", ignoreCase = true) -> "IPTV Categoria (${lastSeg.replaceFirstChar { it.uppercase() }})"
+            prevSeg.equals("subdivisions", ignoreCase = true) -> "IPTV Região (${lastSeg.uppercase()})"
+            prevSeg.equals("languages", ignoreCase = true) -> "IPTV Idioma (${lastSeg.uppercase()})"
+            else -> lastSeg.replace('_', ' ').replace('-', ' ').replaceFirstChar { it.uppercase() }
+        }
+    }
 
     private suspend fun fetchPlaylistContent(url: String): Pair<String, SecurityReport> {
         val fetchClient =
@@ -193,6 +466,8 @@ class TvRepository(
         replaceExisting: Boolean,
         skipDangerousLinks: Boolean,
         sourceSecurity: SecurityReport,
+        languageFilter: LanguageFilterOption = LanguageFilterOption.ALL,
+        allowEmptyResult: Boolean = false,
     ): ImportSummary {
         val parsed = M3uParser.parse(rawContent)
         if (!parsed.isValid) {
@@ -206,10 +481,56 @@ class TvRepository(
                 parsed.channels
             }
         val blockedCount = parsed.channels.size - safeChannels.size
-        val warningCount = safeChannels.count { it.securityReport.level == SecurityLevel.WARNING }
 
         if (safeChannels.isEmpty()) {
+            if (allowEmptyResult) {
+                return ImportSummary(
+                    sourceName = sourceName,
+                    importedCount = 0,
+                    blockedDangerCount = blockedCount,
+                    warningCount = 0,
+                    warnings = parsed.warnings,
+                    sourceSecurity = sourceSecurity,
+                )
+            }
             error("Todos os links desta playlist foram bloqueados pela verificação de segurança.")
+        }
+
+        val sourceHint = "$sourceName ${sourceUrl.orEmpty()}"
+        val isPtSource = StreamLanguageClassifier.isPortugueseSourceHint(sourceHint)
+
+        val languageFilteredChannels =
+            if (languageFilter == LanguageFilterOption.ALL) {
+                safeChannels
+            } else {
+                safeChannels.filter { ch ->
+                    StreamLanguageClassifier.matches(
+                        name = ch.name,
+                        groupTitle = ch.groupTitle,
+                        tvgId = ch.tvgId,
+                        rawExtinf = ch.rawExtinf,
+                        url = ch.url,
+                        sourceHint = if (isPtSource) sourceHint else "",
+                        filter = languageFilter,
+                    )
+                }
+            }
+        val filteredOutByLanguageCount = safeChannels.size - languageFilteredChannels.size
+        val warningCount = languageFilteredChannels.count { it.securityReport.level == SecurityLevel.WARNING }
+
+        if (languageFilteredChannels.isEmpty()) {
+            if (allowEmptyResult) {
+                return ImportSummary(
+                    sourceName = sourceName,
+                    importedCount = 0,
+                    blockedDangerCount = blockedCount,
+                    warningCount = 0,
+                    warnings = parsed.warnings,
+                    sourceSecurity = sourceSecurity,
+                    filteredOutByLanguageCount = filteredOutByLanguageCount,
+                )
+            }
+            error("Nenhum canal corresponde ao filtro de idioma selecionado (${languageFilter.label}).")
         }
 
         if (replaceExisting) {
@@ -226,12 +547,19 @@ class TvRepository(
                     autoUpdate = autoUpdate && !sourceUrl.isNullOrBlank(),
                     updateIntervalHours = updateIntervalHours,
                     lastUpdatedAt = now,
-                    channelCount = safeChannels.size,
+                    channelCount = languageFilteredChannels.size,
                 )
             )
 
         val entities =
-            safeChannels.map { ch ->
+            languageFilteredChannels.map { ch ->
+                val enrichedExtinf =
+                    if (isPtSource && !ch.rawExtinf.contains("tvg-language=", ignoreCase = true)) {
+                        if (ch.rawExtinf.isBlank()) "tvg-language=\"por\""
+                        else "${ch.rawExtinf} tvg-language=\"por\""
+                    } else {
+                        ch.rawExtinf
+                    }
                 ChannelEntity(
                     sourceId = sourceId,
                     name = ch.name,
@@ -241,7 +569,7 @@ class TvRepository(
                     tvgId = ch.tvgId,
                     userAgent = ch.userAgent,
                     referrer = ch.referrer,
-                    rawExtinf = ch.rawExtinf,
+                    rawExtinf = enrichedExtinf,
                     securityLevel = ch.securityReport.level,
                     securitySummary = ch.securityReport.summary,
                     normKey = M3uDoctorAnalyzer.normalizeChannelKey(ch.name),
@@ -258,6 +586,7 @@ class TvRepository(
             warningCount = warningCount,
             warnings = parsed.warnings,
             sourceSecurity = sourceSecurity,
+            filteredOutByLanguageCount = filteredOutByLanguageCount,
         )
     }
 
