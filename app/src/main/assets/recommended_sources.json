@@ -20,24 +20,14 @@
     "note": "legendas públicas gratuitas sem chave de API"
   },
   {
-    "id": "webstreamr",
-    "label": "WebStreamr (HTTP, sem debrid)",
-    "kind": "addon",
-    "base_url": "https://webstreamr.hayd.uk/manifest.json",
-    "tags": ["filmes", "series"],
+    "id": "archive-feature-films",
+    "label": "Internet Archive • Filmes Domínio Público (VOD)",
+    "kind": "json",
+    "base_url": "https://archive.org/advancedsearch.php?q=collection%3A(feature_films)+AND+mediatype%3A(movies)+AND+format%3A(MPEG4)&fl[]=identifier&fl[]=title&fl[]=year&fl[]=description&sort[]=downloads+desc&rows=30&page=1&output=json",
+    "tags": ["filmes", "vod", "publico"],
     "needs_debrid": false,
     "enabled_by_default": false,
-    "note": "funciona sem conta paga"
-  },
-  {
-    "id": "torrentio-rd",
-    "label": "Torrentio + Real-Debrid",
-    "kind": "addon",
-    "base_url": "https://torrentio.strem.fun/manifest.json",
-    "tags": ["filmes", "series"],
-    "needs_debrid": true,
-    "enabled_by_default": false,
-    "note": "exige chave de debrid"
+    "note": "filmes clássicos em domínio público sob demanda (MP4 direto)"
   },
   {
     "id": "iptv-org-br",
@@ -70,34 +60,34 @@
     "note": "canais públicos de Portugal"
   },
   {
-    "id": "iptv-org-br-sp",
-    "label": "IPTV-Org São Paulo (BR-SP)",
+    "id": "iptv-org-entertainment",
+    "label": "IPTV-Org Entretenimento & Variedades",
     "kind": "m3u",
-    "base_url": "https://iptv-org.github.io/iptv/subdivisions/br-sp.m3u",
-    "tags": ["portugues", "brasil", "canais"],
+    "base_url": "https://iptv-org.github.io/iptv/categories/entertainment.m3u",
+    "tags": ["portugues", "entretenimento", "canais"],
     "needs_debrid": false,
     "enabled_by_default": false,
-    "note": "canais regionais de SP"
+    "note": "canais públicos de entretenimento e variedades"
   },
   {
-    "id": "iptv-org-br-rj",
-    "label": "IPTV-Org Rio de Janeiro (BR-RJ)",
+    "id": "iptv-org-kids",
+    "label": "IPTV-Org Infantil & Kids",
     "kind": "m3u",
-    "base_url": "https://iptv-org.github.io/iptv/subdivisions/br-rj.m3u",
-    "tags": ["portugues", "brasil", "canais"],
+    "base_url": "https://iptv-org.github.io/iptv/categories/kids.m3u",
+    "tags": ["portugues", "infantil", "canais"],
     "needs_debrid": false,
     "enabled_by_default": false,
-    "note": "canais regionais do RJ"
+    "note": "canais infantis públicos"
   },
   {
-    "id": "iptv-org-br-mg",
-    "label": "IPTV-Org Minas Gerais (BR-MG)",
+    "id": "iptv-org-music",
+    "label": "IPTV-Org Música",
     "kind": "m3u",
-    "base_url": "https://iptv-org.github.io/iptv/subdivisions/br-mg.m3u",
-    "tags": ["portugues", "brasil", "canais"],
+    "base_url": "https://iptv-org.github.io/iptv/categories/music.m3u",
+    "tags": ["portugues", "musica", "canais"],
     "needs_debrid": false,
     "enabled_by_default": false,
-    "note": "canais regionais de MG"
+    "note": "canais musicais públicos"
   },
   {
     "id": "free-tv-iptv",

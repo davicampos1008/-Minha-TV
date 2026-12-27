@@ -59,9 +59,65 @@ class ProfileRepository(
 
     fun getLastActiveProfileId(): Long? = prefs.getLong(KEY_LAST_PROFILE_ID, -1L).takeIf { it > 0L }
 
-    suspend fun setActiveProfile(profileId: Long) {
-        prefs.edit().putLong(KEY_LAST_PROFILE_ID, profileId).apply()
+    fun setActiveProfileSessionSync(profileId: Long, nowMs: Long = System.currentTimeMillis()) {
+        prefs.edit()
+            .putLong(KEY_LAST_PROFILE_ID, profileId)
+            .putLong(KEY_LAST_AUTH_AT_MS, nowMs)
+            .remove(KEY_LAST_BACKGROUND_AT_MS)
+            .apply()
+    }
+
+    suspend fun setActiveProfile(profileId: Long, nowMs: Long = System.currentTimeMillis()) {
+        setActiveProfileSessionSync(profileId, nowMs)
         dao.touchLastActive(profileId)
+    }
+
+    fun recordAppBackgrounded(nowMs: Long = System.currentTimeMillis()) {
+        if (getLastActiveProfileId() != null) {
+            prefs.edit().putLong(KEY_LAST_BACKGROUND_AT_MS, nowMs).apply()
+        }
+    }
+
+    /**
+     * Returns true when the app should show the profile picker:
+     * - First launch (no saved login session yet)
+     * - Or the user stayed away from the app for >= [timeoutMs] (default 30 min)
+     * Brief exits and re-entries keep the saved account logged in automatically.
+     */
+    fun shouldRequireProfilePicker(
+        nowMs: Long = System.currentTimeMillis(),
+        timeoutMs: Long = DEFAULT_SESSION_TIMEOUT_MS,
+    ): Boolean {
+        val lastProfileId = getLastActiveProfileId() ?: return true
+        if (lastProfileId <= 0L) return true
+        val lastAuthAt = prefs.getLong(KEY_LAST_AUTH_AT_MS, 0L)
+        if (lastAuthAt <= 0L) return true
+        val lastBgAt = prefs.getLong(KEY_LAST_BACKGROUND_AT_MS, 0L)
+        if (lastBgAt > 0L) {
+            val awayMs = (nowMs - lastBgAt).coerceAtLeast(0L)
+            return awayMs >= timeoutMs
+        }
+        val elapsedSinceAuth = (nowMs - lastAuthAt).coerceAtLeast(0L)
+        return elapsedSinceAuth >= MAX_COLD_SESSION_AGE_MS
+    }
+
+    /**
+     * Called when the app returns to foreground. Returns true if the session timed out
+     * and the user should pick one of their saved accounts again; otherwise refreshes
+     * the session timestamp and keeps the user signed in.
+     */
+    fun onAppForegrounded(
+        nowMs: Long = System.currentTimeMillis(),
+        timeoutMs: Long = DEFAULT_SESSION_TIMEOUT_MS,
+    ): Boolean {
+        val expired = shouldRequireProfilePicker(nowMs = nowMs, timeoutMs = timeoutMs)
+        if (!expired) {
+            prefs.edit()
+                .putLong(KEY_LAST_AUTH_AT_MS, nowMs)
+                .remove(KEY_LAST_BACKGROUND_AT_MS)
+                .apply()
+        }
+        return expired
     }
 
     suspend fun createProfile(
@@ -248,7 +304,11 @@ class ProfileRepository(
     companion object {
         private const val PREFS_NAME = "minhatv_profiles_prefs"
         private const val KEY_LAST_PROFILE_ID = "last_active_profile_id"
+        private const val KEY_LAST_AUTH_AT_MS = "last_profile_auth_at_ms"
+        private const val KEY_LAST_BACKGROUND_AT_MS = "last_app_background_at_ms"
         private const val PIN_SALT = "minhatv-local-profile-pin-v1:"
+        const val DEFAULT_SESSION_TIMEOUT_MS: Long = 30L * 60L * 1000L // 30 minutes away
+        private const val MAX_COLD_SESSION_AGE_MS: Long = 12L * 60L * 60L * 1000L // 12 hours without background mark
 
         val AVATAR_OPTIONS: List<ProfileAvatarOption> =
             listOf(

@@ -30,24 +30,36 @@ data class LanguageClassification(
  */
 object StreamLanguageClassifier {
 
-    private val subtitledPatterns =
-        listOf(
-            Regex("""\bleg(?:endad[oa]s?)?\b""", RegexOption.IGNORE_CASE),
-            Regex("""[\[\(\|\s\-_]leg[\]\)\|\s\-_]""", RegexOption.IGNORE_CASE),
-            Regex("""\bsub(?:titled|s|pt|br|por)?\b""", RegexOption.IGNORE_CASE),
-            Regex("""\b(?:pt[-_ ]?br|pt[-_ ]?pt)\s*sub\b""", RegexOption.IGNORE_CASE),
-            Regex("""\bdual\s*(?:audio|áudio)?\s*(?:leg|sub)\b""", RegexOption.IGNORE_CASE),
-            Regex("""\bcc\b""", RegexOption.IGNORE_CASE),
+    private val subtitledTokens =
+        setOf(
+            "leg", "legendado", "legendada", "legendados", "legendadas",
+            "sub", "subs", "subtitled", "subpt", "subbr", "subpor", "cc",
         )
 
-    private val portugueseTagPatterns =
+    private val portugueseWordTokens =
+        setOf(
+            "ptbr", "ptpt", "por", "portugues", "português", "portuguese",
+            "brasil", "brazil", "dub", "dublado", "dublada", "dublados", "dubladas",
+            "nacional", "nacionais", "br", "pt",
+        )
+
+    private val dubbedPtTokens =
+        setOf("dub", "dublado", "dublada", "dublados", "dubladas", "ptbr", "portugues", "português", "portuguese")
+
+    private val foreignCountrySuffixes =
+        setOf(
+            ".us", ".uk", ".es", ".fr", ".de", ".it", ".jp", ".kr", ".ru", ".by", ".ua", ".kz",
+            ".cn", ".ar", ".mx", ".co", ".ca", ".au", ".in", ".tr", ".nl", ".pl", ".se", ".no",
+            ".ro", ".gr", ".bg", ".cz", ".hu", ".il", ".ir", ".sa", ".ae", ".pk", ".bd", ".vn",
+            ".th", ".id", ".ph", ".tw", ".hk", ".za", ".ng", ".eg", ".ma", ".cl", ".pe", ".ve",
+        )
+
+    private val russianKeywords =
         listOf(
-            Regex("""tvg-language\s*=\s*"[^"]*\b(?:por|pt|pt-br|pt-pt|portuguese|portugu[eê]s)\b[^"]*"""", RegexOption.IGNORE_CASE),
-            Regex("""tvg-country\s*=\s*"[^"]*\b(?:br|pt|ao|mz|cv)\b[^"]*"""", RegexOption.IGNORE_CASE),
-            Regex("""\b(?:pt[-_ ]?br|pt[-_ ]?pt|portugu[eê]s|portuguese|brasil|brazil|dublad[oa]s?|dub|nacional)\b""", RegexOption.IGNORE_CASE),
-            Regex("""[\[\(\|\s\-_](?:br|pt|por)[\]\)\|\s\-_]""", RegexOption.IGNORE_CASE),
-            Regex("""^(?:br|pt)\s*[:\|\-•]""", RegexOption.IGNORE_CASE),
-            Regex("""\.(?:br|pt)\b""", RegexOption.IGNORE_CASE),
+            "russia", "russian", "russiya", "rossiya", "russo", "russa", "rússia",
+            "ntv ", "ren tv", "match tv", "pervy", "perviy", "karusel", "mir 24",
+            "izvestia", "rt russian", "tnt russia", "sts ", "ctc ", "domashny",
+            ".ru/", "/ru/", "_ru.", "-ru.",
         )
 
     private val portugueseChannelKeywords =
@@ -62,7 +74,8 @@ object StreamLanguageClassifier {
             "nordeste", "sul ", "canais br", "filmes br", "séries br", "series br",
             "desenhos", "notícias", "noticias", "esportes", "documentários",
             "documentarios", "clássicos", "classicos", "animação", "animacao",
-            "novelas", "abertos", "ao vivo",
+            "novelas", "abertos", "ao vivo", "rede vida", "pai eterno", "cazetv",
+            "tv senado", "tv câmara", "tv camara", "tv justiça", "tv justica",
         )
 
     private val portugueseSourceHints =
@@ -83,6 +96,53 @@ object StreamLanguageClassifier {
         return portugueseSourceHints.any { lower.contains(it) }
     }
 
+    fun isRussianOrCyrillic(
+        name: String,
+        groupTitle: String = "",
+        tvgId: String = "",
+        rawExtinf: String = "",
+        url: String = "",
+    ): Boolean {
+        if (containsCyrillic(name) || containsCyrillic(groupTitle) || containsCyrillic(rawExtinf)) return true
+        val lowerTvg = tvgId.lowercase()
+        if (lowerTvg.endsWith(".ru") || lowerTvg.endsWith(".by") || lowerTvg.endsWith(".ua") || lowerTvg.endsWith(".kz") ||
+            lowerTvg.contains(".ru@") || lowerTvg.contains(".by@") || lowerTvg.contains(".ua@")
+        ) {
+            return true
+        }
+        val lowerExtinf = rawExtinf.lowercase()
+        if (lowerExtinf.contains("tvg-country=\"ru\"") || lowerExtinf.contains("tvg-language=\"rus\"") ||
+            lowerExtinf.contains("tvg-language=\"russian\"")
+        ) {
+            return true
+        }
+        val lowerAll = "$name $groupTitle $url".lowercase()
+        return russianKeywords.any { lowerAll.contains(it) }
+    }
+
+    fun isRussianWithoutPortugueseDub(
+        name: String,
+        groupTitle: String = "",
+        tvgId: String = "",
+        rawExtinf: String = "",
+        url: String = "",
+    ): Boolean {
+        if (!isRussianOrCyrillic(name, groupTitle, tvgId, rawExtinf, url)) return false
+        val lowerName = name.lowercase()
+        val lowerGroup = groupTitle.lowercase()
+        val lowerUrl = url.lowercase()
+        val explicitlyDubbedPt =
+            hasAnyWordToken(lowerName, dubbedPtTokens) ||
+                hasAnyWordToken(lowerGroup, dubbedPtTokens) ||
+                lowerName.contains("pt-br") ||
+                lowerName.contains("pt_br") ||
+                lowerName.contains("áudio pt") ||
+                lowerName.contains("audio pt") ||
+                lowerUrl.contains("dublado") ||
+                lowerUrl.contains("pt-br")
+        return !explicitlyDubbedPt
+    }
+
     fun classify(
         name: String,
         groupTitle: String = "",
@@ -91,30 +151,72 @@ object StreamLanguageClassifier {
         url: String = "",
         sourceHint: String = "",
     ): LanguageClassification {
-        val combined = "$name $groupTitle $tvgId $rawExtinf"
-        val lowerCombined = combined.lowercase()
+        val lowerName = name.lowercase()
+        val lowerGroup = groupTitle.lowercase()
+        val lowerTvg = tvgId.lowercase()
+        val lowerExtinf = rawExtinf.lowercase()
         val lowerUrl = url.lowercase()
 
-        val isSub = subtitledPatterns.any { it.containsMatchIn(combined) } ||
+        var isSub =
             lowerUrl.contains("legendado") ||
-            lowerUrl.contains("_leg") ||
-            lowerUrl.contains("-leg")
+                lowerUrl.contains("_leg") ||
+                lowerUrl.contains("-leg") ||
+                lowerName.contains("pt-br sub") ||
+                lowerName.contains("pt_br sub") ||
+                lowerName.contains("dual audio leg") ||
+                lowerName.contains("dual áudio leg") ||
+                hasAnyWordToken(lowerName, subtitledTokens) ||
+                hasAnyWordToken(lowerGroup, subtitledTokens)
 
-        var isPt =
-            portugueseTagPatterns.any { it.containsMatchIn(combined) } ||
-                tvgId.endsWith(".br", ignoreCase = true) ||
-                tvgId.endsWith(".pt", ignoreCase = true) ||
-                lowerUrl.contains(".br/") ||
-                lowerUrl.contains("/br/") ||
-                lowerUrl.contains("pt-br") ||
-                lowerUrl.contains("portugues") ||
-                portugueseChannelKeywords.any { lowerCombined.contains(it) }
+        val explicitlyDubbedPt =
+            hasAnyWordToken(lowerName, dubbedPtTokens) ||
+                hasAnyWordToken(lowerGroup, dubbedPtTokens) ||
+                lowerName.contains("pt-br") ||
+                lowerName.contains("pt_br") ||
+                lowerName.contains("áudio pt") ||
+                lowerName.contains("audio pt") ||
+                lowerUrl.contains("dublado") ||
+                lowerUrl.contains("pt-br")
+
+        // Strict Russian TV guard: NEVER allow Russian/Cyrillic TV unless explicitly dubbed in Portuguese!
+        val isRussian = isRussianOrCyrillic(name, groupTitle, tvgId, rawExtinf, url)
+        if (isRussian && !explicitlyDubbedPt) {
+            return LanguageClassification(
+                isPortuguese = false,
+                isSubtitled = isSub,
+                primary = if (isSub) StreamLanguageCategory.SUBTITLED else StreamLanguageCategory.OTHER,
+            )
+        }
 
         val explicitlyForeign =
-            groupTitle.contains("outras línguas", ignoreCase = true) ||
-                groupTitle.contains("outras linguas", ignoreCase = true) ||
-                Regex("""\.(?:us|uk|es|fr|de|it|jp|kr|ru|cn|ar|mx|co|ca|au|in|tr|nl|pl|se|no)\b""", RegexOption.IGNORE_CASE)
-                    .containsMatchIn(tvgId)
+            lowerGroup.contains("outras línguas") ||
+                lowerGroup.contains("outras linguas") ||
+                hasForeignCountrySuffix(lowerTvg)
+
+        val hasPtAttr =
+            hasAttrToken(lowerExtinf, "tvg-language=", setOf("por", "pt", "pt-br", "pt-pt", "portuguese", "português", "portugues")) ||
+                hasAttrToken(lowerExtinf, "tvg-country=", setOf("br", "pt", "ao", "mz", "cv"))
+
+        var isPt =
+            explicitlyDubbedPt ||
+                hasPtAttr ||
+                lowerTvg.endsWith(".br") ||
+                lowerTvg.endsWith(".pt") ||
+                lowerTvg.contains(".br@") ||
+                lowerTvg.contains(".pt@") ||
+                lowerUrl.contains(".br/") ||
+                lowerUrl.contains("/br/") ||
+                lowerUrl.contains("portugues") ||
+                lowerName.startsWith("br:") ||
+                lowerName.startsWith("pt:") ||
+                lowerName.startsWith("br |") ||
+                lowerName.startsWith("pt |") ||
+                lowerName.startsWith("br -") ||
+                lowerName.startsWith("pt -") ||
+                lowerGroup.startsWith("pt •") ||
+                hasAnyWordToken(lowerName, portugueseWordTokens) ||
+                (!explicitlyForeign && hasAnyWordToken(lowerGroup, portugueseWordTokens)) ||
+                (!explicitlyForeign && portugueseChannelKeywords.any { lowerName.contains(it) || lowerGroup.contains(it) })
 
         if (!isPt && !explicitlyForeign && isPortugueseSourceHint(sourceHint)) {
             isPt = true
@@ -133,6 +235,59 @@ object StreamLanguageClassifier {
             primary = primary,
         )
     }
+
+    private fun containsCyrillic(text: String): Boolean {
+        for (i in 0 until text.length) {
+            val code = text[i].code
+            if (code in 0x0400..0x04FF) return true
+        }
+        return false
+    }
+
+    private fun hasForeignCountrySuffix(lowerTvg: String): Boolean {
+        if (lowerTvg.isEmpty()) return false
+        val base = lowerTvg.substringBefore('@')
+        for (suffix in foreignCountrySuffixes) {
+            if (base.endsWith(suffix)) return true
+        }
+        return false
+    }
+
+    private fun hasAttrToken(lowerExtinf: String, attrPrefix: String, targets: Set<String>): Boolean {
+        val idx = lowerExtinf.indexOf(attrPrefix)
+        if (idx < 0) return false
+        val startQuote = lowerExtinf.indexOf('"', idx + attrPrefix.length)
+        if (startQuote < 0) return false
+        val endQuote = lowerExtinf.indexOf('"', startQuote + 1)
+        if (endQuote <= startQuote) return false
+        val value = lowerExtinf.substring(startQuote + 1, endQuote)
+        return hasAnyWordToken(value, targets)
+    }
+
+    private fun hasAnyWordToken(lowerText: String, targets: Set<String>): Boolean {
+        if (lowerText.isEmpty()) return false
+        val n = lowerText.length
+        var i = 0
+        while (i < n) {
+            while (i < n && !isWordChar(lowerText[i])) i++
+            if (i >= n) break
+            val start = i
+            while (i < n && isWordChar(lowerText[i])) i++
+            val token = lowerText.substring(start, i)
+            if (token in targets) return true
+            // Check hyphenated compound like "pt-br" or "pt-pt"
+            if (i < n && (lowerText[i] == '-' || lowerText[i] == '_') && i + 1 < n && isWordChar(lowerText[i + 1])) {
+                val jStart = i + 1
+                var j = jStart
+                while (j < n && isWordChar(lowerText[j])) j++
+                val joined = token + lowerText.substring(jStart, j)
+                if (joined in targets) return true
+            }
+        }
+        return false
+    }
+
+    private fun isWordChar(c: Char): Boolean = c.isLetterOrDigit()
 
     fun matches(
         classification: LanguageClassification,
@@ -182,9 +337,9 @@ object MultiLinkExtractor {
             "https://iptv-org.github.io/iptv/countries/br.m3u",
             "https://iptv-org.github.io/iptv/languages/por.m3u",
             "https://iptv-org.github.io/iptv/countries/pt.m3u",
-            "https://iptv-org.github.io/iptv/subdivisions/br-sp.m3u",
-            "https://iptv-org.github.io/iptv/subdivisions/br-rj.m3u",
-            "https://iptv-org.github.io/iptv/subdivisions/br-mg.m3u",
+            "https://iptv-org.github.io/iptv/categories/entertainment.m3u",
+            "https://iptv-org.github.io/iptv/categories/music.m3u",
+            "https://iptv-org.github.io/iptv/categories/kids.m3u",
             "https://iptv-org.github.io/iptv/categories/movies.m3u",
             "https://iptv-org.github.io/iptv/categories/series.m3u",
             "https://iptv-org.github.io/iptv/categories/animation.m3u",
@@ -194,6 +349,20 @@ object MultiLinkExtractor {
             "https://iptv-org.github.io/iptv/categories/classic.m3u",
             "https://raw.githubusercontent.com/Free-TV/IPTV/master/playlist.m3u8",
         )
+
+    fun normalizeGithubAndCleanUrl(rawUrl: String): String {
+        var cleaned = cleanGluedUrlTail(rawUrl.trim())
+        // Convert GitHub web blob URL to raw content URL to prevent HTTP 404 / HTML page
+        val ghBlobIdx = cleaned.indexOf("github.com/", ignoreCase = true)
+        if (ghBlobIdx >= 0 && cleaned.contains("/blob/", ignoreCase = true)) {
+            cleaned =
+                cleaned
+                    .replace("https://github.com/", "https://raw.githubusercontent.com/", ignoreCase = true)
+                    .replace("http://github.com/", "https://raw.githubusercontent.com/", ignoreCase = true)
+                    .replace("/blob/", "/", ignoreCase = true)
+        }
+        return cleaned
+    }
 
     private val urlStopBeforeGluedTextRegex =
         Regex("""(https?://[^\s"'<>\]\)]+?)((?=https?://)|(?=#EXTINF)|(?=\s)|(?=[A-Z][a-z]+\s)|$)""")

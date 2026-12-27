@@ -178,6 +178,11 @@ fun NetflixWatchScreen(
                         val items = shelf.items.filter(::matchesItem)
                         if (items.isEmpty()) null else shelf.copy(items = items)
                     }
+                val filteredLiveShelves =
+                    catalog.liveShelves.mapNotNull { shelf ->
+                        val items = shelf.items.filter(::matchesItem)
+                        if (items.isEmpty()) null else shelf.copy(items = items)
+                    }
                 val filteredMovieShelves =
                     catalog.movieShelves.mapNotNull { shelf ->
                         val items = shelf.items.filter(::matchesItem)
@@ -203,6 +208,7 @@ fun NetflixWatchScreen(
                     seriesGroups = filteredSeries,
                     allItems = filteredAll,
                     shelves = filteredShelves,
+                    liveShelves = filteredLiveShelves,
                     movieShelves = filteredMovieShelves,
                 )
             }
@@ -276,10 +282,9 @@ fun NetflixWatchScreen(
         } else {
             MediaDetailDialog(
                 item = detailItem!!,
-                onPlay = {
-                    val target = detailItem!!
+                onPlay = { chosenItem ->
                     detailItem = null
-                    onPlayItem(target)
+                    onPlayItem(chosenItem)
                 },
                 onToggleMyList = {
                     onToggleMyList(detailItem!!)
@@ -2047,10 +2052,16 @@ private fun SectionEmptyMessage(text: String) {
 @Composable
 private fun MediaDetailDialog(
     item: WatchMediaItem,
-    onPlay: () -> Unit,
+    onPlay: (WatchMediaItem) -> Unit,
     onToggleMyList: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    var selectedServer by remember(item.itemKey) {
+        mutableStateOf(
+            item.alternateServers.firstOrNull { it.streamUrl == item.streamUrl }
+                ?: item.alternateServers.firstOrNull()
+        )
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = CinemaSurface,
@@ -2081,14 +2092,49 @@ private fun MediaDetailDialog(
                     }
                 }
                 Text("Categoria: ${item.groupTitle}", color = SilverMuted, style = MaterialTheme.typography.bodySmall)
-                if (item.serverCount > 1) {
+                if (item.alternateServers.size > 1) {
+                    Text(
+                        text = "${item.alternateServers.size} servidores disponíveis (escolha qual deseja usar):",
+                        color = ElectricCyan,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        item.alternateServers.forEach { srv ->
+                            val isSelected = selectedServer?.streamUrl == srv.streamUrl
+                            val meta = listOf(srv.qualityBadge, srv.languageLabel).filter { it.isNotBlank() }.joinToString(" • ")
+                            FilterChip(
+                                selected = isSelected,
+                                onClick = { selectedServer = srv },
+                                label = {
+                                    Text(
+                                        text = if (meta.isNotBlank()) "${srv.label} ($meta)" else srv.label,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                },
+                                colors =
+                                    FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = NetflixRed,
+                                        selectedLabelColor = Color.White,
+                                        containerColor = CinemaCard,
+                                        labelColor = SilverMuted,
+                                    ),
+                                modifier = Modifier.testTag("detail_server_chip_${srv.id}"),
+                            )
+                        }
+                    }
+                } else if (item.serverCount > 1) {
                     Text("${item.serverCount} servidores ativos com failover automático", color = ElectricCyan, style = MaterialTheme.typography.bodySmall)
                 }
                 if (item.synopsis.isNotBlank()) {
                     Text(item.synopsis, color = TextPrimary, style = MaterialTheme.typography.bodyMedium)
                 }
                 Button(
-                    onClick = onPlay,
+                    onClick = { onPlay(selectedServer?.let { item.withServer(it) } ?: item) },
                     colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color.Black),
                     modifier = Modifier.fillMaxWidth().height(48.dp),
                 ) {

@@ -1,5 +1,6 @@
 package com.example.domain
 
+import com.example.data.local.ChannelCheckUpdate
 import com.example.data.local.ChannelEntity
 import com.example.data.local.MinhaTvDao
 import com.example.data.model.ChannelStatus
@@ -10,10 +11,12 @@ import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.SSLException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -25,8 +28,11 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
@@ -103,6 +109,30 @@ class BatchTester(
                 val online = AtomicInteger(0)
                 val offline = AtomicInteger(0)
                 val unverifiable = AtomicInteger(0)
+                val writeMutex = Mutex()
+                val pendingUpdates = ArrayList<ChannelCheckUpdate>(32)
+                val lastFlushMs = AtomicLong(System.currentTimeMillis())
+
+                suspend fun flushPending(force: Boolean) {
+                    val toWrite: List<ChannelCheckUpdate> =
+                        writeMutex.withLock {
+                            val now = System.currentTimeMillis()
+                            val shouldFlush =
+                                pendingUpdates.isNotEmpty() &&
+                                    (force || pendingUpdates.size >= 12 || (now - lastFlushMs.get()) >= 600L)
+                            if (!shouldFlush) {
+                                emptyList()
+                            } else {
+                                lastFlushMs.set(now)
+                                val snapshot = pendingUpdates.toList()
+                                pendingUpdates.clear()
+                                snapshot
+                            }
+                        }
+                    if (toWrite.isNotEmpty()) {
+                        dao.updateChannelCheckResultsBatch(toWrite)
+                    }
+                }
 
                 try {
                     coroutineScope {
@@ -119,18 +149,23 @@ class BatchTester(
 
                                     _progress.update { it.copy(currentChannelName = channel.name) }
                                     val result = probeChannel(testClient, channel)
-                                    dao.updateChannelCheckResult(
-                                        channelId = channel.id,
-                                        status = result.status,
-                                        reason = result.reason,
-                                        latencyMs = result.latencyMs,
-                                        securityLevel = result.securityLevel,
-                                        securitySummary = result.securitySummary,
-                                        resolution = result.resolution,
-                                        bandwidth = result.bandwidth,
-                                        bestUrl = result.bestUrl,
-                                        score = result.score,
-                                    )
+                                    writeMutex.withLock {
+                                        pendingUpdates.add(
+                                            ChannelCheckUpdate(
+                                                channelId = channel.id,
+                                                status = result.status,
+                                                reason = result.reason,
+                                                latencyMs = result.latencyMs,
+                                                securityLevel = result.securityLevel,
+                                                securitySummary = result.securitySummary,
+                                                resolution = result.resolution,
+                                                bandwidth = result.bandwidth,
+                                                bestUrl = result.bestUrl,
+                                                score = result.score,
+                                            )
+                                        )
+                                    }
+                                    flushPending(force = false)
 
                                     when (result.status) {
                                         ChannelStatus.ONLINE -> online.incrementAndGet()
@@ -154,6 +189,9 @@ class BatchTester(
                         }.awaitAll()
                     }
                 } finally {
+                    withContext(NonCancellable) {
+                        runCatching { flushPending(force = true) }
+                    }
                     pausedFlow.value = false
                     _progress.update {
                         it.copy(

@@ -23,9 +23,12 @@ import com.example.data.local.VodItemEntity
 import com.example.data.model.ChannelStatus
 import com.example.data.model.CurationStatus
 import com.example.data.model.SecurityLevel
+import com.example.data.local.VodSourceEntity
+import com.example.data.repository.ProfileRepository
 import com.example.data.repository.TvRepository
 import com.example.domain.CategorizedPlaylistCatalog
 import com.example.domain.LanguageFilterOption
+import com.example.domain.LegalVodCatalog
 import com.example.domain.LocalPlaylistServer
 import com.example.domain.MultiLinkExtractor
 import com.example.domain.NetflixCatalogEngine
@@ -34,6 +37,7 @@ import com.example.domain.StreamLanguageCategory
 import com.example.domain.StreamLanguageClassifier
 import com.example.domain.VodLinkKind
 import com.example.domain.VodMediaType
+import com.example.domain.VodRepositoryParser
 import com.example.domain.WatchMediaCategory
 import com.example.domain.WatchPlaylistType
 import kotlinx.coroutines.CoroutineScope
@@ -382,15 +386,18 @@ class SubtitlesAndMultiLinkLanguageTest {
         assertTrue(unified.availablePlaylists.any { it.type == WatchPlaylistType.CUSTOM_PLAYLIST && it.name == "Minha Playlist" })
         assertTrue(unified.availablePlaylists.any { it.type == WatchPlaylistType.UNIFIED_CATALOG && it.key == NetflixCatalogEngine.KEY_UNIFIED_CATALOG })
 
-        // Offline channel excluded, VOD movie + CineBrasil included as MOVIE
+        // Offline channel excluded, real VOD movie in MOVIE, live IPTV movie channel strictly in LIVE
         assertFalse(unified.allItems.any { it.title.contains("Quebrado") })
-        assertTrue(unified.movies.any { it.title.contains("Cidade de Deus") })
-        assertTrue(unified.movies.any { it.title.contains("CineBrasil") && it.category == WatchMediaCategory.MOVIE })
+        assertTrue(unified.movies.any { it.title.contains("Cidade de Deus") && it.category == WatchMediaCategory.MOVIE })
+        assertFalse(unified.movies.any { it.title.contains("CineBrasil") })
+        assertTrue(unified.liveChannels.any { it.title.contains("CineBrasil") && it.category == WatchMediaCategory.LIVE })
         assertEquals(4, unified.verifiedFunctionalCount)
 
-        // Normalized subdivisions (semicolon-split & mapped to Portuguese)
-        val cine = unified.movies.first { it.title.contains("CineBrasil") }
-        assertEquals("Filmes", cine.effectiveSubdivision)
+        // Commercial Brazilian IPTV categories & normalized subdivisions
+        val cine = unified.liveChannels.first { it.title.contains("CineBrasil") }
+        assertEquals("Filmes & Séries", cine.effectiveSubdivision)
+        val globo = unified.liveChannels.first { it.title.contains("Globo") }
+        assertEquals("Canais Abertos", globo.effectiveSubdivision)
         val cnn = unified.allItems.first { it.title.contains("CNN") }
         assertEquals("Notícias", cnn.effectiveSubdivision)
         assertFalse(cnn.isPortuguese)
@@ -413,4 +420,128 @@ class SubtitlesAndMultiLinkLanguageTest {
         assertEquals(1, personal.allItems.size)
         assertEquals("Meus Favoritos", personal.allItems.first().effectiveSubdivision)
     }
+
+    @Test
+    fun profileRepository_persistsSessionOnBriefExitAndPromptsAfterInactivityTimeout() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, MinhaTvDatabase::class.java).allowMainThreadQueries().build()
+        val repo = ProfileRepository(context, db.profileDao())
+        repo.ensureDefaultProfiles()
+
+        // Fresh install without prior auth requires profile picker
+        val now = 1_700_000_000_000L
+        assertTrue(repo.shouldRequireProfilePicker(nowMs = now))
+
+        // Select profile -> session saved
+        repo.setActiveProfileSessionSync(profileId = 1L, nowMs = now)
+        assertFalse(repo.shouldRequireProfilePicker(nowMs = now + 10_000L))
+
+        // Brief exit (5 minutes) -> stay logged in without re-asking
+        repo.recordAppBackgrounded(nowMs = now + 60_000L)
+        assertFalse(repo.onAppForegrounded(nowMs = now + 60_000L + 5L * 60L * 1000L))
+
+        // Long absence (35 minutes > 30-min default timeout) -> ask to pick saved account again
+        repo.recordAppBackgrounded(nowMs = now + 10L * 60L * 1000L)
+        assertTrue(repo.onAppForegrounded(nowMs = now + 10L * 60L * 1000L + 35L * 60L * 1000L))
+
+        db.close()
+    }
+
+    @Test
+    fun russianFilter_blocksRussianTvUnlessDubbedInPortuguese_andHandlesHighVolumeWithoutOom() {
+        assertTrue(StreamLanguageClassifier.isRussianWithoutPortugueseDub(name = "Первый канал HD", groupTitle = "Russia", tvgId = "Perviy.ru", url = "https://tv.ru/ch1.m3u8"))
+        assertTrue(StreamLanguageClassifier.isRussianWithoutPortugueseDub(name = "RT Russian News", groupTitle = "Россия", tvgId = "RT.ru", url = "https://stream.example/rt.m3u8"))
+        assertFalse(StreamLanguageClassifier.isRussianWithoutPortugueseDub(name = "Masha e o Urso (Dublado PT-BR)", groupTitle = "Infantil", tvgId = "Masha.ru", url = "https://stream.example/masha.m3u8"))
+        assertFalse(StreamLanguageClassifier.isRussianWithoutPortugueseDub(name = "Globo SP HD", groupTitle = "Canais Abertos", tvgId = "Globo.br", url = "https://stream.example/globo.m3u8"))
+
+        // High-volume stress test confirming zero native Regex/MatcherNative OOM
+        var ptCount = 0
+        for (i in 0 until 20_000) {
+            val res =
+                StreamLanguageClassifier.classify(
+                    name = if (i % 2 == 0) "Canal Brasil HD $i [PT-BR]" else "World Stream $i [LEG]",
+                    groupTitle = if (i % 2 == 0) "Brasil;Filmes" else "International",
+                    tvgId = if (i % 2 == 0) "Canal$i.br" else "World$i.us",
+                    url = "https://stream.example.com/ch_$i.m3u8",
+                )
+            if (res.isPortuguese) ptCount++
+        }
+        assertEquals(10_000, ptCount)
+    }
+
+    @Test
+    fun vodSeparation_multiServerMerging_andUrlCleanup_workTogether() {
+        // Live IPTV movie channels (.m3u8) are NOT treated as VODs
+        assertFalse(VodRepositoryParser.isM3uChannelVod("Zee Cinema HD (1080p)", "Movies", "https://live.example.com/zeecinema.m3u8"))
+        assertTrue(VodRepositoryParser.isM3uChannelVod("Big Buck Bunny (2008)", "Filmes", "https://cdn.example.com/bbb.mp4"))
+        assertTrue(LegalVodCatalog.isLiveIptvSourceMistakenlyInVod("https://iptv-org.github.io/iptv/categories/movies.m3u", "iptv-org.github.io", "M3U VOD"))
+
+        // Multi-server VOD grouping merges identical titles across 2 servers into 1 item with selectable servers
+        val src1 = VodSourceEntity(id = 1L, name = "Servidor 1 • Cinema VOD (HD)", sourceUrl = LegalVodCatalog.SOURCE_PRIMARY_URL)
+        val src2 = VodSourceEntity(id = 2L, name = "Servidor 2 • Mirror VOD Alternativo", sourceUrl = LegalVodCatalog.SOURCE_MIRROR_URL)
+        val vods =
+            listOf(
+                VodItemEntity(
+                    id = 1L,
+                    sourceId = 1L,
+                    title = "Sintel",
+                    rawTitle = "Sintel (2010) 1080p Dublado PT-BR",
+                    url = "https://cdn1.example.com/sintel_pt.mp4",
+                    posterUrl = "",
+                    category = "Fantasia & Aventura",
+                    synopsis = "Curta animado.",
+                    mediaType = VodMediaType.MOVIE,
+                    linkKind = VodLinkKind.DIRECT_STREAM,
+                    year = "2010",
+                    quality = "1080p",
+                    seasonEpisode = "",
+                    fileSize = "PT-BR",
+                ),
+                VodItemEntity(
+                    id = 2L,
+                    sourceId = 2L,
+                    title = "Sintel",
+                    rawTitle = "Sintel (2010) 720p Legendado",
+                    url = "https://cdn2.example.com/sintel_leg.mp4",
+                    posterUrl = "",
+                    category = "Fantasia & Aventura",
+                    synopsis = "Curta animado.",
+                    mediaType = VodMediaType.MOVIE,
+                    linkKind = VodLinkKind.DIRECT_STREAM,
+                    year = "2010",
+                    quality = "720p",
+                    seasonEpisode = "",
+                    fileSize = "LEG",
+                ),
+            )
+        val catalog =
+            NetflixCatalogEngine.buildCatalog(
+                activeProfile = null,
+                selectedPlaylistKey = NetflixCatalogEngine.KEY_UNIFIED_CATALOG,
+                customPlaylists = emptyList(),
+                allPlaylistEntries = emptyList(),
+                importedSources = emptyList(),
+                allChannels = emptyList(),
+                allVodItems = vods,
+                curatedContents = emptyList(),
+                triageStreams = emptyList(),
+                myList = emptyList(),
+                watchHistory = emptyList(),
+                vodSources = listOf(src1, src2),
+            )
+        assertEquals(1, catalog.movies.size)
+        val sintel = catalog.movies.first()
+        assertEquals(2, sintel.serverCount)
+        assertEquals(2, sintel.alternateServers.size)
+        val switched = sintel.withServer(sintel.alternateServers[1])
+        assertEquals("https://cdn2.example.com/sintel_leg.mp4", switched.streamUrl)
+
+        // GitHub blob URL normalization & glued text cleanup
+        val rawGithub =
+            MultiLinkExtractor.normalizeGithubAndCleanUrl(
+                "https://github.com/Free-TV/IPTV/blob/master/playlist.m3u8Por categoria:"
+            )
+        assertEquals("https://raw.githubusercontent.com/Free-TV/IPTV/master/playlist.m3u8", rawGithub)
+    }
 }
+

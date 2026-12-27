@@ -11,6 +11,7 @@ import com.example.data.local.ProfileWatchHistoryEntity
 import com.example.data.local.TriageStreamRow
 import com.example.data.local.UserProfileEntity
 import com.example.data.local.VodItemEntity
+import com.example.data.local.VodSourceEntity
 import com.example.data.model.ChannelStatus
 import com.example.data.model.ContentKind
 import com.example.data.model.CurationStatus
@@ -51,6 +52,22 @@ data class WatchPlaylistOption(
     val itemCount: Int,
 )
 
+/**
+ * Represents one selectable playback server / mirror (or language variant) for a VOD title or channel.
+ */
+data class WatchServerOption(
+    val id: String,
+    val label: String,
+    val streamUrl: String,
+    val qualityBadge: String = "",
+    val languageLabel: String = "",
+    val userAgent: String = "",
+    val referrer: String = "",
+    val score: Double = 0.0,
+    val vodId: Long? = null,
+    val channelId: Long? = null,
+)
+
 data class WatchMediaItem(
     val itemKey: String,
     val category: WatchMediaCategory,
@@ -70,6 +87,9 @@ data class WatchMediaItem(
     val score: Double = 0.0,
     val latencyMs: Long? = null,
     val serverCount: Int = 1,
+    val alternateServers: List<WatchServerOption> = emptyList(),
+    val activeServerLabel: String = "",
+    val languageBadge: String = "",
     val isLive: Boolean = false,
     val isFavorite: Boolean = false,
     val isInMyList: Boolean = false,
@@ -103,6 +123,18 @@ data class WatchMediaItem(
             } else {
                 null
             }
+
+    fun withServer(option: WatchServerOption): WatchMediaItem =
+        copy(
+            streamUrl = option.streamUrl,
+            userAgent = option.userAgent.ifBlank { userAgent },
+            referrer = option.referrer.ifBlank { referrer },
+            qualityBadge = option.qualityBadge.ifBlank { qualityBadge },
+            activeServerLabel = option.label,
+            languageBadge = option.languageLabel.ifBlank { languageBadge },
+            vodId = option.vodId ?: vodId,
+            channelId = option.channelId ?: channelId,
+        )
 }
 
 data class WatchSeriesGroup(
@@ -149,13 +181,12 @@ data class NetflixCatalogSnapshot(
 )
 
 /**
- * Builds the Netflix-style streaming catalog with CLEAN separation:
- * - Each user Custom Playlist ("Minha Playlist") is isolated individually.
- * - All imported M3U lists, VOD movies/series, and Curated Studio items are unified into
- *   ONE single clean playlist ("Catálogo Geral • Canais & Filmes") so the user never has to
- *   jump across 29 fragmented sources.
- * - Broken/offline/unverifiable/dangerous links are automatically excluded, and subdivisions
- *   are cleanly normalized so category filtering works reliably everywhere.
+ * Builds the Netflix-style streaming catalog with strict separation:
+ * - Live TV ("Ao Vivo") = IPTV channels organized in commercial Brazilian IPTV categories
+ *   (Canais Abertos, Filmes & Séries, Esportes, Notícias, Infantil & Animação, Documentários, etc.).
+ * - Movies & Series ("Filmes" / "Séries") = real on-demand VOD movies & series (never live .m3u8 TV channels),
+ *   automatically grouping multiple servers/mirrors of the same title into `alternateServers`.
+ * - Zero Regex / ICU MatcherNative allocations in hot paths to prevent Android OOM crashes.
  */
 object NetflixCatalogEngine {
     const val KEY_UNIFIED_CATALOG = "unified_catalog"
@@ -177,34 +208,122 @@ object NetflixCatalogEngine {
             "gloob", "discovery kids", "família", "familia", "animação", "animacao",
         )
 
-    private val SERIES_GROUP_HINTS =
-        listOf("série", "serie", "novela", "temporada", "episódio", "episodio", "anime", "dorama", "tv show", "sitcom")
+    private val VOD_FILE_EXTENSIONS = setOf("mp4", "mkv", "avi", "mov", "webm", "m4v", "mpg", "mpeg", "wmv")
 
-    private val MOVIE_GROUP_HINTS =
+    private val SERIES_STRIP_TOKENS =
+        setOf("fhd", "uhd", "hd", "sd", "4k", "1080p", "720p", "480p", "dub", "leg", "dublado", "legendado", "pt", "pt-br")
+
+    // Commercial Brazilian IPTV box category classification hints (for Live TV channels)
+    private val IPTV_OPEN_TV_HINTS =
         listOf(
-            "filme", "movie", "cinema", "vod", "lançamento", "lancamento", "ação", "acao",
-            "comédia", "comedia", "terror", "drama", "ficção", "ficcao", "suspense",
-            "documentário", "documentario", "clássico", "classico", "classic", "cine",
+            "globo", "sbt", "record", "band", "redetv", "rede tv", "tv cultura", "tv brasil",
+            "gazeta", "tv aparecida", "rede vida", "redevida", "tv câmara", "tv camara", "tv senado",
+            "canal futura", "futura", "meio norte", "tv diário", "tv diario", "tv aratu", "tv bahia",
         )
-
-    private val MOVIE_CHANNEL_TITLE_HINTS =
+    private val IPTV_MOVIES_SERIES_HINTS =
         listOf(
-            "telecine", "megapix", "cinemax", "hbo ", "hbo2", "hbo+", "tnt novela", "tnt ",
-            "space ", "paramount", "studio universal", "universal tv", "syfy", "amc ",
-            "filmrise", "runtime", "pluto tv cine", "pluto tv filmes", "cine ", "filmes ",
-            "movie", "cinema", "tcm ", "sony movies", "axn", "warner", "star channel",
-            "fx ", "universal premiere", "universal cinema", "clássicos", "classicos",
+            "telecine", "megapix", "cinemax", "hbo", "tnt ", "space", "paramount", "studio universal",
+            "universal", "syfy", "amc", "filmrise", "runtime", "cine ", "filmes", "movie", "cinema",
+            "tcm", "sony", "axn", "warner", "star channel", "fx ", "clássicos", "classicos",
+            "série", "serie", "novela", "pluto tv cine", "pluto tv filmes", "pluto tv séries",
         )
-
-    private val SEASON_EP_REGEX =
-        Regex("""(?i)\b(?:s(\d{1,2})\s*[.\-_x]?\s*e(\d{1,3})|t(\d{1,2})\s*[.\-_x]?\s*e(\d{1,3})|(\d{1,2})x(\d{1,3}))\b""")
-
-    private val YEAR_REGEX = Regex("""\b(19\d{2}|20[0-3]\d)\b""")
+    private val IPTV_SPORTS_HINTS =
+        listOf(
+            "sport", "esporte", "espn", "premiere", "combate", "band sports", "bandsports",
+            "cazétv", "cazetv", "nosso futebol", "fox sports", "dazn", "futebol", "ufc", "nba",
+            "nfl", "tnt sports", "gol ", "pluto tv esportes", "canal goat",
+        )
+    private val IPTV_NEWS_HINTS =
+        listOf(
+            "news", "notícia", "noticia", "jornal", "cnn", "globonews", "bandnews", "record news",
+            "jovem pan", "jp news", "bmc news", "euronews", "bbc", "france 24", "dw ", "bloomberg",
+            "sbt news", "canal uol",
+        )
+    private val IPTV_KIDS_HINTS =
+        listOf(
+            "kids", "infantil", "cartoon", "disney", "nick", "gloob", "tooncast", "boomerang",
+            "discovery kids", "animação", "animacao", "anime", "desenho", "tv rá tim bum", "ra tim bum",
+            "pluto tv kids", "pluto tv junior", "pluto tv anime", "turma da mônica",
+        )
+    private val IPTV_DOC_HINTS =
+        listOf(
+            "discovery", "national geographic", "nat geo", "natgeo", "history", "animal planet",
+            "documentár", "documentar", "curta!", "arte 1", "smithsonian", "h&h", "tlc",
+            "investigação", "investigacao", "id ", "ciência", "ciencia", "nature",
+        )
+    private val IPTV_MUSIC_HINTS =
+        listOf(
+            "music", "música", "musica", "mtv", "multishow", "bis", "vh1", "trace", "stingray",
+            "sertanej", "rock", "pop", "hits", "vevo", "radio", "rádio", "fm ", "clip",
+        )
+    private val IPTV_RELIGIOUS_HINTS =
+        listOf(
+            "gospel", "igreja", "canção nova", "cancao nova", "novo tempo", "rit ", "evang",
+            "católic", "catolic", "religios", "bíblia", "biblia", "pai eterno", "aparecida",
+            "boa vontade", "mundial", "universal", "fé ", "god", "jesus", "cristo",
+        )
+    private val IPTV_PORTUGAL_HINTS =
+        listOf(
+            "rtp ", "rtp1", "rtp2", "rtp3", "sic ", "tvi ", "porto canal", "cmtv", "sport tv",
+            "portugal", "açores", "madeira", "kuriakos",
+        )
+    private val IPTV_PUBLIC_EDU_HINTS =
+        listOf(
+            "tv justiça", "tv justica", "tv senado", "tv câmara", "tv camara", "tv escola",
+            "univesp", "universit", "educa", "assembleia", "alsp", "alesp", "nbr", "legislativ",
+            "públic", "public", "cultura",
+        )
+    private val IPTV_REGIONAL_BR_HINTS =
+        listOf(
+            "são paulo", "sao paulo", "rio de janeiro", "minas gerais", "bahia", "paraná", "parana",
+            "ceará", "ceara", "pernambuco", "amaz", "gaúcha", "gaucha", "catarina", "goiás", "goias",
+            "nordeste", "sul ", "norte ", "interior", "litoral", "tv ver", "tv liberal", "tv anhanguera",
+            "eptv", "rpc ", "rbs ", "nsctv", "tv vanguarda", "tv tem", "tv tribuna", "br-sp", "br-rj", "br-mg",
+        )
 
     /**
-     * Normalizes messy M3U group-title values (e.g. "PT • Movies;Drama", "Outras Línguas • News", "Undefined")
-     * into crisp, human-friendly Portuguese subdivisions so filtering chips always work and never fragment.
-     * Custom user playlist divisions (when [preserveCustomName] = true) are preserved verbatim.
+     * Commercial Brazilian IPTV-style category organizer ("como as listas de IPTV vendidas organizam").
+     * Keeps live TV organized into clean, familiar Brazilian IPTV sections.
+     */
+    fun normalizeIptvBoxCategory(
+        name: String,
+        rawGroup: String,
+        preserveCustomName: Boolean = false,
+    ): String {
+        val trimmed = rawGroup.trim()
+        if (preserveCustomName && trimmed.isNotBlank()) return trimmed
+
+        val cleanedGroup = stripLangPrefixes(trimmed)
+        val nameLower = name.lowercase()
+        val hay = "$nameLower ${cleanedGroup.lowercase()}"
+
+        return when {
+            IPTV_PORTUGAL_HINTS.any { hay.contains(it) } -> "Portugal"
+            IPTV_SPORTS_HINTS.any { nameLower.contains(it) } -> "Esportes"
+            IPTV_NEWS_HINTS.any { nameLower.contains(it) } -> "Notícias"
+            IPTV_KIDS_HINTS.any { nameLower.contains(it) } -> "Infantil & Animação"
+            IPTV_MOVIES_SERIES_HINTS.any { nameLower.contains(it) } -> "Filmes & Séries"
+            IPTV_DOC_HINTS.any { nameLower.contains(it) } -> "Documentários"
+            IPTV_MUSIC_HINTS.any { nameLower.contains(it) } -> "Música"
+            IPTV_RELIGIOUS_HINTS.any { nameLower.contains(it) } -> "Religioso"
+            IPTV_OPEN_TV_HINTS.any { nameLower.contains(it) } -> "Canais Abertos"
+            IPTV_PUBLIC_EDU_HINTS.any { nameLower.contains(it) } -> "Educação & TV Pública"
+            IPTV_SPORTS_HINTS.any { hay.contains(it) } -> "Esportes"
+            IPTV_NEWS_HINTS.any { hay.contains(it) } -> "Notícias"
+            IPTV_KIDS_HINTS.any { hay.contains(it) } -> "Infantil & Animação"
+            IPTV_MOVIES_SERIES_HINTS.any { hay.contains(it) } -> "Filmes & Séries"
+            IPTV_DOC_HINTS.any { hay.contains(it) } -> "Documentários"
+            IPTV_MUSIC_HINTS.any { hay.contains(it) } -> "Música"
+            IPTV_RELIGIOUS_HINTS.any { hay.contains(it) } -> "Religioso"
+            IPTV_OPEN_TV_HINTS.any { hay.contains(it) } -> "Canais Abertos"
+            IPTV_PUBLIC_EDU_HINTS.any { hay.contains(it) } -> "Educação & TV Pública"
+            IPTV_REGIONAL_BR_HINTS.any { hay.contains(it) } -> "Regionais BR"
+            else -> normalizeSubdivision(cleanedGroup, WatchMediaCategory.LIVE, preserveCustomName = false)
+        }
+    }
+
+    /**
+     * Normalizes messy M3U/VOD group-title values into crisp Portuguese subdivisions.
      */
     fun normalizeSubdivision(
         rawGroup: String,
@@ -215,19 +334,17 @@ object NetflixCatalogEngine {
         if (preserveCustomName && trimmed.isNotBlank()) {
             return trimmed
         }
-        val withoutLangPrefix =
-            trimmed
-                .removePrefix("PT •")
-                .removePrefix("LEG •")
-                .removePrefix("Outras Línguas •")
-                .trim()
+        val withoutLangPrefix = stripLangPrefixes(trimmed)
 
-        // iptv-org frequently joins multiple tags with ';' like "Movies;Drama" or "General;News"
         val primaryToken =
             withoutLangPrefix
                 .split(';', '|', '/')
                 .map { it.trim() }
-                .firstOrNull { it.isNotBlank() && !it.equals("undefined", ignoreCase = true) && !it.equals("general", ignoreCase = true) }
+                .firstOrNull {
+                    it.isNotBlank() &&
+                        !it.equals("undefined", ignoreCase = true) &&
+                        !it.equals("general", ignoreCase = true)
+                }
                 ?: withoutLangPrefix.split(';', '|', '/').firstOrNull()?.trim().orEmpty()
 
         val lower = primaryToken.lowercase()
@@ -238,30 +355,39 @@ object NetflixCatalogEngine {
                     WatchMediaCategory.SERIES -> "Séries"
                     WatchMediaCategory.LIVE -> "Canais Abertos"
                 }
-            lower in setOf("movies", "movie", "cinema", "filmes", "filme", "films") -> "Filmes"
-            lower in setOf("series", "séries", "tv shows", "shows", "novelas") -> "Séries"
+            lower in setOf("movies", "movie", "cinema", "filmes", "filme", "films") ->
+                if (category == WatchMediaCategory.LIVE) "Filmes & Séries" else "Filmes"
+            lower in setOf("series", "séries", "tv shows", "shows", "novelas") ->
+                if (category == WatchMediaCategory.LIVE) "Filmes & Séries" else "Séries"
             lower in setOf("sports", "sport", "esportes", "esporte") -> "Esportes"
             lower in setOf("news", "notícias", "noticias", "jornalismo") -> "Notícias"
-            lower in setOf("animation", "animação", "animacao", "anime", "animes", "cartoons") -> "Animação"
-            lower in setOf("kids", "infantil", "children", "family", "família", "familia") -> "Infantil"
+            lower in setOf("animation", "animação", "animacao", "anime", "animes", "cartoons") -> "Infantil & Animação"
+            lower in setOf("kids", "infantil", "children", "family", "família", "familia") -> "Infantil & Animação"
             lower in setOf("documentary", "documentaries", "documentários", "documentarios") -> "Documentários"
             lower in setOf("classic", "classics", "clássicos", "classicos") -> "Clássicos"
-            lower in setOf("entertainment", "entretenimento", "variedades", "variety") -> "Entretenimento"
+            lower in setOf("entertainment", "entretenimento", "variedades", "variety") -> "Entretenimento & Variedades"
             lower in setOf("music", "música", "musica") -> "Música"
             lower in setOf("comedy", "comédia", "comedia") -> "Comédia"
-            lower in setOf("action", "ação", "acao") -> "Ação"
-            lower in setOf("horror", "terror") -> "Terror"
+            lower in setOf("action", "ação", "acao") -> "Ação & Aventura"
+            lower in setOf("horror", "terror") -> "Terror & Suspense"
             lower in setOf("religious", "religioso", "religião", "religiao") -> "Religioso"
-            lower in setOf("education", "educação", "educacao", "culture", "cultura") -> "Cultura & Educação"
-            lower in setOf("business", "economia", "negócios") -> "Negócios"
-            lower in setOf("lifestyle", "estilo de vida", "cooking", "culinária") -> "Estilo de Vida"
-            lower in setOf("science", "ciência", "ciencia", "tech", "tecnologia") -> "Ciência & Tech"
-            lower in setOf("travel", "viagem", "viagens") -> "Viagens"
-            lower in setOf("weather", "clima", "tempo") -> "Clima"
-            lower in setOf("legislative", "legislativo", "public", "público") -> "TV Pública"
+            lower in setOf("education", "educação", "educacao", "culture", "cultura") -> "Educação & TV Pública"
+            lower in setOf("business", "economia", "negócios") -> "Notícias"
+            lower in setOf("lifestyle", "estilo de vida", "cooking", "culinária") -> "Entretenimento & Variedades"
+            lower in setOf("science", "ciência", "ciencia", "tech", "tecnologia") -> "Documentários"
+            lower in setOf("travel", "viagem", "viagens") -> "Entretenimento & Variedades"
+            lower in setOf("weather", "clima", "tempo") -> "Notícias"
+            lower in setOf("legislative", "legislativo", "public", "público") -> "Educação & TV Pública"
             else -> primaryToken.replaceFirstChar { it.uppercase() }
         }
     }
+
+    private fun stripLangPrefixes(raw: String): String =
+        raw.trim()
+            .removePrefix("PT •")
+            .removePrefix("LEG •")
+            .removePrefix("Outras Línguas •")
+            .trim()
 
     fun buildCatalog(
         activeProfile: UserProfileEntity?,
@@ -275,15 +401,14 @@ object NetflixCatalogEngine {
         triageStreams: List<TriageStreamRow>,
         myList: List<ProfileMyListEntity>,
         watchHistory: List<ProfileWatchHistoryEntity>,
+        vodSources: List<VodSourceEntity> = emptyList(),
     ): NetflixCatalogSnapshot {
         val isKids = activeProfile?.isKids == true
         val myListKeys = myList.map { it.itemKey }.toSet()
         val historyByKey = watchHistory.associateBy { it.itemKey }
         val sourcesById = importedSources.associateBy { it.id }
+        val vodSourcesById = vodSources.associateBy { it.id }
 
-        // Build CLEAN playlist options:
-        // 1. User's own Custom Playlists ("Minha Playlist", isolated one at a time)
-        // 2. ONE single Unified Catalog combining all imported M3U lists + VOD movies/series + curated items!
         val options = ArrayList<WatchPlaylistOption>()
         val entriesByPlaylist = allPlaylistEntries.groupBy { it.playlistId }
         customPlaylists.forEach { pl ->
@@ -298,7 +423,11 @@ object NetflixCatalogEngine {
                 )
         }
 
-        val playableVods = allVodItems.filter { it.linkKind == VodLinkKind.DIRECT_STREAM }
+        val playableVods =
+            allVodItems.filter { vod ->
+                vod.linkKind == VodLinkKind.DIRECT_STREAM &&
+                    !isLiveIptvUrlMistakenlyInVod(vod.url)
+            }
         val unifiedRawCount = allChannels.size + playableVods.size + curatedContents.size
         if (unifiedRawCount > 0 || importedSources.isNotEmpty()) {
             options +=
@@ -313,7 +442,6 @@ object NetflixCatalogEngine {
 
         val channelsBySource = allChannels.groupBy { it.sourceId }
 
-        // Resolve the SINGLE active playlist (never mixes Minha Playlist with Catálogo Geral!)
         val preferredKey = activeProfile?.preferredPlaylistId?.let { customPlaylistKey(it) }
         val activeOption: WatchPlaylistOption? =
             when {
@@ -376,9 +504,21 @@ object NetflixCatalogEngine {
                 filteredByRules++
                 return
             }
+            val effectiveUrl = ch.bestUrl.ifBlank { ch.url }
+            // Never allow Russian/Cyrillic TV unless explicitly dubbed in Portuguese
+            if (StreamLanguageClassifier.isRussianWithoutPortugueseDub(
+                    name = ch.name,
+                    groupTitle = ch.groupTitle,
+                    tvgId = ch.tvgId,
+                    rawExtinf = ch.rawExtinf,
+                    url = effectiveUrl,
+                )
+            ) {
+                filteredByRules++
+                return
+            }
             val itemKey = "$keyPrefix:ch:${ch.id}"
             val history = historyByKey[itemKey] ?: historyByKey["ch:${ch.id}"]
-            val effectiveUrl = ch.bestUrl.ifBlank { ch.url }
             val classification = classifyMedia(ch.name, ch.groupTitle, effectiveUrl, sourceHint)
             val lang =
                 StreamLanguageClassifier.classify(
@@ -389,8 +529,16 @@ object NetflixCatalogEngine {
                     url = effectiveUrl,
                     sourceHint = sourceHint,
                 )
-            val subdivision = normalizeSubdivision(ch.groupTitle, classification.category, preserveCustomName = false)
+            val subdivision =
+                if (classification.category == WatchMediaCategory.LIVE) {
+                    normalizeIptvBoxCategory(ch.name, ch.groupTitle, preserveCustomName = false)
+                } else {
+                    normalizeSubdivision(ch.groupTitle, classification.category, preserveCustomName = false)
+                }
             val isVerified = ch.status == ChannelStatus.ONLINE || ch.curationStatus == CurationStatus.ADDED
+            val sourceLabel = sourcesById[ch.sourceId]?.name?.ifBlank { "Servidor IPTV" } ?: "Servidor IPTV"
+            val qBadge = buildQualityBadge(ch.resolution, ch.name)
+            val langBadge = buildLanguageBadge(lang, ch.name)
             rawItems +=
                 WatchMediaItem(
                     itemKey = itemKey,
@@ -400,15 +548,17 @@ object NetflixCatalogEngine {
                     season = classification.season,
                     episode = classification.episode,
                     year = classification.year,
-                    groupTitle = ch.groupTitle.ifBlank { subdivision },
+                    groupTitle = subdivision,
                     subdivision = subdivision,
                     posterUrl = ch.logoUrl,
                     streamUrl = effectiveUrl,
                     userAgent = ch.userAgent,
                     referrer = ch.referrer,
-                    qualityBadge = buildQualityBadge(ch.resolution, ch.name),
+                    qualityBadge = qBadge,
                     score = ch.score + (if (isVerified) 25.0 else 0.0),
                     latencyMs = ch.latencyMs,
+                    activeServerLabel = sourceLabel,
+                    languageBadge = langBadge,
                     isLive = classification.category == WatchMediaCategory.LIVE,
                     isFavorite = ch.isFavorite,
                     isInMyList = itemKey in myListKeys || "ch:${ch.id}" in myListKeys,
@@ -436,13 +586,14 @@ object NetflixCatalogEngine {
                     filteredByRules++
                     return@forEach
                 }
-                val best =
+                val rankedPlayable =
                     playable.sortedWith(
                         compareByDescending<TriageStreamRow> { it.decision == StreamDecision.KEEP }
                             .thenByDescending { content.preferredServerId != null && it.serverId == content.preferredServerId }
                             .thenByDescending { it.status == StreamStatus.OK }
                             .thenByDescending { it.score }
-                    ).first()
+                    )
+                val best = rankedPlayable.first()
                 val category =
                     when (content.kind) {
                         ContentKind.MOVIE -> WatchMediaCategory.MOVIE
@@ -459,7 +610,12 @@ object NetflixCatalogEngine {
                         else -> buildQualityBadge("", content.title)
                     }
                 val effectiveGroup = content.groupTitle.ifBlank { best.groupTitle.ifBlank { category.label } }
-                val subdivision = normalizeSubdivision(effectiveGroup, category, preserveCustomName = false)
+                val subdivision =
+                    if (category == WatchMediaCategory.LIVE) {
+                        normalizeIptvBoxCategory(content.title, effectiveGroup, preserveCustomName = false)
+                    } else {
+                        normalizeSubdivision(effectiveGroup, category, preserveCustomName = false)
+                    }
                 val lang =
                     StreamLanguageClassifier.classify(
                         name = content.title,
@@ -468,6 +624,23 @@ object NetflixCatalogEngine {
                         sourceHint = best.serverLabel,
                     )
                 val isVerified = best.status == StreamStatus.OK || best.decision == StreamDecision.KEEP
+                val curatedServers =
+                    rankedPlayable.mapIndexed { idx, row ->
+                        WatchServerOption(
+                            id = "curated_srv_${row.streamId}",
+                            label = row.serverLabel.ifBlank { "Servidor ${idx + 1}" },
+                            streamUrl = row.resolvedUrl.ifBlank { row.rawUrl },
+                            qualityBadge =
+                                when {
+                                    (row.height ?: 0) >= 2160 -> "4K"
+                                    (row.height ?: 0) >= 1080 -> "FHD"
+                                    (row.height ?: 0) >= 720 -> "HD"
+                                    else -> ""
+                                },
+                            languageLabel = buildLanguageBadge(lang, row.rawTitle),
+                            score = row.score,
+                        )
+                    }.distinctBy { it.streamUrl }
                 rawItems +=
                     WatchMediaItem(
                         itemKey = itemKey,
@@ -485,7 +658,10 @@ object NetflixCatalogEngine {
                         qualityBadge = qualityBadge,
                         score = best.score + (if (isVerified) 25.0 else 0.0),
                         latencyMs = best.latencyMs,
-                        serverCount = playable.map { it.serverId }.distinct().size,
+                        serverCount = curatedServers.size.coerceAtLeast(1),
+                        alternateServers = curatedServers,
+                        activeServerLabel = curatedServers.firstOrNull()?.label.orEmpty(),
+                        languageBadge = buildLanguageBadge(lang, content.title),
                         isLive = category == WatchMediaCategory.LIVE,
                         isInMyList = itemKey in myListKeys,
                         isVerifiedFunctional = isVerified,
@@ -508,6 +684,17 @@ object NetflixCatalogEngine {
                     filteredByRules++
                     return@forEach
                 }
+                if (StreamLanguageClassifier.isRussianWithoutPortugueseDub(
+                        name = "${vod.title} ${vod.rawTitle}",
+                        groupTitle = vod.category,
+                        tvgId = "",
+                        rawExtinf = "",
+                        url = vod.url,
+                    )
+                ) {
+                    filteredByRules++
+                    return@forEach
+                }
                 val itemKey = "vod:${vod.id}"
                 val history = historyByKey[itemKey]
                 val se = parseSeasonEpisode(vod.seasonEpisode.ifBlank { vod.rawTitle })
@@ -518,12 +705,16 @@ object NetflixCatalogEngine {
                     }
                 val effectiveGroup = vod.category.ifBlank { category.label }
                 val subdivision = normalizeSubdivision(effectiveGroup, category, preserveCustomName = false)
+                val sourceName = vodSourcesById[vod.sourceId]?.name?.ifBlank { "Servidor VOD" } ?: "Servidor VOD"
                 val lang =
                     StreamLanguageClassifier.classify(
-                        name = "${vod.title} ${vod.rawTitle}",
+                        name = "${vod.title} ${vod.rawTitle} ${vod.quality}",
                         groupTitle = effectiveGroup,
                         url = vod.url,
+                        sourceHint = sourceName,
                     )
+                val qBadge = vod.quality.ifBlank { buildQualityBadge("", vod.rawTitle) }
+                val langBadge = buildLanguageBadge(lang, "${vod.rawTitle} ${vod.quality}")
                 rawItems +=
                     WatchMediaItem(
                         itemKey = itemKey,
@@ -540,13 +731,15 @@ object NetflixCatalogEngine {
                         streamUrl = vod.url,
                         userAgent = vod.userAgent,
                         referrer = vod.referrer,
-                        qualityBadge = vod.quality.ifBlank { buildQualityBadge("", vod.rawTitle) },
-                        score = 78.0,
+                        qualityBadge = qBadge,
+                        score = 80.0 + (if (qBadge.contains("1080") || qBadge.contains("4K")) 8.0 else 0.0),
+                        activeServerLabel = sourceName,
+                        languageBadge = langBadge,
                         isLive = false,
                         isInMyList = itemKey in myListKeys,
                         isVerifiedFunctional = true,
                         isPortuguese = lang.isPortuguese,
-                        isSubtitled = lang.isSubtitled,
+                        isSubtitled = lang.isSubtitled || true, // VODs support built-in multi-language OpenSubtitles
                         vodId = vod.id,
                         resumePositionMs = history?.positionMs ?: 0L,
                         durationMs = history?.durationMs ?: 0L,
@@ -602,6 +795,8 @@ object NetflixCatalogEngine {
                             qualityBadge = buildQualityBadge(entry.resolution, entry.customName),
                             score = entry.score + (if (isVerified) 25.0 else 0.0),
                             latencyMs = entry.latencyMs,
+                            activeServerLabel = activeOption.name,
+                            languageBadge = buildLanguageBadge(lang, entry.customName),
                             isLive = classification.category == WatchMediaCategory.LIVE,
                             isFavorite = entry.isFavorite,
                             isInMyList = itemKey in myListKeys || "ch:${entry.channelId}" in myListKeys,
@@ -650,7 +845,7 @@ object NetflixCatalogEngine {
             }
         }
 
-        // Deduplicate within the SINGLE active playlist keeping verified functional / highest score / poster presence
+        // Deduplicate & merge multi-server links for the SAME title/episode into `alternateServers`
         val deduped =
             rawItems
                 .groupBy { item ->
@@ -660,14 +855,67 @@ object NetflixCatalogEngine {
                 }
                 .values
                 .map { group ->
-                    group.maxByOrNull { item ->
-                        item.score +
-                            (if (item.isVerifiedFunctional) 40.0 else 0.0) +
-                            (if (item.isPortuguese) 12.0 else if (item.isSubtitled) 8.0 else 0.0) +
-                            (if (item.posterUrl.isNotBlank()) 15.0 else 0.0) +
-                            (if (item.isFavorite) 5.0 else 0.0) +
-                            (if (item.contentId != null) 4.0 else 0.0)
-                    } ?: group.first()
+                    val ranked =
+                        group.sortedByDescending { item ->
+                            item.score +
+                                (if (item.isVerifiedFunctional) 40.0 else 0.0) +
+                                (if (item.isPortuguese) 12.0 else if (item.isSubtitled) 8.0 else 0.0) +
+                                (if (item.posterUrl.isNotBlank()) 15.0 else 0.0) +
+                                (if (item.synopsis.isNotBlank()) 6.0 else 0.0) +
+                                (if (item.isFavorite) 5.0 else 0.0) +
+                                (if (item.contentId != null) 4.0 else 0.0)
+                        }
+                    val best = ranked.first()
+                    val mergedServers = ArrayList<WatchServerOption>()
+                    val seenUrls = HashSet<String>()
+                    ranked.forEachIndexed { idx, candidate ->
+                        if (candidate.alternateServers.isNotEmpty()) {
+                            candidate.alternateServers.forEach { opt ->
+                                val key = opt.streamUrl.trim()
+                                if (key.isNotBlank() && seenUrls.add(key)) {
+                                    mergedServers += opt
+                                }
+                            }
+                        } else {
+                            val key = candidate.streamUrl.trim()
+                            if (key.isNotBlank() && seenUrls.add(key)) {
+                                val baseLabel =
+                                    candidate.activeServerLabel.ifBlank { "Servidor ${mergedServers.size + 1}" }
+                                val uniqueLabel =
+                                    if (mergedServers.any { it.label.equals(baseLabel, ignoreCase = true) }) {
+                                        "$baseLabel #${idx + 1}"
+                                    } else {
+                                        baseLabel
+                                    }
+                                mergedServers +=
+                                    WatchServerOption(
+                                        id = "srv_${candidate.itemKey}_${mergedServers.size}",
+                                        label = uniqueLabel,
+                                        streamUrl = candidate.streamUrl,
+                                        qualityBadge = candidate.qualityBadge,
+                                        languageLabel = candidate.languageBadge,
+                                        userAgent = candidate.userAgent,
+                                        referrer = candidate.referrer,
+                                        score = candidate.score,
+                                        vodId = candidate.vodId,
+                                        channelId = candidate.channelId,
+                                    )
+                            }
+                        }
+                    }
+                    val bestPoster = ranked.firstOrNull { it.posterUrl.isNotBlank() }?.posterUrl ?: best.posterUrl
+                    val bestSynopsis = ranked.firstOrNull { it.synopsis.isNotBlank() }?.synopsis ?: best.synopsis
+                    best.copy(
+                        posterUrl = bestPoster,
+                        synopsis = bestSynopsis,
+                        serverCount = mergedServers.size.coerceAtLeast(best.serverCount).coerceAtLeast(1),
+                        alternateServers = mergedServers,
+                        activeServerLabel = mergedServers.firstOrNull()?.label ?: best.activeServerLabel,
+                        isPortuguese = ranked.any { it.isPortuguese },
+                        isSubtitled = ranked.any { it.isSubtitled },
+                        isFavorite = ranked.any { it.isFavorite },
+                        isInMyList = ranked.any { it.isInMyList },
+                    )
                 }
                 .let { list ->
                     if (isKids) {
@@ -774,11 +1022,32 @@ object NetflixCatalogEngine {
                     )
             }
 
+        // Order Live TV shelves like commercial Brazilian IPTV boxes
+        val iptvOrder =
+            listOf(
+                "Canais Abertos",
+                "Filmes & Séries",
+                "Esportes",
+                "Notícias",
+                "Infantil & Animação",
+                "Documentários",
+                "Entretenimento & Variedades",
+                "Música",
+                "Regionais BR",
+                "Portugal",
+                "Educação & TV Pública",
+                "Religioso",
+            )
         val liveShelves =
             liveChannels
                 .groupBy { it.effectiveSubdivision }
                 .entries
-                .sortedByDescending { it.value.size }
+                .sortedWith(
+                    compareBy<Map.Entry<String, List<WatchMediaItem>>> {
+                        val idx = iptvOrder.indexOf(it.key)
+                        if (idx >= 0) idx else Int.MAX_VALUE
+                    }.thenByDescending { it.value.size }
+                )
                 .map { (g, items) -> WatchShelf("live_$g", g, items, isLandscape = true) }
 
         val movieShelves =
@@ -819,36 +1088,39 @@ object NetflixCatalogEngine {
         val year: Int?,
     )
 
+    private fun isLiveIptvUrlMistakenlyInVod(url: String): Boolean {
+        val lower = url.lowercase()
+        val ext = extractExtensionFast(lower)
+        if (lower.contains("/movie/") || lower.contains("/series/") || lower.contains("/vod/")) return false
+        if (ext in VOD_FILE_EXTENSIONS) return false
+        return ext == "m3u8" || ext == "ts" || lower.contains("iptv-org")
+    }
+
     private fun classifyMedia(
         name: String,
         group: String,
         url: String,
         sourceHint: String = "",
     ): MediaClassification {
-        val lowerName = name.lowercase()
-        val lowerGroup = group.lowercase()
         val lowerUrl = url.lowercase()
-        val lowerSource = sourceHint.lowercase()
+        val ext = extractExtensionFast(lowerUrl)
         val se = parseSeasonEpisode(name) ?: parseSeasonEpisode(url)
-        val year = YEAR_REGEX.find(name)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        val year = extractYearFast(name)
+
+        // Strict Live TV vs On-Demand VOD separation:
+        // Live IPTV streams (.m3u8 / .ts without /movie/ or /series/ or /vod/ or S01E01) MUST stay LIVE TV!
+        val isVodPath =
+            lowerUrl.contains("/movie/") ||
+                lowerUrl.contains("/series/") ||
+                lowerUrl.contains("/vod/") ||
+                ext in VOD_FILE_EXTENSIONS
 
         val isSeries =
             se != null ||
-                lowerUrl.contains("/series/") ||
-                lowerSource.contains("/categories/series") ||
-                SERIES_GROUP_HINTS.any { lowerGroup.contains(it) }
+                lowerUrl.contains("/series/")
 
         val isMovie =
-            !isSeries && (
-                lowerUrl.contains("/movie/") ||
-                    lowerUrl.endsWith(".mp4") ||
-                    lowerUrl.endsWith(".mkv") ||
-                    lowerUrl.endsWith(".avi") ||
-                    lowerSource.contains("/categories/movies") ||
-                    lowerSource.contains("/categories/classic") ||
-                    MOVIE_GROUP_HINTS.any { lowerGroup.contains(it) } ||
-                    MOVIE_CHANNEL_TITLE_HINTS.any { lowerName.contains(it) }
-                )
+            !isSeries && isVodPath
 
         val category =
             when {
@@ -866,22 +1138,145 @@ object NetflixCatalogEngine {
         )
     }
 
+    /**
+     * Zero-Regex S01E02 / T01E02 / 1x02 parser (prevents ICU MatcherNative OOM).
+     */
     fun parseSeasonEpisode(text: String): Pair<Int, Int>? {
-        val m = SEASON_EP_REGEX.find(text) ?: return null
-        val s = (m.groupValues[1].ifBlank { m.groupValues[3] }.ifBlank { m.groupValues[5] }).toIntOrNull() ?: return null
-        val e = (m.groupValues[2].ifBlank { m.groupValues[4] }.ifBlank { m.groupValues[6] }).toIntOrNull() ?: return null
-        return s to e
+        val n = text.length
+        if (n < 3) return null
+        var i = 0
+        while (i < n) {
+            val prevBoundary = i == 0 || !text[i - 1].isLetterOrDigit()
+            if (prevBoundary) {
+                val c = text[i].lowercaseChar()
+                // Pattern 1: S01E02 or T01E02 (with optional '.', '-', '_', ' ')
+                if (c == 's' || c == 't') {
+                    var j = i + 1
+                    val sStart = j
+                    while (j < n && text[j].isDigit() && j - sStart < 2) j++
+                    val sLen = j - sStart
+                    if (sLen in 1..2) {
+                        while (j < n && (text[j] == ' ' || text[j] == '.' || text[j] == '-' || text[j] == '_')) j++
+                        if (j < n && text[j].lowercaseChar() == 'e') {
+                            j++
+                            val eStart = j
+                            while (j < n && text[j].isDigit() && j - eStart < 3) j++
+                            val eLen = j - eStart
+                            val nextBoundary = j == n || !text[j].isLetterOrDigit()
+                            if (eLen in 1..3 && nextBoundary) {
+                                val s = text.substring(sStart, sStart + sLen).toIntOrNull()
+                                val e = text.substring(eStart, eStart + eLen).toIntOrNull()
+                                if (s != null && e != null) return s to e
+                            }
+                        }
+                    }
+                }
+                // Pattern 2: 1x02 or 01x12
+                if (c.isDigit()) {
+                    var j = i
+                    val sStart = j
+                    while (j < n && text[j].isDigit() && j - sStart < 2) j++
+                    val sLen = j - sStart
+                    if (sLen in 1..2 && j < n && text[j].lowercaseChar() == 'x') {
+                        j++
+                        val eStart = j
+                        while (j < n && text[j].isDigit() && j - eStart < 3) j++
+                        val eLen = j - eStart
+                        val nextBoundary = j == n || !text[j].isLetterOrDigit()
+                        if (eLen in 1..3 && nextBoundary) {
+                            val s = text.substring(sStart, sStart + sLen).toIntOrNull()
+                            val e = text.substring(eStart, eStart + eLen).toIntOrNull()
+                            if (s != null && e != null) return s to e
+                        }
+                    }
+                }
+            }
+            i++
+        }
+        return null
     }
 
+    /**
+     * Zero-Regex 4-digit year finder (1900..2039).
+     */
+    private fun extractYearFast(text: String): Int? {
+        val n = text.length
+        if (n < 4) return null
+        var i = 0
+        while (i <= n - 4) {
+            val prevOk = i == 0 || !text[i - 1].isDigit()
+            val nextOk = i + 4 == n || !text[i + 4].isDigit()
+            if (prevOk && nextOk &&
+                text[i].isDigit() && text[i + 1].isDigit() &&
+                text[i + 2].isDigit() && text[i + 3].isDigit()
+            ) {
+                val yr =
+                    (text[i] - '0') * 1000 +
+                        (text[i + 1] - '0') * 100 +
+                        (text[i + 2] - '0') * 10 +
+                        (text[i + 3] - '0')
+                if (yr in 1900..2039) return yr
+            }
+            i++
+        }
+        return null
+    }
+
+    /**
+     * Zero-Regex series title extractor (strips [tags], S01E01, quality tokens, trailing punctuation).
+     */
     fun extractSeriesTitle(rawTitle: String): String {
-        val stripped =
-            SEASON_EP_REGEX.replace(rawTitle, " ")
-                .replace(Regex("""\[[^\]]*]"""), " ")
-                .replace(Regex("""\b(FHD|UHD|HD|SD|4K|1080p|720p|DUB|LEG|DUBLADO|LEGENDADO)\b""", RegexOption.IGNORE_CASE), " ")
-                .replace(Regex("""[\s\-|]+$"""), "")
-                .replace(Regex("""\s+"""), " ")
-                .trim()
-        return stripped.ifBlank { rawTitle.trim() }
+        val sb = StringBuilder(rawTitle.length)
+        var inBracket = false
+        for (ch in rawTitle) {
+            if (ch == '[') {
+                inBracket = true
+                sb.append(' ')
+            } else if (ch == ']') {
+                inBracket = false
+                sb.append(' ')
+            } else if (!inBracket) {
+                sb.append(ch)
+            }
+        }
+        val words = sb.toString().split(' ', '\t', '|').filter { it.isNotBlank() }
+        val kept = ArrayList<String>(words.size)
+        for (w in words) {
+            val cleanLower = w.trim('-', '_', '.', ':', '(', ')').lowercase()
+            if (cleanLower.isEmpty()) continue
+            if (parseSeasonEpisode(cleanLower) != null) break // stop at S01E01
+            if (cleanLower in SERIES_STRIP_TOKENS) continue
+            kept.add(w)
+        }
+        val result = kept.joinToString(" ").trimEnd(' ', '-', '|', ':')
+        return result.ifBlank { rawTitle.trim() }
+    }
+
+    private fun extractExtensionFast(lowerUrl: String): String {
+        var end = lowerUrl.indexOf('?')
+        if (end < 0) end = lowerUrl.length
+        val hash = lowerUrl.indexOf('#')
+        if (hash in 0 until end) end = hash
+        val slash = lowerUrl.lastIndexOf('/', end - 1)
+        val dot = lowerUrl.lastIndexOf('.', end - 1)
+        return if (dot > slash && dot >= 0 && dot + 1 < end) {
+            lowerUrl.substring(dot + 1, end)
+        } else {
+            ""
+        }
+    }
+
+    private fun buildLanguageBadge(lang: LanguageClassification, rawHint: String): String {
+        val lower = rawHint.lowercase()
+        return when {
+            lower.contains("dual") -> "Dual Áudio"
+            lower.contains("dublado") || lower.contains(" dub") -> "Dublado PT"
+            lower.contains("orig en") || lower.contains("original en") -> "Original EN + Legendas"
+            lang.isPortuguese && lang.isSubtitled -> "PT • Legendado"
+            lang.isPortuguese -> "Português"
+            lang.isSubtitled -> "Legendado PT"
+            else -> "Original + Legendas"
+        }
     }
 
     private fun buildQualityBadge(resolution: String, title: String): String {

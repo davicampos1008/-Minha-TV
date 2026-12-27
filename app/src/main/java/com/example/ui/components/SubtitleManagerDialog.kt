@@ -46,6 +46,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.curation.OpenSubtitleCandidate
+import com.example.domain.WatchServerOption
 import com.example.player.EmbeddedAudioTrack
 import com.example.player.EmbeddedSubtitleTrack
 import com.example.player.PlayerUiState
@@ -76,6 +77,9 @@ fun SubtitleManagerDialog(
     onClearSubtitle: () -> Unit,
     onDismiss: () -> Unit,
     accentColor: Color = ElectricCyan,
+    alternateLanguageServers: List<WatchServerOption> = emptyList(),
+    activeStreamUrl: String = "",
+    onSelectLanguageServer: (WatchServerOption) -> Unit = {},
 ) {
     var subtitleQuery by remember(initialQuery) { mutableStateOf(initialQuery) }
     var directSubtitleUrl by remember { mutableStateOf("") }
@@ -192,28 +196,51 @@ fun SubtitleManagerDialog(
                     HorizontalDivider(color = CinemaBorder)
                 }
 
-                // 2. Embedded Audio Language Tracks (if multiple available, e.g., Dublado vs Original)
-                if (playerUiState.embeddedAudioTracks.size > 1) {
+                // 2. Audio Language Tracks (embedded tracks OR alternate language VOD servers)
+                if (playerUiState.embeddedAudioTracks.isNotEmpty() || alternateLanguageServers.size > 1) {
                     Text(
-                        text = "FAIXA DE ÁUDIO DO VÍDEO",
+                        text = "IDIOMA / FAIXA DE ÁUDIO",
                         style = MaterialTheme.typography.labelSmall,
                         color = accentColor,
                         fontWeight = FontWeight.Bold,
                         letterSpacing = 0.6.sp,
                     )
-                    Row(
-                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        playerUiState.embeddedAudioTracks.forEach { aud ->
-                            FilterChip(
-                                selected = aud.isSelected,
-                                onClick = {
-                                    onSelectEmbeddedAudio(aud)
-                                    onDismiss()
-                                },
-                                label = { Text(aud.label) },
-                            )
+                    if (playerUiState.embeddedAudioTracks.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            playerUiState.embeddedAudioTracks.forEach { aud ->
+                                FilterChip(
+                                    selected = aud.isSelected,
+                                    onClick = {
+                                        onSelectEmbeddedAudio(aud)
+                                        onDismiss()
+                                    },
+                                    label = { Text(aud.label) },
+                                )
+                            }
+                        }
+                    }
+                    if (alternateLanguageServers.size > 1) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            alternateLanguageServers.forEach { srv ->
+                                val isCurrent = srv.streamUrl == activeStreamUrl
+                                val chipLabel =
+                                    if (srv.languageLabel.isNotBlank()) "${srv.label} • ${srv.languageLabel}"
+                                    else srv.label
+                                FilterChip(
+                                    selected = isCurrent,
+                                    onClick = {
+                                        onSelectLanguageServer(srv)
+                                        onDismiss()
+                                    },
+                                    label = { Text(chipLabel, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                )
+                            }
                         }
                     }
                     HorizontalDivider(color = CinemaBorder)
@@ -235,6 +262,7 @@ fun SubtitleManagerDialog(
                         "pt-br,pt" to "Português (BR/PT)",
                         "pt-br,pt,en" to "PT + Inglês",
                         "en" to "Inglês",
+                        "es" to "Espanhol",
                         "all" to "Todos",
                     ).forEach { (csv, label) ->
                         FilterChip(

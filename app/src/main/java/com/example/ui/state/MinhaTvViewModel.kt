@@ -64,6 +64,8 @@ import com.example.ui.screens.CatalogSection
 import com.example.ui.screens.ServerFormSubmission
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -72,9 +74,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
@@ -174,7 +178,7 @@ class MinhaTvViewModel(
     private val _appMode = MutableStateFlow(AppMode.WATCH)
     val appMode: StateFlow<AppMode> = _appMode.asStateFlow()
 
-    private val _showProfilePicker = MutableStateFlow(true)
+    private val _showProfilePicker = MutableStateFlow(profileRepository.shouldRequireProfilePicker())
     val showProfilePicker: StateFlow<Boolean> = _showProfilePicker.asStateFlow()
 
     private val _activeProfileId = MutableStateFlow<Long?>(profileRepository.getLastActiveProfileId())
@@ -380,8 +384,11 @@ class MinhaTvViewModel(
     val totalChannelCount: StateFlow<Int> =
         repository.totalChannelCount.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
 
+    private val throttledChannels: Flow<List<ChannelEntity>> =
+        repository.allChannels.throttleAfterFirst(intervalMs = 250L)
+
     val groups: StateFlow<List<String>> =
-        combine(repository.allChannels, _filterState) { all, filter ->
+        combine(throttledChannels, _filterState) { all, filter ->
             val scoped =
                 if (filter.selectedSourceId == null) all
                 else all.filter { it.sourceId == filter.selectedSourceId }
@@ -391,7 +398,7 @@ class MinhaTvViewModel(
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val curationCounts: StateFlow<CurationCounts> =
-        combine(repository.allChannels, _filterState.map { it.selectedSourceId }) { all, sourceId ->
+        combine(throttledChannels, _filterState.map { it.selectedSourceId }) { all, sourceId ->
             val scoped = if (sourceId == null) all else all.filter { it.sourceId == sourceId }
             var pending = 0
             var added = 0
@@ -414,7 +421,7 @@ class MinhaTvViewModel(
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), CurationCounts())
 
     val languageCounts: StateFlow<LanguageCounts> =
-        combine(repository.allChannels, _filterState.map { it.selectedSourceId }) { all, sourceId ->
+        combine(throttledChannels, _filterState.map { it.selectedSourceId }) { all, sourceId ->
             val scoped = if (sourceId == null) all else all.filter { it.sourceId == sourceId }
             var pt = 0
             var sub = 0
@@ -508,13 +515,13 @@ class MinhaTvViewModel(
 
     private val watchSecondaryInputs =
         combine(
-            repository.allChannels,
-            repository.vodItems,
+            throttledChannels,
+            combine(repository.vodItems, repository.vodSources) { items, srcs -> items to srcs },
             curatedContents,
             curationRepository.observeTriageStreams(TriageFilterState()),
             combine(activeProfileMyList, activeProfileWatchHistory) { ml, wh -> ml to wh },
-        ) { channels, vods, contents, streams, (myList, history) ->
-            WatchSecondaryInput(channels, vods, contents, streams, myList, history)
+        ) { channels, (vods, vSources), contents, streams, (myList, history) ->
+            WatchSecondaryInput(channels, vods, vSources, contents, streams, myList, history)
         }
 
     val netflixCatalog: StateFlow<com.example.domain.NetflixCatalogSnapshot> =
@@ -531,6 +538,7 @@ class MinhaTvViewModel(
                 triageStreams = secondary.streams,
                 myList = secondary.myList,
                 watchHistory = secondary.history,
+                vodSources = secondary.vodSources,
             )
         }
             .flowOn(Dispatchers.Default)
@@ -542,7 +550,7 @@ class MinhaTvViewModel(
 
     val filteredChannels: StateFlow<List<ChannelEntity>> =
         combine(
-            repository.allChannels,
+            throttledChannels,
             debouncedQuery,
             _filterState,
         ) { all, query, filter ->
@@ -598,7 +606,7 @@ class MinhaTvViewModel(
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
     val allVodItems: StateFlow<List<VodItemEntity>> =
-        combine(repository.vodItems, repository.allChannels) { storedVods, channels ->
+        combine(repository.vodItems, throttledChannels) { storedVods, channels ->
             val fromChannels =
                 channels
                     .asSequence()
@@ -689,17 +697,10 @@ class MinhaTvViewModel(
             curationJobManager.initializeOnBoot()
             appUpdateManager.cleanupStaleApks()
             if (Build.FINGERPRINT != "robolectric") {
-                val bootPrefs = getApplication<Application>().getSharedPreferences("minhatv_boot_prefs", android.content.Context.MODE_PRIVATE)
-                val corePtMoviesSynced = bootPrefs.getBoolean("core_pt_movies_synced_v2", false)
-                if (seededCatalog > 0 || !corePtMoviesSynced) {
-                    // Populate core Portuguese TV + Movies + Series + Categories lists so Watch Mode has PT channels & films ready
-                    repository.loadCategorizedSectionSources(
-                        section = PlaylistLanguageSection.PORTUGUESE,
-                        onlyFirstBootCore = true,
-                    )
-                    bootPrefs.edit().putBoolean("core_pt_movies_synced_v2", true).apply()
-                }
-                // If no channels have been verified ONLINE yet, run a fast background functional probe on PT/subtitled channels
+                // Clean old live-IPTV entries from VOD, seed legal multi-server VOD catalog,
+                // keep only working PT/LEG IPTV channels (no non-dubbed Russian TV), and fix 404 sources
+                runCatching { repository.cleanAndSyncPtIptvAndLegalVodCatalog(force = false) }
+                // Run a fast background functional probe on unchecked PT/subtitled IPTV channels
                 runCatching {
                     val snapshot = repository.allChannels.first()
                     val alreadyVerified = snapshot.any { it.status == ChannelStatus.ONLINE || it.curationStatus == CurationStatus.ADDED }
@@ -708,18 +709,25 @@ class MinhaTvViewModel(
                             snapshot
                                 .filter { it.status == ChannelStatus.UNCHECKED && it.curationStatus != CurationStatus.NOT_WORKING }
                                 .filter { ch ->
-                                    StreamLanguageClassifier.matches(
+                                    !StreamLanguageClassifier.isRussianWithoutPortugueseDub(
                                         name = ch.name,
                                         groupTitle = ch.groupTitle,
                                         tvgId = ch.tvgId,
                                         rawExtinf = ch.rawExtinf,
                                         url = ch.url,
-                                        filter = LanguageFilterOption.PT_AND_SUBTITLED,
-                                    )
+                                    ) &&
+                                        StreamLanguageClassifier.matches(
+                                            name = ch.name,
+                                            groupTitle = ch.groupTitle,
+                                            tvgId = ch.tvgId,
+                                            rawExtinf = ch.rawExtinf,
+                                            url = ch.url,
+                                            filter = LanguageFilterOption.PT_AND_SUBTITLED,
+                                        )
                                 }
-                                .take(140)
+                                .take(120)
                         if (ptUnchecked.isNotEmpty()) {
-                            batchTester.start(ptUnchecked, concurrency = 16, timeoutSeconds = 5)
+                            batchTester.start(ptUnchecked, concurrency = 12, timeoutSeconds = 5)
                         }
                     }
                 }
@@ -770,10 +778,24 @@ class MinhaTvViewModel(
         _watchSection.value = com.example.domain.WatchSection.HOME
         _appMode.value = AppMode.WATCH
         _showProfilePicker.value = false
+        // Persist login session immediately so brief app exits don't ask for account again
+        profileRepository.setActiveProfileSessionSync(profile.id)
         viewModelScope.launch(Dispatchers.IO) {
             profileRepository.setActiveProfile(profile.id)
         }
         return true
+    }
+
+    fun onAppBackgrounded() {
+        profileRepository.recordAppBackgrounded()
+    }
+
+    fun onAppForegrounded() {
+        if (profileRepository.onAppForegrounded()) {
+            // Stayed away longer than timeout (30 min): prompt to pick one of the existing saved accounts
+            _isCinemaPlayerOpen.value = false
+            _showProfilePicker.value = true
+        }
     }
 
     fun openProfilePicker() {
@@ -783,6 +805,7 @@ class MinhaTvViewModel(
 
     fun closeProfilePicker() {
         if (activeProfile.value != null) {
+            profileRepository.setActiveProfileSessionSync(activeProfile.value!!.id)
             _showProfilePicker.value = false
         }
     }
@@ -965,6 +988,58 @@ class MinhaTvViewModel(
             _activeChannelId.value = ch.id
             localServer.setNowPlayingForTv(title = item.title, streamUrl = item.streamUrl, groupTitle = item.groupTitle)
             playerEngine.playChannel(ch, resumePositionMs = if (item.isLive) 0L else item.resumePositionMs)
+            // Silently prefetch multi-language online subtitles for on-demand VOD movies/series
+            if (!item.isLive && Build.FINGERPRINT != "robolectric") {
+                prefetchVodSubtitles(item.title)
+            }
+        }
+    }
+
+    fun switchWatchServer(server: com.example.domain.WatchServerOption) {
+        val current = _activeWatchItem.value ?: return
+        val resumePos =
+            if (current.isLive) 0L
+            else playerEngine.uiState.value.currentPositionMs.coerceAtLeast(current.resumePositionMs)
+        val updated = current.withServer(server).copy(resumePositionMs = resumePos)
+        _activeWatchItem.value = updated
+        val ch =
+            ChannelEntity(
+                id = updated.channelId ?: -(updated.vodId ?: updated.itemKey.hashCode().toLong()),
+                sourceId = 0L,
+                name = updated.title,
+                url = updated.streamUrl,
+                logoUrl = updated.posterUrl,
+                groupTitle = updated.groupTitle,
+                tvgId = "",
+                userAgent = updated.userAgent,
+                referrer = updated.referrer,
+                rawExtinf = "",
+                isFavorite = updated.isFavorite,
+            )
+        _activeCuratedChannel.value = ch
+        _activeChannelId.value = ch.id
+        localServer.setNowPlayingForTv(title = updated.title, streamUrl = updated.streamUrl, groupTitle = updated.groupTitle)
+        playerEngine.playChannel(ch, resumePositionMs = resumePos)
+        val extra = listOf(server.qualityBadge, server.languageLabel).filter { it.isNotBlank() }.joinToString(" • ")
+        emitToast("Servidor alterado: ${server.label}${if (extra.isNotBlank()) " ($extra)" else ""}")
+    }
+
+    private fun prefetchVodSubtitles(title: String) {
+        val clean = title.trim()
+        if (clean.length < 2) return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                openSubtitlesClient.searchSubtitles(
+                    query = clean,
+                    imdbId = null,
+                    apiKey = curationRepository.getOpenSubtitlesApiKey(),
+                    languages = "pt-br,pt,en,es",
+                ).onSuccess { list ->
+                    if (list.isNotEmpty()) {
+                        _openSubtitleResults.value = list
+                    }
+                }
+            }
         }
     }
 
@@ -2781,9 +2856,28 @@ private data class WatchPrimaryInput(
 private data class WatchSecondaryInput(
     val channels: List<ChannelEntity>,
     val vods: List<VodItemEntity>,
+    val vodSources: List<VodSourceEntity>,
     val contents: List<ContentEntity>,
     val streams: List<TriageStreamRow>,
     val myList: List<com.example.data.local.ProfileMyListEntity>,
     val history: List<com.example.data.local.ProfileWatchHistoryEntity>,
 )
+
+/**
+ * Emits the first value immediately (zero startup/test latency), then limits subsequent burst
+ * emissions to at most once every [intervalMs] using conflation so rapid Room updates cannot
+ * trigger OOM recomputation storms.
+ */
+private fun <T> Flow<T>.throttleAfterFirst(intervalMs: Long): Flow<T> =
+    flow {
+        var isFirst = true
+        this@throttleAfterFirst.conflate().collect { value ->
+            emit(value)
+            if (isFirst) {
+                isFirst = false
+            } else {
+                delay(intervalMs)
+            }
+        }
+    }
 

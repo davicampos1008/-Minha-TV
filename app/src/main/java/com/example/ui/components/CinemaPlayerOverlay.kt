@@ -78,6 +78,7 @@ import com.example.curation.FailoverSessionState
 import com.example.curation.OpenSubtitleCandidate
 import com.example.data.model.StreamStatus
 import com.example.domain.WatchMediaItem
+import com.example.domain.WatchServerOption
 import com.example.player.EmbeddedAudioTrack
 import com.example.player.EmbeddedSubtitleTrack
 import com.example.player.MinhaTvPlayerEngine
@@ -123,6 +124,7 @@ fun CinemaPlayerOverlay(
     onPrevious: () -> Unit,
     onToggleMyList: (WatchMediaItem) -> Unit,
     onSwitchServerManually: (Long) -> Unit,
+    onSwitchWatchServer: (WatchServerOption) -> Unit = {},
     onPinPreferredServer: (Long, Long?) -> Unit,
     onSelectVideoQuality: (VideoQualityTrack?) -> Unit,
     onSelectEmbeddedSubtitle: (EmbeddedSubtitleTrack?) -> Unit = { playerEngine.selectEmbeddedSubtitle(it) },
@@ -179,6 +181,9 @@ fun CinemaPlayerOverlay(
             onClearSubtitle = onClearSubtitle,
             onDismiss = { showSubtitleDialog = false },
             accentColor = NetflixRed,
+            alternateLanguageServers = item.alternateServers,
+            activeStreamUrl = item.streamUrl,
+            onSelectLanguageServer = onSwitchWatchServer,
         )
     }
 
@@ -316,6 +321,22 @@ fun CinemaPlayerOverlay(
                                 Text("${opt.server.label} • Score ${opt.stream.score.toInt()}", color = Color.White)
                             }
                         }
+                    } else if (item.alternateServers.size > 1) {
+                        Text("Tentar em outro servidor:", color = ElectricCyan, style = MaterialTheme.typography.labelMedium)
+                        item.alternateServers.filter { it.streamUrl != item.streamUrl }.take(4).forEach { srv ->
+                            OutlinedButton(
+                                onClick = { onSwitchWatchServer(srv) },
+                                modifier = Modifier.fillMaxWidth().height(48.dp),
+                            ) {
+                                val meta = listOf(srv.qualityBadge, srv.languageLabel).filter { it.isNotBlank() }.joinToString(" • ")
+                                Text(
+                                    text = if (meta.isNotBlank()) "${srv.label} ($meta)" else srv.label,
+                                    color = Color.White,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Button(
@@ -430,13 +451,16 @@ fun CinemaPlayerOverlay(
                                 item.episodeCode?.let { append("$it • ") }
                                 append(item.groupTitle)
                                 if (playerUiState.videoHeight > 0) append(" • ${playerUiState.videoHeight}p")
-                                failoverState?.activeOption?.let { append(" • ${it.server.label}") }
+                                val srvLabel = failoverState?.activeOption?.server?.label ?: item.activeServerLabel
+                                if (srvLabel.isNotBlank()) append(" • $srvLabel")
                             }
                         Text(subLine, color = SilverMuted, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
 
-                    // Server Switcher (for multi-server curated items)
-                    if (failoverState != null && failoverState.queue.isNotEmpty()) {
+                    // Server Switcher (for multi-server VODs, channels & curated items)
+                    val hasCuratedQueue = failoverState != null && failoverState.queue.isNotEmpty()
+                    val hasVodAlternates = item.alternateServers.size > 1
+                    if (hasCuratedQueue || hasVodAlternates) {
                         Box {
                             IconButton(
                                 onClick = {
@@ -452,31 +476,54 @@ fun CinemaPlayerOverlay(
                                 onDismissRequest = { showServerMenu = false },
                                 modifier = Modifier.background(CinemaSurface),
                             ) {
-                                failoverState.queue.forEach { opt ->
-                                    val isActive = opt.stream.id == failoverState.activeOption?.stream?.id
-                                    DropdownMenuItem(
-                                        text = {
-                                            Text(
-                                                text = "${if (isActive) "▶ " else ""}${opt.server.label} (${opt.stream.score.toInt()} pts)",
-                                                color = if (isActive) ElectricCyan else TextPrimary,
-                                            )
-                                        },
-                                        onClick = {
-                                            onSwitchServerManually(opt.stream.id)
-                                            showServerMenu = false
-                                        },
-                                    )
-                                }
-                                val activeContentId = failoverState.content?.id
-                                val cur = failoverState.activeOption
-                                if (activeContentId != null && cur != null) {
-                                    DropdownMenuItem(
-                                        text = { Text("Fixar ${cur.server.label} como preferido", color = StatusOnline) },
-                                        onClick = {
-                                            onPinPreferredServer(activeContentId, cur.stream.serverId)
-                                            showServerMenu = false
-                                        },
-                                    )
+                                if (hasCuratedQueue && failoverState != null) {
+                                    failoverState.queue.forEach { opt ->
+                                        val isActive = opt.stream.id == failoverState.activeOption?.stream?.id
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    text = "${if (isActive) "▶ " else ""}${opt.server.label} (${opt.stream.score.toInt()} pts)",
+                                                    color = if (isActive) ElectricCyan else TextPrimary,
+                                                )
+                                            },
+                                            onClick = {
+                                                onSwitchServerManually(opt.stream.id)
+                                                showServerMenu = false
+                                            },
+                                        )
+                                    }
+                                    val activeContentId = failoverState.content?.id
+                                    val cur = failoverState.activeOption
+                                    if (activeContentId != null && cur != null) {
+                                        DropdownMenuItem(
+                                            text = { Text("Fixar ${cur.server.label} como preferido", color = StatusOnline) },
+                                            onClick = {
+                                                onPinPreferredServer(activeContentId, cur.stream.serverId)
+                                                showServerMenu = false
+                                            },
+                                        )
+                                    }
+                                } else {
+                                    item.alternateServers.forEach { srv ->
+                                        val isActive = srv.streamUrl == item.streamUrl
+                                        val meta =
+                                            listOf(srv.qualityBadge, srv.languageLabel)
+                                                .filter { it.isNotBlank() }
+                                                .joinToString(" • ")
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    text = "${if (isActive) "▶ " else ""}${srv.label}${if (meta.isNotBlank()) " ($meta)" else ""}",
+                                                    color = if (isActive) ElectricCyan else TextPrimary,
+                                                )
+                                            },
+                                            onClick = {
+                                                onSwitchWatchServer(srv)
+                                                showServerMenu = false
+                                            },
+                                            modifier = Modifier.testTag("cinema_vod_server_option_${srv.id}"),
+                                        )
+                                    }
                                 }
                             }
                         }

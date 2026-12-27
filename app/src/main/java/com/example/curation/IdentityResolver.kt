@@ -55,23 +55,107 @@ object IdentityResolver {
     private val PUNCT_REGEX = Regex("""[^a-z0-9\s]+""")
     private val MULTI_SPACE_REGEX = Regex("""\s+""")
 
+    private val QUALITY_STOP_TOKENS =
+        hashSetOf(
+            "fhd", "uhd", "hd", "sd", "4k", "8k", "2160p", "1080p", "720p", "480p", "360p",
+            "dual", "audio", "dub", "dublado", "dublada", "leg", "legendado", "legendada",
+            "nacional", "x264", "x265", "h264", "h265", "hevc", "avc", "web", "dl", "webdl",
+            "webrip", "bluray", "bdrip", "hdrip", "dvdrip", "hdcam", "cam", "ts", "telesync",
+            "aac", "ac3", "eac3", "ddp5", "ddp51", "dts", "atmos", "hdr", "hdr10", "10bit",
+            "remux", "proper", "repack", "extended", "uncut", "pt", "br", "ptbr", "eng", "spa", "multi",
+        )
+
     fun normalizeTitle(raw: String): String {
         if (raw.isBlank()) return ""
-        var s = raw
-        // Strip season/episode markers first so they don't pollute title similarity
-        s = SEASON_EP_REGEX.replace(s, " ")
-        s = BRACKETS_REGEX.replace(s, " ")
-        s = RELEASE_GROUP_SUFFIX_REGEX.replace(s, " ")
-        // Remove diacritics
-        s = Normalizer.normalize(s, Normalizer.Form.NFD).replace(Regex("""\p{Mn}+"""), "")
-        s = s.lowercase()
-        // Remove standalone years from normalized title
-        s = YEAR_REGEX.replace(s, " ")
-        s = QUALITY_TAGS_REGEX.replace(s, " ")
-        // Replace separators with space and drop punctuation
-        s = s.replace('.', ' ').replace('_', ' ').replace('-', ' ')
-        s = PUNCT_REGEX.replace(s, " ")
-        return MULTI_SPACE_REGEX.replace(s, " ").trim()
+        // 1. Strip bracketed tags [...] and non-year parentheticals (...) without Regex
+        val stripped = StringBuilder(raw.length)
+        var i = 0
+        val n = raw.length
+        while (i < n) {
+            val c = raw[i]
+            if (c == '[') {
+                val close = raw.indexOf(']', i + 1)
+                if (close > i && close - i <= 50) {
+                    stripped.append(' ')
+                    i = close + 1
+                    continue
+                }
+            } else if (c == '(') {
+                val close = raw.indexOf(')', i + 1)
+                if (close > i && close - i <= 50) {
+                    val inside = raw.substring(i + 1, close).trim()
+                    if (!isFourDigitYear(inside)) {
+                        stripped.append(' ')
+                        i = close + 1
+                        continue
+                    }
+                }
+            }
+            stripped.append(c)
+            i++
+        }
+
+        // 2. Strip diacritics via NFD without Regex(\p{Mn}+)
+        val nfd = Normalizer.normalize(stripped.toString(), Normalizer.Form.NFD)
+        val ascii = StringBuilder(nfd.length)
+        for (k in 0 until nfd.length) {
+            val ch = nfd[k]
+            if (Character.getType(ch) != Character.NON_SPACING_MARK.toInt()) {
+                val lower = ch.lowercaseChar()
+                if (lower in 'a'..'z' || lower in '0'..'9') {
+                    ascii.append(lower)
+                } else {
+                    ascii.append(' ')
+                }
+            }
+        }
+
+        // 3. Filter out years, S01E02/1x02 markers, and quality/release tokens
+        val out = StringBuilder(ascii.length)
+        val len = ascii.length
+        var p = 0
+        while (p < len) {
+            while (p < len && ascii[p] == ' ') p++
+            if (p >= len) break
+            val start = p
+            while (p < len && ascii[p] != ' ') p++
+            val token = ascii.substring(start, p)
+            if (isFourDigitYear(token) || isSeasonEpToken(token) || token in QUALITY_STOP_TOKENS) {
+                continue
+            }
+            if (out.isNotEmpty()) out.append(' ')
+            out.append(token)
+        }
+        return out.toString()
+    }
+
+    private fun isFourDigitYear(s: String): Boolean {
+        if (s.length != 4) return false
+        if (!s.all { it in '0'..'9' }) return false
+        val y = s.toIntOrNull() ?: return false
+        return y in 1900..2039
+    }
+
+    private fun isSeasonEpToken(token: String): Boolean {
+        val len = token.length
+        if (len < 3 || len > 7) return false
+        // s01e02 or t01e02
+        if ((token[0] == 's' || token[0] == 't') && token[1] in '0'..'9') {
+            val eIdx = token.indexOf('e', startIndex = 2)
+            if (eIdx in 2..3 && eIdx + 1 < len) {
+                val sPart = token.substring(1, eIdx)
+                val ePart = token.substring(eIdx + 1)
+                if (sPart.all { it in '0'..'9' } && ePart.all { it in '0'..'9' }) return true
+            }
+        }
+        // 1x02 or 01x12
+        val xIdx = token.indexOf('x')
+        if (xIdx in 1..2 && xIdx + 1 < len) {
+            val sPart = token.substring(0, xIdx)
+            val ePart = token.substring(xIdx + 1)
+            if (sPart.all { it in '0'..'9' } && ePart.all { it in '0'..'9' }) return true
+        }
+        return false
     }
 
     fun parseIdentity(

@@ -102,6 +102,36 @@ interface MinhaTvDao {
         updatedAt: Long = System.currentTimeMillis(),
     )
 
+    @Query("DELETE FROM channels WHERE id IN (:channelIds)")
+    suspend fun deleteChannelsByIds(channelIds: List<Long>)
+
+    @Transaction
+    suspend fun deleteChannelsChunked(channelIds: List<Long>) {
+        channelIds.chunked(400).forEach { chunk ->
+            deleteChannelsByIds(chunk)
+        }
+    }
+
+    @Transaction
+    suspend fun updateChannelCheckResultsBatch(updates: List<ChannelCheckUpdate>) {
+        val now = System.currentTimeMillis()
+        updates.forEach { u ->
+            updateChannelCheckResult(
+                channelId = u.channelId,
+                status = u.status,
+                reason = u.reason,
+                latencyMs = u.latencyMs,
+                securityLevel = u.securityLevel,
+                securitySummary = u.securitySummary,
+                resolution = u.resolution,
+                bandwidth = u.bandwidth,
+                bestUrl = u.bestUrl,
+                score = u.score,
+                updatedAt = now,
+            )
+        }
+    }
+
     @Query("UPDATE channels SET isFavorite = :isFavorite, updatedAt = :updatedAt WHERE id = :channelId")
     suspend fun setFavorite(
         channelId: Long,
@@ -363,4 +393,17 @@ interface MinhaTvDao {
 data class PlaylistCountRow(
     val playlistId: Long,
     val count: Int,
+)
+
+data class ChannelCheckUpdate(
+    val channelId: Long,
+    val status: ChannelStatus,
+    val reason: String,
+    val latencyMs: Long?,
+    val securityLevel: SecurityLevel,
+    val securitySummary: String,
+    val resolution: String = "",
+    val bandwidth: Long? = null,
+    val bestUrl: String = "",
+    val score: Double = 0.0,
 )

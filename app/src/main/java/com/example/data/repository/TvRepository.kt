@@ -20,10 +20,12 @@ import com.example.data.model.SecurityReport
 import com.example.domain.BackupManager
 import com.example.domain.CategorizedPlaylistCatalog
 import com.example.domain.LanguageFilterOption
+import com.example.domain.LegalVodCatalog
 import com.example.domain.LinkSecurityAnalyzer
 import com.example.domain.M3uDoctorAnalyzer
 import com.example.domain.M3uParser
 import com.example.domain.MultiLinkExtractor
+import com.example.domain.NetflixCatalogEngine
 import com.example.domain.PlaylistLanguageSection
 import com.example.domain.StreamLanguageClassifier
 import com.example.domain.VodLinkKind
@@ -95,7 +97,21 @@ class TvRepository(
     ): Result<ImportSummary> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val url = rawUrl.trim()
+                val trimmedInput = rawUrl.trim()
+                // If the user accidentally pasted multiple URLs or a full text block into the single-URL field,
+                // handle it seamlessly instead of failing with HTTP 404!
+                val extractedBatch = MultiLinkExtractor.extract(trimmedInput)
+                if (extractedBatch.playlistOrStreamUrls.size > 1) {
+                    return@runCatching importMultipleLinksFromText(
+                        rawText = trimmedInput,
+                        sourceNamePrefix = sourceName,
+                        replaceExisting = replaceExisting,
+                        skipDangerousLinks = skipDangerousLinks,
+                        languageFilter = languageFilter,
+                    ).getOrThrow()
+                }
+                val candidateRaw = extractedBatch.playlistOrStreamUrls.firstOrNull() ?: trimmedInput
+                val url = MultiLinkExtractor.normalizeGithubAndCleanUrl(candidateRaw)
                 val staticSecurity = LinkSecurityAnalyzer.analyzeUrl(url)
                 if (staticSecurity.level == SecurityLevel.DANGEROUS) {
                     error("Link bloqueado pelo verificador de segurança: ${staticSecurity.summary}")
@@ -424,37 +440,97 @@ class TvRepository(
         }
     }
 
+    private fun buildPlaylistCandidateUrls(rawUrl: String): List<String> {
+        val primary = MultiLinkExtractor.normalizeGithubAndCleanUrl(rawUrl)
+        val candidates = linkedSetOf(primary)
+        val lower = primary.lowercase()
+
+        // Retired iptv-org subdivision URLs -> active Brasil playlist fallback
+        if (lower.contains("iptv-org.github.io/iptv/subdivisions/br-")) {
+            candidates += "https://iptv-org.github.io/iptv/countries/br.m3u"
+        }
+        // iptv-org languages/pt.m3u -> languages/por.m3u
+        if (lower.endsWith("iptv-org.github.io/iptv/languages/pt.m3u")) {
+            candidates += "https://iptv-org.github.io/iptv/languages/por.m3u"
+        }
+        // iptv-org categories/series.m3u fallback to entertainment.m3u if 404
+        if (lower.endsWith("iptv-org.github.io/iptv/categories/series.m3u")) {
+            candidates += "https://iptv-org.github.io/iptv/categories/entertainment.m3u"
+        }
+        // GitHub raw branch master <-> main fallback
+        if (lower.contains("raw.githubusercontent.com/")) {
+            if (lower.contains("/master/")) {
+                candidates += primary.replace("/master/", "/main/", ignoreCase = true)
+            } else if (lower.contains("/main/")) {
+                candidates += primary.replace("/main/", "/master/", ignoreCase = true)
+            }
+        }
+        // .m3u <-> .m3u8 extension fallback on 404
+        if (lower.endsWith(".m3u8")) {
+            candidates += primary.dropLast(1)
+        } else if (lower.endsWith(".m3u")) {
+            candidates += "${primary}8"
+        }
+        return candidates.toList()
+    }
+
     private suspend fun fetchPlaylistContent(url: String): Pair<String, SecurityReport> {
         val fetchClient =
             httpClient.newBuilder()
                 .connectTimeout(15, TimeUnit.SECONDS)
                 .readTimeout(25, TimeUnit.SECONDS)
                 .followRedirects(true)
-                .build()
-        val request =
-            Request.Builder()
-                .url(url)
-                .header("User-Agent", "MinhaTV/1.0 (Android)")
-                .get()
+                .followSslRedirects(true)
                 .build()
 
-        return fetchClient.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) {
-                error("Erro HTTP ${response.code} ao baixar a playlist.")
+        val candidates = buildPlaylistCandidateUrls(url)
+        var lastHttpCode = 0
+        var lastCandidate = candidates.first()
+
+        for (candidate in candidates) {
+            lastCandidate = candidate
+            val request =
+                Request.Builder()
+                    .url(candidate)
+                    .header(
+                        "User-Agent",
+                        "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Mobile Safari/537.36",
+                    )
+                    .header("Accept", "application/x-mpegURL, application/vnd.apple.mpegurl, text/plain, */*")
+                    .get()
+                    .build()
+
+            fetchClient.newCall(request).execute().use { response ->
+                if (response.isSuccessful) {
+                    val contentType = response.header("Content-Type")
+                    val finalUrl = response.request.url.toString()
+                    val bodyText = response.body?.string().orEmpty()
+                    val responseSecurity =
+                        LinkSecurityAnalyzer.analyzeHttpResponse(
+                            originalUrl = candidate,
+                            finalUrl = finalUrl,
+                            contentType = contentType,
+                            bodyPreview = bodyText.take(1024),
+                            expectPlaylist = true,
+                        )
+                    return bodyText to responseSecurity
+                }
+                lastHttpCode = response.code
+                // Retry next fallback only on 404/410
+                if (response.code != 404 && response.code != 410) {
+                    error("Erro HTTP ${response.code} ao baixar a playlist.")
+                }
             }
-            val contentType = response.header("Content-Type")
-            val finalUrl = response.request.url.toString()
-            val bodyText = response.body?.string().orEmpty()
-            val responseSecurity =
-                LinkSecurityAnalyzer.analyzeHttpResponse(
-                    originalUrl = url,
-                    finalUrl = finalUrl,
-                    contentType = contentType,
-                    bodyPreview = bodyText.take(1024),
-                    expectPlaylist = true,
-                )
-            bodyText to responseSecurity
         }
+
+        val host = runCatching { java.net.URI(lastCandidate).host.orEmpty() }.getOrDefault("")
+        error(
+            if (lastHttpCode == 404) {
+                "Link não encontrado no servidor (HTTP 404${if (host.isNotBlank()) " em $host" else ""}). Verifique se a URL foi copiada completa ou se a lista expirou."
+            } else {
+                "Erro HTTP $lastHttpCode ao baixar a playlist."
+            }
+        )
     }
 
     private suspend fun saveParsedContent(
@@ -500,20 +576,27 @@ class TvRepository(
         val isPtSource = StreamLanguageClassifier.isPortugueseSourceHint(sourceHint)
 
         val languageFilteredChannels =
-            if (languageFilter == LanguageFilterOption.ALL) {
-                safeChannels
-            } else {
-                safeChannels.filter { ch ->
-                    StreamLanguageClassifier.matches(
+            safeChannels.filter { ch ->
+                if (StreamLanguageClassifier.isRussianWithoutPortugueseDub(
                         name = ch.name,
                         groupTitle = ch.groupTitle,
                         tvgId = ch.tvgId,
                         rawExtinf = ch.rawExtinf,
                         url = ch.url,
-                        sourceHint = if (isPtSource) sourceHint else "",
-                        filter = languageFilter,
                     )
+                ) {
+                    return@filter false
                 }
+                if (languageFilter == LanguageFilterOption.ALL) return@filter true
+                StreamLanguageClassifier.matches(
+                    name = ch.name,
+                    groupTitle = ch.groupTitle,
+                    tvgId = ch.tvgId,
+                    rawExtinf = ch.rawExtinf,
+                    url = ch.url,
+                    sourceHint = if (isPtSource) sourceHint else "",
+                    filter = languageFilter,
+                )
             }
         val filteredOutByLanguageCount = safeChannels.size - languageFilteredChannels.size
         val warningCount = languageFilteredChannels.count { it.securityReport.level == SecurityLevel.WARNING }
@@ -631,6 +714,16 @@ class TvRepository(
                 val validParsed =
                     parsed.channels.filter { ch ->
                         if (ch.securityReport.level == SecurityLevel.DANGEROUS) return@filter false
+                        if (StreamLanguageClassifier.isRussianWithoutPortugueseDub(
+                                name = ch.name,
+                                groupTitle = ch.groupTitle,
+                                tvgId = ch.tvgId,
+                                rawExtinf = ch.rawExtinf,
+                                url = ch.url,
+                            )
+                        ) {
+                            return@filter false
+                        }
                         if (effectiveLangFilter == LanguageFilterOption.ALL) return@filter true
                         StreamLanguageClassifier.matches(
                             name = ch.name,
@@ -667,15 +760,21 @@ class TvRepository(
                             url = parsedCh.url,
                             sourceHint = if (isPtSource) sourceHint else "",
                         )
+                    val boxCategory =
+                        NetflixCatalogEngine.normalizeIptvBoxCategory(
+                            name = parsedCh.name,
+                            rawGroup = parsedCh.groupTitle,
+                            preserveCustomName = false,
+                        )
                     val categorizedGroup =
                         if (catalogEntry != null) {
                             CategorizedPlaylistCatalog.formatCategorizedGroupTitle(
-                                rawGroup = parsedCh.groupTitle,
+                                rawGroup = boxCategory,
                                 classification = langClass,
                                 entry = catalogEntry,
                             )
                         } else {
-                            parsedCh.groupTitle
+                            boxCategory
                         }
                     val old = existingByUrl[parsedCh.url]
                     if (old != null) {
@@ -842,6 +941,175 @@ class TvRepository(
                     failedLinksCount = failedCount,
                 )
             }
+        }
+
+    /**
+     * Cleans memory & strictly separates:
+     * 1. VOD Catalog: removes live IPTV movie TV channels (`iptv-org.github.io`, `.m3u8` TV channels)
+     *    from `vod_sources`/`vod_items` and populates real multi-server legal on-demand VOD movies & series.
+     * 2. Live TV IPTV: removes offline/unverifiable/non-Portuguese/Russian (non-dubbed) channels
+     *    while preserving everything in the user's custom playlists ("Minha Playlist"), and upgrades
+     *    broken 404 subdivision source URLs to active Portuguese IPTV sources.
+     */
+    suspend fun cleanAndSyncPtIptvAndLegalVodCatalog(force: Boolean = false): Boolean =
+        withContext(Dispatchers.IO) {
+            val prefs = context.getSharedPreferences("minhatv_catalog_prefs", Context.MODE_PRIVATE)
+            if (!force && prefs.getBoolean("clean_pt_iptv_vod_v3", false)) {
+                return@withContext false
+            }
+
+            // 1. Purge live-IPTV sources mistakenly added to VOD repository (e.g. iptv-org.github.io)
+            val existingVodSources = dao.getAllVodSourcesSync()
+            existingVodSources.forEach { vs ->
+                if (LegalVodCatalog.isLiveIptvSourceMistakenlyInVod(vs.sourceUrl.orEmpty(), vs.name, vs.detectedFormat)) {
+                    dao.deleteVodItemsBySource(vs.id)
+                    dao.deleteVodSourceById(vs.id)
+                }
+            }
+
+            // 2. Seed real multi-server legal on-demand VOD catalog (Open Cinema HD + Public Domain Classics & Series)
+            val remainingVodSources = dao.getAllVodSourcesSync()
+            val remainingUrls = remainingVodSources.mapNotNull { it.sourceUrl?.lowercase() }.toMutableSet()
+            val now = System.currentTimeMillis()
+            LegalVodCatalog.buildDefaultLegalVodSources().forEach { spec ->
+                if (spec.sourceUrl.lowercase() !in remainingUrls) {
+                    val srcId =
+                        dao.insertVodSource(
+                            VodSourceEntity(
+                                name = spec.name,
+                                sourceUrl = spec.sourceUrl,
+                                detectedFormat = spec.detectedFormat,
+                                autoUpdate = false,
+                                lastUpdatedAt = now,
+                                itemCount = spec.items.size,
+                            )
+                        )
+                    dao.insertVodItemsChunked(LegalVodCatalog.toEntities(srcId, spec.items))
+                    remainingUrls += spec.sourceUrl.lowercase()
+                }
+            }
+
+            // 3. Upgrade any stale 404 subdivision URLs in playlist_sources
+            dao.getAllSourcesSync().forEach { src ->
+                val urlLower = src.sourceUrl.orEmpty().lowercase()
+                when {
+                    urlLower.contains("/subdivisions/br-sp.m3u") -> {
+                        dao.updateSource(
+                            src.copy(
+                                name = "PT • Entretenimento (PT / LEG)",
+                                sourceUrl = "https://iptv-org.github.io/iptv/categories/entertainment.m3u",
+                                lastError = null,
+                            )
+                        )
+                    }
+                    urlLower.contains("/subdivisions/br-rj.m3u") -> {
+                        dao.updateSource(
+                            src.copy(
+                                name = "PT • Música (PT / LEG)",
+                                sourceUrl = "https://iptv-org.github.io/iptv/categories/music.m3u",
+                                lastError = null,
+                            )
+                        )
+                    }
+                    urlLower.contains("/subdivisions/br-mg.m3u") -> {
+                        dao.updateSource(
+                            src.copy(
+                                name = "PT • Infantil & Kids (PT / LEG)",
+                                sourceUrl = "https://iptv-org.github.io/iptv/categories/kids.m3u",
+                                lastError = null,
+                            )
+                        )
+                    }
+                }
+            }
+
+            // 4. Clean memory in `channels`: preserve user's custom playlist channels, remove broken/Russian/non-PT clutter
+            val protectedChannelIds = dao.getAllCustomPlaylistEntriesSync().map { it.channelId }.toHashSet()
+            val allStoredChannels = dao.getAllChannelsSync()
+            val idsToDelete =
+                allStoredChannels.mapNotNull { ch ->
+                    if (ch.id in protectedChannelIds) return@mapNotNull null
+                    val isBroken =
+                        ch.status == ChannelStatus.OFFLINE ||
+                            ch.status == ChannelStatus.UNVERIFIABLE ||
+                            ch.curationStatus == CurationStatus.NOT_WORKING ||
+                            ch.securityLevel == SecurityLevel.DANGEROUS
+                    val isRussianBlocked =
+                        StreamLanguageClassifier.isRussianWithoutPortugueseDub(
+                            name = ch.name,
+                            groupTitle = ch.groupTitle,
+                            tvgId = ch.tvgId,
+                            rawExtinf = ch.rawExtinf,
+                            url = ch.url,
+                        )
+                    val isPtOrSub =
+                        StreamLanguageClassifier.matches(
+                            name = ch.name,
+                            groupTitle = ch.groupTitle,
+                            tvgId = ch.tvgId,
+                            rawExtinf = ch.rawExtinf,
+                            url = ch.url,
+                            filter = LanguageFilterOption.PT_AND_SUBTITLED,
+                        )
+                    if (isBroken || isRussianBlocked || !isPtOrSub) ch.id else null
+                }
+            if (idsToDelete.isNotEmpty()) {
+                dao.deleteChannelsChunked(idsToDelete)
+            }
+
+            // 5. Sync core Portuguese IPTV sources cleanly (organized in commercial IPTV categories)
+            seedCategorizedPublicPlaylistsIfNeeded(force = false)
+            runCatching {
+                loadCategorizedSectionSources(
+                    section = PlaylistLanguageSection.PORTUGUESE,
+                    onlyFirstBootCore = true,
+                )
+            }
+
+            // 6. Best-effort live fetch of additional Internet Archive public-domain movies
+            runCatching {
+                val archiveUrl = "https://archive.org/advancedsearch.php?q=collection%3A(feature_films)"
+                if (archiveUrl.lowercase() !in remainingUrls) {
+                    val fetched = LegalVodCatalog.fetchArchivePublicDomainMovies(httpClient, limit = 18)
+                    if (fetched.isNotEmpty()) {
+                        val srcId =
+                            dao.insertVodSource(
+                                VodSourceEntity(
+                                    name = "Servidor 3 • Internet Archive VOD",
+                                    sourceUrl = archiveUrl,
+                                    detectedFormat = "Catálogo Internet Archive",
+                                    autoUpdate = false,
+                                    lastUpdatedAt = System.currentTimeMillis(),
+                                    itemCount = fetched.size,
+                                )
+                            )
+                        val entities =
+                            fetched.map { item ->
+                                VodItemEntity(
+                                    sourceId = srcId,
+                                    title = item.title,
+                                    rawTitle = item.rawTitle,
+                                    url = item.url,
+                                    posterUrl = item.posterUrl,
+                                    category = item.category,
+                                    synopsis = item.synopsis,
+                                    mediaType = item.mediaType,
+                                    linkKind = item.linkKind,
+                                    year = item.year,
+                                    quality = item.quality,
+                                    seasonEpisode = item.seasonEpisode,
+                                    fileSize = item.fileSize,
+                                    securityLevel = item.securityReport.level,
+                                    securitySummary = item.securityReport.summary,
+                                )
+                            }
+                        dao.insertVodItemsChunked(entities)
+                    }
+                }
+            }
+
+            prefs.edit().putBoolean("clean_pt_iptv_vod_v3", true).apply()
+            true
         }
 
     suspend fun refreshDueAutoUpdateSources(): Int =

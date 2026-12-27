@@ -288,6 +288,45 @@ object VodRepositoryParser {
         val warnings = mutableListOf<String>()
         runCatching {
             val tokener = JSONTokener(rawJson).nextValue()
+            // Internet Archive advancedsearch.php JSON format: { "response": { "docs": [ ... ] } }
+            val archiveDocs =
+                if (tokener is JSONObject) {
+                    tokener.optJSONObject("response")?.optJSONArray("docs")
+                } else {
+                    null
+                }
+            if (archiveDocs != null && archiveDocs.length() > 0) {
+                for (i in 0 until archiveDocs.length()) {
+                    val doc = archiveDocs.optJSONObject(i) ?: continue
+                    val identifier = doc.optString("identifier").trim()
+                    if (identifier.isBlank()) continue
+                    val rawTitle = doc.optString("title").trim().ifBlank { identifier }
+                    val year = doc.optString("year").trim()
+                    val desc = doc.optString("description").trim()
+                    val streamUrl = "https://archive.org/download/$identifier/$identifier.mp4"
+                    val posterUrl = "https://archive.org/services/img/$identifier"
+                    val meta = extractMetadata(rawTitle, "Filme", streamUrl)
+                    items += ParsedVodItem(
+                        title = meta.cleanTitle,
+                        rawTitle = rawTitle,
+                        url = streamUrl,
+                        posterUrl = posterUrl,
+                        category = "Clássicos • Domínio Público",
+                        synopsis = desc.take(500),
+                        mediaType = if (meta.seasonEpisode.isNotBlank()) VodMediaType.SERIES else VodMediaType.MOVIE,
+                        linkKind = VodLinkKind.DIRECT_STREAM,
+                        year = year.ifBlank { meta.year },
+                        quality = meta.quality.ifBlank { "HD" },
+                        seasonEpisode = meta.seasonEpisode,
+                        fileSize = "",
+                        securityReport = analyzeVodUrlSecurity(streamUrl),
+                    )
+                }
+                if (items.isNotEmpty()) {
+                    return VodParseResult(items, "Catálogo Internet Archive", warnings)
+                }
+            }
+
             val array: JSONArray? = when (tokener) {
                 is JSONArray -> tokener
                 is JSONObject -> {
@@ -485,13 +524,9 @@ object VodRepositoryParser {
         val ext = extractExtension(url)
         if (ext in setOf("mp4", "mkv", "avi", "mov", "webm", "m4v", "mpg", "mpeg", "wmv")) return true
         val urlLower = url.lowercase()
+        // Never treat live IPTV streams (.m3u8 / .ts from live TV channels like Zee Cinema / iptv-org) as VOD!
         if (urlLower.contains("/movie/") || urlLower.contains("/series/") || urlLower.contains("/vod/")) return true
-        val grp = groupTitle.lowercase()
-        if (grp.contains("filme") || grp.contains("movie") || grp.contains("série") || grp.contains("serie") ||
-            grp.contains("vod") || grp.contains("lançamento") || grp.contains("lancamento") || grp.contains("anime") || grp.contains("novela")
-        ) {
-            return true
-        }
+        if (ext == "m3u8" || ext == "ts") return false
         return seasonEpisodeRegex.containsMatchIn(name)
     }
 
