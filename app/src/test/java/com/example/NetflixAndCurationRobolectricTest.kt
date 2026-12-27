@@ -6,8 +6,12 @@ import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.curation.DebridManager
@@ -310,4 +314,122 @@ class NetflixAndCurationRobolectricTest {
         }
         composeRule.onNodeWithTag("adm_menu_button").assertIsDisplayed()
     }
+
+    @Test
+    fun `responsive curation shows player, subdivision picker, approve buttons, and channel list together and watch separates TV Guide from Netflix Movies`() {
+        composeRule.waitUntil(timeoutMillis = 10000) {
+            composeRule.onAllNodesWithTag("profile_card_Principal").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("profile_card_Principal").performClick()
+        composeRule.waitUntil(timeoutMillis = 5000) {
+            composeRule.onAllNodesWithTag("adm_menu_button").fetchSemanticsNodes().isNotEmpty()
+        }
+
+        fun openAdmTab(navTag: String) {
+            composeRule.onNodeWithTag("adm_menu_button").performClick()
+            composeRule.mainClock.advanceTimeBy(300)
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag(navTag).performScrollTo().performClick()
+            composeRule.mainClock.advanceTimeBy(350)
+            composeRule.waitForIdle()
+        }
+
+        fun dismissActiveSnackbarIfAny() {
+            repeat(5) {
+                if (composeRule.onAllNodesWithTag("snackbar_dismiss_button").fetchSemanticsNodes().isEmpty()) {
+                    return
+                }
+                composeRule.onNodeWithTag("snackbar_dismiss_button").performClick()
+                composeRule.mainClock.advanceTimeBy(250)
+                composeRule.waitForIdle()
+            }
+        }
+
+        // 1. Create a playlist with subdivisions Esportes and Filmes
+        openAdmTab("adm_nav_playlists")
+        composeRule.onNodeWithTag("new_playlist_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("playlist_name_dialog_input").performTextInput("Lista Guia e Cinema")
+        composeRule.onNodeWithTag("division_preset_Esportes").performClick()
+        composeRule.onNodeWithTag("division_preset_Filmes").performClick()
+        composeRule.onNodeWithTag("playlist_name_dialog_confirm").performClick()
+        composeRule.waitUntil(timeoutMillis = 5000) {
+            composeRule.onAllNodesWithText("Lista Guia e Cinema (0)").fetchSemanticsNodes().isNotEmpty()
+        }
+
+        // 2. Import 1 live channel + 1 movie
+        openAdmTab("adm_nav_import")
+        dismissActiveSnackbarIfAny()
+        composeRule.onNodeWithTag("import_mode_text").performClick()
+        composeRule.waitForIdle()
+        val m3u =
+            """
+            #EXTM3U
+            #EXTINF:-1 group-title="Abertos",Globo Live HD
+            https://stream.example.com/globo.m3u8
+            #EXTINF:-1 group-title="Filmes",Interestelar (2014) 1080p
+            https://stream.example.com/interestelar.mp4
+            """.trimIndent()
+        composeRule.onNodeWithTag("import_name_input").performTextReplacement("Fonte Mista")
+        composeRule.onNodeWithTag("import_text_input").performTextReplacement(m3u)
+        composeRule.onNodeWithTag("import_screen_list").performScrollToNode(androidx.compose.ui.test.hasTestTag("import_text_button"))
+        dismissActiveSnackbarIfAny()
+        composeRule.onNodeWithTag("import_text_button").assertIsDisplayed().performClick()
+
+        composeRule.waitUntil(timeoutMillis = 10000) {
+            composeRule.onAllNodesWithText("Globo Live HD").fetchSemanticsNodes().isNotEmpty()
+        }
+        dismissActiveSnackbarIfAny()
+
+        // 3. Tap channel -> verify video, playlist+subdivision selectors, Funciona/Não funciona, AND channel list below are ALL present together
+        composeRule.onNodeWithText("Globo Live HD").performClick()
+        composeRule.waitUntil(timeoutMillis = 5000) {
+            composeRule.onAllNodesWithTag("player_video_viewport").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("player_video_viewport").assertIsDisplayed()
+        composeRule.onNodeWithTag("target_playlist_selector_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("target_division_selector_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("curation_approve_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("curation_not_working_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("channels_lazy_list").assertIsDisplayed()
+
+        // Pick subdivision "Esportes" inside the playlist and approve Globo Live HD
+        composeRule.onNodeWithTag("target_division_selector_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("target_division_option_Esportes").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("curation_approve_button").performClick()
+        composeRule.waitForIdle()
+
+        // Next channel (Interestelar) is now loaded; switch subdivision to "Filmes" and approve!
+        composeRule.onNodeWithTag("target_division_selector_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("target_division_option_Filmes").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("curation_approve_button").performClick()
+        composeRule.waitForIdle()
+
+        // 4. Return to Watch Mode -> Verify Live tab uses IPTV TV Channel Guide and Movies tab uses Netflix Cinema Hero
+        composeRule.onNodeWithTag("adm_back_to_watch_button").performClick()
+        composeRule.waitUntil(timeoutMillis = 5000) {
+            composeRule.onAllNodesWithTag("watch_tab_live").fetchSemanticsNodes().isNotEmpty()
+        }
+
+        // Open Live Channels -> IPTV Channel App Guide with numbered 001 row and Esportes category chip
+        composeRule.onNodeWithTag("watch_tab_live").performClick()
+        composeRule.waitUntil(timeoutMillis = 5000) {
+            composeRule.onAllNodesWithTag("iptv_channels_guide_root").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("iptv_live_channel_guide_list").assertIsDisplayed()
+        composeRule.onNodeWithTag("iptv_cat_Esportes").assertIsDisplayed()
+        composeRule.onNodeWithText("001").assertIsDisplayed()
+
+        // Open Movies -> Netflix Cinema Hero Billboard + poster shelves
+        composeRule.onNodeWithTag("watch_tab_movies").performClick()
+        composeRule.waitUntil(timeoutMillis = 5000) {
+            composeRule.onAllNodesWithTag("netflix_hero_billboard").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("netflix_hero_billboard").assertIsDisplayed()
+    }
 }
+

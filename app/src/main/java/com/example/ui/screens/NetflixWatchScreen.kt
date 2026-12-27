@@ -76,6 +76,8 @@ import com.example.domain.WatchPlaylistOption
 import com.example.domain.WatchSection
 import com.example.domain.WatchSeriesGroup
 import com.example.domain.WatchShelf
+import com.example.ui.components.HomeLiveTvGuideStrip
+import com.example.ui.components.IptvChannelsGuideView
 import com.example.ui.icons.AppIcons
 import com.example.ui.theme.CinemaBlack
 import com.example.ui.theme.CinemaBorder
@@ -104,6 +106,9 @@ fun NetflixWatchScreen(
     onRemoveContinueWatching: (String) -> Unit,
     onGoToAdmImport: () -> Unit,
     onGoToAdmPlaylists: () -> Unit,
+    isTvMirroringActive: Boolean = false,
+    nearbyTvCount: Int = 0,
+    onOpenTvMirroring: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var showSearchBar by remember { mutableStateOf(false) }
@@ -311,6 +316,28 @@ fun NetflixWatchScreen(
                     }
 
                     IconButton(
+                        onClick = onOpenTvMirroring,
+                        modifier = Modifier.testTag("watch_cast_button"),
+                    ) {
+                        Box(contentAlignment = Alignment.TopEnd) {
+                            Icon(
+                                imageVector = if (isTvMirroringActive) AppIcons.CastConnected else AppIcons.Cast,
+                                contentDescription = "Espelhar tela em TVs próximas",
+                                tint = if (isTvMirroringActive) ElectricCyan else TextPrimary,
+                            )
+                            if (!isTvMirroringActive && nearbyTvCount > 0) {
+                                Box(
+                                    modifier =
+                                        Modifier
+                                            .size(8.dp)
+                                            .clip(CircleShape)
+                                            .background(ElectricCyan),
+                                )
+                            }
+                        }
+                    }
+
+                    IconButton(
                         onClick = {
                             showSearchBar = !showSearchBar
                             if (!showSearchBar) onSearchQueryChange("")
@@ -462,6 +489,22 @@ fun NetflixWatchScreen(
                 onOpenAdmDrawer = onOpenAdmDrawer,
                 modifier = Modifier.weight(1f),
             )
+        } else if (selectedSection == WatchSection.LIVE) {
+            // Dedicated IPTV Channel App format (numbered TV channels + category/subdivision rail)
+            if (catalog.liveChannels.isEmpty()) {
+                Box(modifier = Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                    SectionEmptyMessage("Nenhum canal ao vivo encontrado em \"${catalog.sourceLabel}\".")
+                }
+            } else {
+                IptvChannelsGuideView(
+                    playlistName = catalog.sourceLabel,
+                    channels = catalog.liveChannels,
+                    onPlayChannel = onPlayItem,
+                    onToggleMyList = onToggleMyList,
+                    onOpenInfo = { detailItem = it },
+                    modifier = Modifier.fillMaxWidth().weight(1f),
+                )
+            }
         } else {
             LazyColumn(
                 modifier = Modifier.fillMaxWidth().weight(1f).testTag("netflix_watch_feed"),
@@ -470,7 +513,7 @@ fun NetflixWatchScreen(
             ) {
                 when (selectedSection) {
                     WatchSection.HOME -> {
-                        // Hero Billboard
+                        // Netflix Cinema Hero Billboard (prefers Movies/Series; fallback to Live)
                         catalog.heroItem?.let { hero ->
                             item(key = "hero_billboard") {
                                 NetflixHeroBillboard(
@@ -495,6 +538,19 @@ fun NetflixWatchScreen(
                             }
                         }
 
+                        // Live Channels rendered in IPTV Channel App Guide format (distinct from Netflix movie posters)
+                        if (catalog.liveChannels.isNotEmpty()) {
+                            item(key = "home_live_tv_guide_strip") {
+                                HomeLiveTvGuideStrip(
+                                    channels = catalog.liveChannels,
+                                    onPlayChannel = onPlayItem,
+                                    onToggleMyList = onToggleMyList,
+                                    onOpenInfo = { detailItem = it },
+                                    onOpenFullGuide = { onSelectSection(WatchSection.LIVE) },
+                                )
+                            }
+                        }
+
                         // My List quick row
                         if (catalog.myListItems.isNotEmpty()) {
                             item(key = "home_my_list_shelf") {
@@ -506,7 +562,7 @@ fun NetflixWatchScreen(
                             }
                         }
 
-                        // Top 10 Ranked Row
+                        // Top 10 Ranked Row (Netflix style)
                         if (catalog.topTenItems.size >= 3) {
                             item(key = "top_ten_shelf") {
                                 TopTenShelf(
@@ -518,8 +574,12 @@ fun NetflixWatchScreen(
                             }
                         }
 
-                        // All Categorized Shelves
-                        items(catalog.shelves, key = { it.id }) { shelf ->
+                        // Categorized Netflix Cinema Shelves (Movies, Series & Non-Live categories)
+                        val cinemaShelves =
+                            catalog.shelves.filter { shelf ->
+                                shelf.id != "live_now" && !shelf.items.all { it.isLive }
+                            }
+                        items(cinemaShelves, key = { it.id }) { shelf ->
                             NetflixHorizontalShelf(
                                 shelf = shelf,
                                 onPlay = onPlayItem,
@@ -538,19 +598,7 @@ fun NetflixWatchScreen(
                     }
 
                     WatchSection.LIVE -> {
-                        if (catalog.liveChannels.isEmpty()) {
-                            item(key = "empty_live") {
-                                SectionEmptyMessage("Nenhum canal ao vivo encontrado em \"${catalog.sourceLabel}\".")
-                            }
-                        } else {
-                            items(catalog.liveShelves, key = { it.id }) { shelf ->
-                                NetflixHorizontalShelf(
-                                    shelf = shelf,
-                                    onPlay = onPlayItem,
-                                    onOpenInfo = { detailItem = it },
-                                )
-                            }
-                        }
+                        // Handled above by dedicated IptvChannelsGuideView
                     }
 
                     WatchSection.MOVIES -> {
@@ -559,9 +607,36 @@ fun NetflixWatchScreen(
                                 SectionEmptyMessage("Nenhum filme encontrado em \"${catalog.sourceLabel}\".")
                             }
                         } else {
+                            // Dedicated Netflix Movie Hero Billboard
+                            val featuredMovie =
+                                catalog.movies.maxByOrNull {
+                                    it.score + (if (it.posterUrl.isNotBlank()) 40.0 else 0.0)
+                                } ?: catalog.movies.first()
+                            item(key = "movies_hero_billboard") {
+                                NetflixHeroBillboard(
+                                    item = featuredMovie,
+                                    playlistLabel = "Filmes • ${catalog.sourceLabel}",
+                                    onPlay = { onPlayItem(featuredMovie) },
+                                    onToggleMyList = { onToggleMyList(featuredMovie) },
+                                    onOpenInfo = { detailItem = featuredMovie },
+                                )
+                            }
+
+                            if (catalog.movies.size >= 3) {
+                                item(key = "movies_top_ten_shelf") {
+                                    TopTenShelf(
+                                        playlistName = "Filmes em ${catalog.sourceLabel}",
+                                        items = catalog.movies.sortedByDescending { it.score }.take(10),
+                                        onPlay = onPlayItem,
+                                        onOpenInfo = { detailItem = it },
+                                    )
+                                }
+                            }
+
+                            // Netflix 2:3 Poster Rows by Genre / Subdivision
                             items(catalog.movieShelves, key = { it.id }) { shelf ->
                                 NetflixHorizontalShelf(
-                                    shelf = shelf,
+                                    shelf = shelf.copy(isLandscape = false),
                                     onPlay = onPlayItem,
                                     onOpenInfo = { detailItem = it },
                                 )
@@ -575,6 +650,16 @@ fun NetflixWatchScreen(
                                 SectionEmptyMessage("Nenhuma série encontrada em \"${catalog.sourceLabel}\".")
                             }
                         } else {
+                            val featuredSeries = catalog.seriesGroups.first()
+                            item(key = "series_hero_billboard") {
+                                NetflixHeroBillboard(
+                                    item = featuredSeries.representativeItem,
+                                    playlistLabel = "Séries • ${catalog.sourceLabel}",
+                                    onPlay = { onPlayItem(featuredSeries.representativeItem) },
+                                    onToggleMyList = { onToggleMyList(featuredSeries.representativeItem) },
+                                    onOpenInfo = { detailSeries = featuredSeries },
+                                )
+                            }
                             items(catalog.seriesGroups, key = { it.seriesKey }) { series ->
                                 SeriesRowCard(
                                     series = series,

@@ -70,6 +70,9 @@ fun AdminLateralDrawerSheet(
     onSelectAdminTab: (AppTab) -> Unit,
     onOpenProfilePicker: () -> Unit,
     onOpenUpdates: () -> Unit,
+    isTvMirroringActive: Boolean = false,
+    nearbyTvCount: Int = 0,
+    onOpenTvMirroring: () -> Unit = {},
 ) {
     ModalDrawerSheet(
         drawerContainerColor = CinemaSurface,
@@ -321,6 +324,19 @@ fun AdminLateralDrawerSheet(
             HorizontalDivider(color = CinemaBorder, modifier = Modifier.padding(vertical = 4.dp))
             DrawerSectionHeader("SISTEMA & TV / PROJETOR")
 
+            DrawerNavItem(
+                label =
+                    when {
+                        isTvMirroringActive -> "Espelhando na TV (Ativo)"
+                        nearbyTvCount > 0 -> "Espelhar tela ($nearbyTvCount TV${if (nearbyTvCount > 1) "s" else ""})"
+                        else -> "Espelhar tela / TVs próximas"
+                    },
+                icon = if (isTvMirroringActive) AppIcons.CastConnected else AppIcons.Cast,
+                selected = isTvMirroringActive,
+                accentColor = ElectricCyan,
+                testTag = "adm_nav_mirror",
+                onClick = onOpenTvMirroring,
+            )
             DrawerNavItem(
                 label = "Perfis & Contas (Netflix)",
                 icon = AppIcons.Person,

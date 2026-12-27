@@ -153,6 +153,9 @@ abstract class MinhaTvDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: MinhaTvDatabase? = null
 
+        @Volatile
+        private var instanceDbPath: String? = null
+
         val MIGRATION_1_2 =
             object : Migration(1, 2) {
                 override fun migrate(db: SupportSQLiteDatabase) {
@@ -254,11 +257,20 @@ abstract class MinhaTvDatabase : RoomDatabase() {
                 }
             }
 
-        fun getInstance(context: Context): MinhaTvDatabase =
-            INSTANCE ?: synchronized(this) {
-                INSTANCE ?: run {
-                    val appCtx = context.applicationContext
-                    val dbFile: File = appCtx.getDatabasePath(DB_NAME)
+        fun getInstance(context: Context): MinhaTvDatabase {
+            val appCtx = context.applicationContext
+            val dbFile: File = appCtx.getDatabasePath(DB_NAME)
+            val targetPath = dbFile.absolutePath
+            val existing = INSTANCE
+            if (existing != null && instanceDbPath == targetPath && existing.isOpen) {
+                return existing
+            }
+            return synchronized(this) {
+                val cached = INSTANCE
+                if (cached != null && instanceDbPath == targetPath && cached.isOpen) {
+                    cached
+                } else {
+                    runCatching { cached?.close() }
                     Room.databaseBuilder(
                         appCtx,
                         MinhaTvDatabase::class.java,
@@ -307,8 +319,12 @@ abstract class MinhaTvDatabase : RoomDatabase() {
                             }
                         )
                         .build()
-                        .also { INSTANCE = it }
+                        .also {
+                            INSTANCE = it
+                            instanceDbPath = targetPath
+                        }
                 }
             }
+        }
     }
 }

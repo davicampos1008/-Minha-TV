@@ -63,6 +63,7 @@ import com.example.domain.WatchSection
 import com.example.ui.components.AdminLateralDrawerSheet
 import com.example.ui.components.CinemaPlayerOverlay
 import com.example.ui.components.PlayerPanel
+import com.example.ui.components.TvMirroringDialog
 import com.example.ui.components.UpdateCenterDialog
 import com.example.ui.components.UpdateNotificationBanner
 import com.example.ui.components.tvFocusRing
@@ -123,6 +124,7 @@ fun MinhaTvApp(
     val customPlaylists by viewModel.customPlaylists.collectAsStateWithLifecycle()
     val playlistCounts by viewModel.playlistCounts.collectAsStateWithLifecycle()
     val targetCurationPlaylistId by viewModel.targetCurationPlaylistId.collectAsStateWithLifecycle()
+    val targetCurationDivision by viewModel.targetCurationDivision.collectAsStateWithLifecycle()
     val selectedCustomPlaylistId by viewModel.selectedCustomPlaylistId.collectAsStateWithLifecycle()
     val selectedPlaylistEntries by viewModel.selectedPlaylistEntries.collectAsStateWithLifecycle()
     val batchProgress by viewModel.batchProgress.collectAsStateWithLifecycle()
@@ -139,11 +141,13 @@ fun MinhaTvApp(
     val refreshingVodSourceId by viewModel.refreshingVodSourceId.collectAsStateWithLifecycle()
     val lastVodImportSummary by viewModel.lastVodImportSummary.collectAsStateWithLifecycle()
     val updateUiState by viewModel.updateUiState.collectAsStateWithLifecycle()
+    val tvMirroringState by viewModel.tvMirroringState.collectAsStateWithLifecycle()
     val failoverState by viewModel.failoverState.collectAsStateWithLifecycle()
     val openSubtitleResults by viewModel.openSubtitleResults.collectAsStateWithLifecycle()
     val isSearchingSubtitles by viewModel.isSearchingSubtitles.collectAsStateWithLifecycle()
 
     var showUpdateDialog by remember { mutableStateOf(false) }
+    var showTvMirrorDialog by remember { mutableStateOf(false) }
     var pendingAdminTabAfterPin by remember { mutableStateOf<AppTab?>(null) }
 
     val drawerState = rememberDrawerState(DrawerValue.Closed)
@@ -170,6 +174,20 @@ fun MinhaTvApp(
             onInstallDownloadedApk = viewModel::installDownloadedApk,
             onOpenPermissionSettings = viewModel::openInstallPermissionSettings,
             onDismiss = { showUpdateDialog = false },
+        )
+    }
+
+    if (showTvMirrorDialog) {
+        TvMirroringDialog(
+            state = tvMirroringState,
+            activeStreamTitle = activeWatchItem?.title ?: activeChannel?.name,
+            onStartScan = viewModel::startNearbyTvScan,
+            onStopScan = viewModel::stopNearbyTvScan,
+            onMirrorToDevice = viewModel::mirrorToNearbyTv,
+            onCastDlnaToDevice = viewModel::castActiveStreamToTv,
+            onOpenSystemCastSettings = { viewModel.openSystemCastSettings() },
+            onDisconnect = viewModel::disconnectTvMirroring,
+            onDismiss = { showTvMirrorDialog = false },
         )
     }
 
@@ -284,6 +302,8 @@ fun MinhaTvApp(
             onSearchOpenSubtitles = viewModel::searchOpenSubtitles,
             onApplyOpenSubtitle = viewModel::applyOpenSubtitle,
             onClearSubtitle = viewModel::clearSubtitle,
+            isTvMirroringActive = tvMirroringState.isMirroringActive,
+            onOpenTvMirroring = { showTvMirrorDialog = true },
             modifier = cinemaKeyModifier,
         )
         return
@@ -299,10 +319,13 @@ fun MinhaTvApp(
                 playerUiState = playerUiState,
                 customPlaylists = customPlaylists,
                 targetPlaylistId = targetCurationPlaylistId,
+                targetDivision = targetCurationDivision,
                 isFullscreen = true,
                 showCloseButton = true,
                 showKeyboardLegend = false,
                 onSelectTargetPlaylist = viewModel::selectTargetCurationPlaylist,
+                onSelectTargetDivision = viewModel::selectTargetCurationDivision,
+                onCreateDivisionForTargetPlaylist = viewModel::addDivisionToTargetPlaylistAndSelect,
                 onConfirmWorkingAndAdd = viewModel::confirmWorkingAndAdd,
                 onMarkNotWorkingAndNext = viewModel::markNotWorkingAndNext,
                 onSkip = viewModel::skipCurrentChannel,
@@ -374,6 +397,12 @@ fun MinhaTvApp(
                         viewModel.checkForAppUpdates(manual = true)
                     }
                 },
+                isTvMirroringActive = tvMirroringState.isMirroringActive,
+                nearbyTvCount = tvMirroringState.devices.size,
+                onOpenTvMirroring = {
+                    coroutineScope.launch { drawerState.close() }
+                    showTvMirrorDialog = true
+                },
             )
         },
     ) {
@@ -432,6 +461,24 @@ fun MinhaTvApp(
                                 Text("Assistir", fontWeight = FontWeight.Bold)
                             }
                             IconButton(
+                                onClick = { showTvMirrorDialog = true },
+                                modifier = Modifier.tvFocusRing().testTag("adm_cast_button"),
+                            ) {
+                                BadgedBox(
+                                    badge = {
+                                        if (!tvMirroringState.isMirroringActive && tvMirroringState.devices.isNotEmpty()) {
+                                            Badge(containerColor = ElectricCyan)
+                                        }
+                                    },
+                                ) {
+                                    Icon(
+                                        imageVector = if (tvMirroringState.isMirroringActive) AppIcons.CastConnected else AppIcons.Cast,
+                                        contentDescription = "Espelhar tela em TVs próximas",
+                                        tint = if (tvMirroringState.isMirroringActive) ElectricCyan else TextSecondary,
+                                    )
+                                }
+                            }
+                            IconButton(
                                 onClick = {
                                     showUpdateDialog = true
                                     if (!updateUiState.isChecking && !updateUiState.isDownloading && updateUiState.availableUpdate == null) {
@@ -484,18 +531,27 @@ fun MinhaTvApp(
                         onRemoveContinueWatching = viewModel::removeFromContinueWatching,
                         onGoToAdmImport = { requestAdminTab(AppTab.IMPORT) },
                         onGoToAdmPlaylists = { requestAdminTab(AppTab.PLAYLISTS) },
+                        isTvMirroringActive = tvMirroringState.isMirroringActive,
+                        nearbyTvCount = tvMirroringState.devices.size,
+                        onOpenTvMirroring = { showTvMirrorDialog = true },
                         modifier = Modifier.weight(1f),
                     )
                 }
             } else {
-                // ADM Mode: All Import / Channels / VOD / TMDB / Playlists / Curation Studio tools
+                // ADM Mode: Responsive All-Screen Split Layout (Portrait Phone, Landscape Phone, Tablet, Android TV)
                 BoxWithConstraints(
                     modifier = Modifier.fillMaxSize().padding(innerPadding).background(ObsidianBg),
                 ) {
-                    val isWideLayout = maxWidth >= 840.dp
-                    if (isWideLayout) {
+                    val availableWidth = maxWidth
+                    val availableHeight = maxHeight
+                    val isSideBySideLayout = availableWidth >= 600.dp || (availableWidth > availableHeight && availableWidth >= 520.dp)
+                    val isShortHeight = availableHeight < 520.dp
+                    val showWideLegend = !isShortHeight && availableWidth >= 840.dp
+                    if (isSideBySideLayout) {
+                        val listWeight = if (availableWidth >= 840.dp) 0.46f else 0.43f
+                        val playerWeight = 1f - listWeight
                         Row(modifier = Modifier.fillMaxSize()) {
-                            Column(modifier = Modifier.weight(0.48f).fillMaxHeight()) {
+                            Column(modifier = Modifier.weight(listWeight).fillMaxHeight()) {
                                 UpdateNotificationBanner(
                                     state = updateUiState,
                                     onOpenDialog = { showUpdateDialog = true },
@@ -532,21 +588,28 @@ fun MinhaTvApp(
                                         refreshingVodSourceId = refreshingVodSourceId,
                                         lastVodImportSummary = lastVodImportSummary,
                                         expandPlayerOnPhone = false,
+                                        compactChannelHeader = isShortHeight,
                                     )
                                 }
                             }
                             Spacer(Modifier.width(8.dp))
-                            Box(modifier = Modifier.weight(0.52f).fillMaxHeight().padding(end = 12.dp, top = 8.dp, bottom = 8.dp)) {
+                            Box(modifier = Modifier.weight(playerWeight).fillMaxHeight().padding(end = 10.dp, top = 6.dp, bottom = 6.dp)) {
                                 PlayerPanel(
                                     channel = activeChannel,
                                     playerEngine = viewModel.playerEngine,
                                     playerUiState = playerUiState,
                                     customPlaylists = customPlaylists,
                                     targetPlaylistId = targetCurationPlaylistId,
+                                    targetDivision = targetCurationDivision,
                                     isFullscreen = false,
                                     showCloseButton = false,
-                                    showKeyboardLegend = true,
+                                    showKeyboardLegend = showWideLegend,
+                                    compactMode = isShortHeight,
+                                    ultraCompactMode = isShortHeight,
+                                    useFlexibleVideoHeight = true,
                                     onSelectTargetPlaylist = viewModel::selectTargetCurationPlaylist,
+                                    onSelectTargetDivision = viewModel::selectTargetCurationDivision,
+                                    onCreateDivisionForTargetPlaylist = viewModel::addDivisionToTargetPlaylistAndSelect,
                                     onConfirmWorkingAndAdd = viewModel::confirmWorkingAndAdd,
                                     onMarkNotWorkingAndNext = viewModel::markNotWorkingAndNext,
                                     onSkip = viewModel::skipCurrentChannel,
@@ -569,23 +632,35 @@ fun MinhaTvApp(
                             }
                         }
                     } else {
+                        val playerDocked = isPlayerExpandedOnPhone && activeChannel != null
+                        val isUltraCompactHeight = availableHeight < 560.dp
+                        val adaptiveVideoMaxHeight =
+                            if (isUltraCompactHeight) (availableHeight * 0.22f).coerceIn(78.dp, 108.dp)
+                            else (availableHeight * 0.25f).coerceIn(124.dp, 200.dp)
                         Column(modifier = Modifier.fillMaxSize()) {
                             UpdateNotificationBanner(
                                 state = updateUiState,
                                 onOpenDialog = { showUpdateDialog = true },
                                 onDismiss = viewModel::dismissUpdateBanner,
                             )
-                            if (isPlayerExpandedOnPhone && activeChannel != null) {
+                            if (playerDocked) {
                                 PlayerPanel(
                                     channel = activeChannel,
                                     playerEngine = viewModel.playerEngine,
                                     playerUiState = playerUiState,
                                     customPlaylists = customPlaylists,
                                     targetPlaylistId = targetCurationPlaylistId,
+                                    targetDivision = targetCurationDivision,
                                     isFullscreen = false,
                                     showCloseButton = true,
                                     showKeyboardLegend = false,
+                                    compactMode = true,
+                                    ultraCompactMode = isUltraCompactHeight,
+                                    useFlexibleVideoHeight = false,
+                                    videoMaxHeight = adaptiveVideoMaxHeight,
                                     onSelectTargetPlaylist = viewModel::selectTargetCurationPlaylist,
+                                    onSelectTargetDivision = viewModel::selectTargetCurationDivision,
+                                    onCreateDivisionForTargetPlaylist = viewModel::addDivisionToTargetPlaylistAndSelect,
                                     onConfirmWorkingAndAdd = viewModel::confirmWorkingAndAdd,
                                     onMarkNotWorkingAndNext = viewModel::markNotWorkingAndNext,
                                     onSkip = viewModel::skipCurrentChannel,
@@ -594,7 +669,7 @@ fun MinhaTvApp(
                                     onToggleFullscreen = { viewModel.setFullscreenPlayer(true) },
                                     onClose = viewModel::closePhonePlayer,
                                     onCopyFeedback = viewModel::emitToast,
-                                    modifier = Modifier.fillMaxWidth().weight(0.54f).padding(horizontal = 10.dp, vertical = 6.dp),
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = if (isUltraCompactHeight) 2.dp else 4.dp),
                                     failoverState = failoverState,
                                     openSubtitleResults = openSubtitleResults,
                                     isSearchingSubtitles = isSearchingSubtitles,
@@ -606,9 +681,8 @@ fun MinhaTvApp(
                                     onApplyOpenSubtitle = viewModel::applyOpenSubtitle,
                                     onClearSubtitle = viewModel::clearSubtitle,
                                 )
-                                Spacer(Modifier.height(4.dp))
                             }
-                            Box(modifier = Modifier.fillMaxWidth().weight(if (isPlayerExpandedOnPhone && activeChannel != null) 0.46f else 1f)) {
+                            Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
                                 AdminTabContent(
                                     selectedTab = selectedTab,
                                     viewModel = viewModel,
@@ -639,6 +713,7 @@ fun MinhaTvApp(
                                     refreshingVodSourceId = refreshingVodSourceId,
                                     lastVodImportSummary = lastVodImportSummary,
                                     expandPlayerOnPhone = true,
+                                    compactChannelHeader = playerDocked,
                                 )
                             }
                         }
@@ -680,6 +755,7 @@ private fun AdminTabContent(
     refreshingVodSourceId: Long?,
     lastVodImportSummary: com.example.data.repository.TvRepository.VodImportSummary?,
     expandPlayerOnPhone: Boolean,
+    compactChannelHeader: Boolean = false,
 ) {
     when (selectedTab) {
         AppTab.IMPORT ->
@@ -728,6 +804,7 @@ private fun AdminTabContent(
                 onCancelBatchTest = viewModel::cancelBatchTest,
                 onGoToImport = { viewModel.enterAdminTab(AppTab.IMPORT) },
                 onToast = viewModel::emitToast,
+                compactHeaderMode = compactChannelHeader,
             )
 
         AppTab.VOD ->

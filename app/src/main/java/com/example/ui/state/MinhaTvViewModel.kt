@@ -42,6 +42,8 @@ import com.example.data.repository.WatchProvidersResult
 import com.example.domain.AppUpdateUiState
 import com.example.domain.BatchTestProgress
 import com.example.domain.LocalServerStatus
+import com.example.domain.NearbyTvDevice
+import com.example.domain.TvMirroringUiState
 import com.example.domain.VodLinkKind
 import com.example.domain.VodMediaType
 import com.example.domain.VodRepositoryParser
@@ -140,6 +142,9 @@ class MinhaTvViewModel(
     private val curationExporter = container.curationExporter
     private val failoverController = container.playbackFailoverController
     private val openSubtitlesClient = container.openSubtitlesClient
+    private val nearbyTvDiscoveryManager = container.nearbyTvDiscoveryManager
+
+    val tvMirroringState: StateFlow<TvMirroringUiState> = nearbyTvDiscoveryManager.state
 
     private val _updateUiState =
         MutableStateFlow(AppUpdateUiState(githubRepo = appUpdateManager.getConfiguredRepo()))
@@ -230,6 +235,9 @@ class MinhaTvViewModel(
 
     private val _targetCurationPlaylistId = MutableStateFlow<Long?>(null)
     val targetCurationPlaylistId: StateFlow<Long?> = _targetCurationPlaylistId.asStateFlow()
+
+    private val _targetCurationDivision = MutableStateFlow<String?>(null)
+    val targetCurationDivision: StateFlow<String?> = _targetCurationDivision.asStateFlow()
 
     private val _selectedCustomPlaylistId = MutableStateFlow<Long?>(null)
     val selectedCustomPlaylistId: StateFlow<Long?> = _selectedCustomPlaylistId.asStateFlow()
@@ -605,21 +613,33 @@ class MinhaTvViewModel(
                 if (lists.isNotEmpty()) {
                     if (_targetCurationPlaylistId.value == null || lists.none { it.id == _targetCurationPlaylistId.value }) {
                         _targetCurationPlaylistId.value = lists.first().id
+                        _targetCurationDivision.value = null
+                    } else {
+                        val activePl = lists.firstOrNull { it.id == _targetCurationPlaylistId.value }
+                        val currentDiv = _targetCurationDivision.value
+                        if (currentDiv != null && activePl != null &&
+                            activePl.divisionsList().none { it.equals(currentDiv, ignoreCase = true) }
+                        ) {
+                            _targetCurationDivision.value = null
+                        }
                     }
                     if (_selectedCustomPlaylistId.value == null || lists.none { it.id == _selectedCustomPlaylistId.value }) {
                         _selectedCustomPlaylistId.value = lists.first().id
                     }
                 } else {
                     _targetCurationPlaylistId.value = null
+                    _targetCurationDivision.value = null
                     _selectedCustomPlaylistId.value = null
                 }
             }
         }
         viewModelScope.launch {
+            var previousCount = -1
             totalChannelCount.collect { count ->
-                if (count == 0 && _selectedTab.value == AppTab.CHANNELS) {
+                if (previousCount > 0 && count == 0 && !_isImporting.value && _selectedTab.value == AppTab.CHANNELS) {
                     _selectedTab.value = AppTab.IMPORT
                 }
+                previousCount = count
             }
         }
     }
@@ -983,6 +1003,32 @@ class MinhaTvViewModel(
 
     fun selectTargetCurationPlaylist(playlistId: Long) {
         _targetCurationPlaylistId.value = playlistId
+        val target = customPlaylists.value.firstOrNull { it.id == playlistId }
+        val currentDiv = _targetCurationDivision.value
+        if (currentDiv != null && target != null && target.divisionsList().none { it.equals(currentDiv, ignoreCase = true) }) {
+            _targetCurationDivision.value = null
+        }
+    }
+
+    fun selectTargetCurationDivision(division: String?) {
+        _targetCurationDivision.value = division?.trim()?.takeIf { it.isNotBlank() }
+    }
+
+    fun addDivisionToTargetPlaylistAndSelect(divisionName: String) {
+        val clean = divisionName.trim()
+        if (clean.isBlank()) return
+        viewModelScope.launch {
+            var targetId = _targetCurationPlaylistId.value
+            if (targetId == null) {
+                targetId = repository.createCustomPlaylist("Canais Funcionando", listOf(clean))
+                _targetCurationPlaylistId.value = targetId
+                _selectedCustomPlaylistId.value = targetId
+            } else {
+                repository.addDivisionToPlaylist(targetId, clean)
+            }
+            _targetCurationDivision.value = clean
+            emitToast("Subdivisão \"$clean\" pronta e selecionada!")
+        }
     }
 
     fun selectCustomPlaylist(playlistId: Long) {
@@ -994,17 +1040,20 @@ class MinhaTvViewModel(
         val nextCandidate = findNextChannelCandidate(channel.id)
         viewModelScope.launch {
             repository.markChannelStatus(channel.id, ChannelStatus.ONLINE, "Confirmado manualmente no player")
+            val chosenDiv = _targetCurationDivision.value?.trim()?.takeIf { it.isNotBlank() }
             var targetId = _targetCurationPlaylistId.value
             if (targetId == null) {
-                targetId = repository.createCustomPlaylist("Canais Funcionando")
+                val initialDivs = if (chosenDiv != null) listOf(chosenDiv) else emptyList()
+                targetId = repository.createCustomPlaylist("Canais Funcionando", initialDivs)
                 _targetCurationPlaylistId.value = targetId
                 _selectedCustomPlaylistId.value = targetId
             }
-            val added = repository.addChannelToPlaylist(targetId, channel)
-            val listName = customPlaylists.value.firstOrNull { it.id == targetId }?.name ?: "Minha Lista"
+            val added = repository.addChannelToPlaylist(targetId, channel, targetDivision = chosenDiv)
+            val listName = customPlaylists.value.firstOrNull { it.id == targetId }?.name ?: "Canais Funcionando"
+            val destLabel = if (chosenDiv != null) "$listName → $chosenDiv" else listName
             emitToast(
-                if (added) "\"${channel.name}\" adicionado em $listName"
-                else "\"${channel.name}\" já está em $listName (Adicionado)"
+                if (added) "\"${channel.name}\" adicionado em $destLabel"
+                else "\"${channel.name}\" já está em $destLabel (Adicionado)"
             )
             if (nextCandidate != null) {
                 playChannel(nextCandidate, expandOnPhone = _isPlayerExpandedOnPhone.value)
@@ -2261,11 +2310,72 @@ class MinhaTvViewModel(
         }
     }
 
+    // -------- Nearby TV Discovery & Screen Mirroring --------
+
+    fun startNearbyTvScan() {
+        nearbyTvDiscoveryManager.startScan()
+    }
+
+    fun stopNearbyTvScan() {
+        nearbyTvDiscoveryManager.stopScan()
+    }
+
+    fun mirrorToNearbyTv(device: NearbyTvDevice) {
+        if (nearbyTvDiscoveryManager.connectMediaRoute(device)) {
+            emitToast("Conectando espelhamento em ${device.name}...")
+            return
+        }
+        openSystemCastSettings(targetTvName = device.name)
+    }
+
+    fun castActiveStreamToTv(device: NearbyTvDevice) {
+        val watchItem = _activeWatchItem.value
+        val curated = activeChannel.value
+        val streamUrl = watchItem?.streamUrl?.takeIf { it.isNotBlank() } ?: curated?.url.orEmpty()
+        val title = watchItem?.title?.takeIf { it.isNotBlank() } ?: curated?.name.orEmpty()
+        if (streamUrl.isBlank()) {
+            emitToast("Inicie um canal ou filme primeiro para enviar via DLNA, ou use Espelhar Tela.")
+            return
+        }
+        viewModelScope.launch {
+            nearbyTvDiscoveryManager
+                .castStreamViaDlna(device = device, streamUrl = streamUrl, title = title)
+                .onSuccess { msg -> emitToast(msg) }
+                .onFailure { err -> emitToast(err.message ?: "Não foi possível enviar o vídeo para ${device.name}.") }
+        }
+    }
+
+    fun openSystemCastSettings(targetTvName: String? = null) {
+        nearbyTvDiscoveryManager
+            .openSystemCastSettings()
+            .onSuccess { msg ->
+                val guided =
+                    if (!targetTvName.isNullOrBlank()) {
+                        "Selecione \"$targetTvName\" na tela de Espelhamento do Android."
+                    } else {
+                        msg
+                    }
+                emitToast(guided)
+            }
+            .onFailure { err ->
+                emitToast(err.message ?: "Abra Transmitir / Espelhar Tela nas configurações do Android.")
+            }
+    }
+
+    fun disconnectTvMirroring() {
+        if (nearbyTvDiscoveryManager.disconnectMirrorRoute()) {
+            emitToast("Espelhamento desconectado.")
+        } else {
+            openSystemCastSettings()
+        }
+    }
+
     fun emitToast(message: String) {
         _snackbarMessages.tryEmit(message)
     }
 
     override fun onCleared() {
+        nearbyTvDiscoveryManager.release()
         playerEngine.release()
         super.onCleared()
     }

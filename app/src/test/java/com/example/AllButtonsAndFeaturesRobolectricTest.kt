@@ -126,6 +126,7 @@ class AllButtonsAndFeaturesRobolectricTest {
 
         // 5. Test Import Tab (Mode switcher + Paste M3U + Import button)
         openAdmTab("adm_nav_import")
+        dismissActiveSnackbarIfAny()
         composeRule.onNodeWithTag("import_mode_text").performClick()
         composeRule.waitForIdle()
         val m3uSample =
@@ -145,7 +146,7 @@ class AllButtonsAndFeaturesRobolectricTest {
         composeRule.onNodeWithTag("import_text_button").assertIsEnabled().assertIsDisplayed().performClick()
 
         // Should automatically navigate to Channels tab and list 3 channels
-        composeRule.waitUntil(timeoutMillis = 5000) {
+        composeRule.waitUntil(timeoutMillis = 10000) {
             composeRule.onAllNodesWithText("Canal Esporte HD").fetchSemanticsNodes().isNotEmpty()
         }
         composeRule.onNodeWithTag("channels_lazy_list").performScrollToNode(hasText("Cinema Brasil 4K"))

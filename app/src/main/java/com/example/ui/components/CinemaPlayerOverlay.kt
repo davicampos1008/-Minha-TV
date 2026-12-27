@@ -127,6 +127,8 @@ fun CinemaPlayerOverlay(
     onSearchOpenSubtitles: (String, String?) -> Unit,
     onApplyOpenSubtitle: (OpenSubtitleCandidate) -> Unit,
     onClearSubtitle: () -> Unit,
+    isTvMirroringActive: Boolean = false,
+    onOpenTvMirroring: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var controlsVisible by remember { mutableStateOf(true) }
@@ -579,6 +581,21 @@ fun CinemaPlayerOverlay(
                             AppIcons.Subtitles,
                             contentDescription = "Legendas",
                             tint = if (playerUiState.activeSubtitleLabel != null) NetflixRed else Color.White,
+                        )
+                    }
+
+                    // Cast / Mirror to Nearby TV
+                    IconButton(
+                        onClick = {
+                            onOpenTvMirroring()
+                            interactionNonce++
+                        },
+                        modifier = Modifier.testTag("cinema_cast_button"),
+                    ) {
+                        Icon(
+                            imageVector = if (isTvMirroringActive) AppIcons.CastConnected else AppIcons.Cast,
+                            contentDescription = "Espelhar tela em TV próxima",
+                            tint = if (isTvMirroringActive) ElectricCyan else Color.White,
                         )
                     }
 

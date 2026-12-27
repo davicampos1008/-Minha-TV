@@ -9,7 +9,7 @@
     "dev": "vite",
     "build": "vite build",
     "typecheck": "tsc --noEmit",
-    "dist:win": "vite build && electron-builder --win nsis portable"
+    "dist:win": "node scripts/ensure-win-icon.mjs && vite build && electron-builder --win nsis portable"
   },
   "dependencies": {
     "hls.js": "^1.5.17",
@@ -32,7 +32,7 @@
   "build": {
     "appId": "com.aistudio.minhatv.desktop",
     "productName": "Minha TV",
-    "icon": "build/icon.ico",
+    "icon": "electron/icon.ico",
     "asar": true,
     "compression": "maximum",
     "electronLanguages": [
@@ -41,7 +41,7 @@
     ],
     "directories": {
       "output": "release",
-      "buildResources": "build"
+      "buildResources": "electron"
     },
     "files": [
       "dist/**/*",
@@ -49,7 +49,7 @@
       "!**/*.map"
     ],
     "win": {
-      "icon": "build/icon.ico",
+      "icon": "electron/icon.ico",
       "target": [
         {
           "target": "portable",
@@ -62,15 +62,16 @@
       ]
     },
     "nsis": {
+      "guid": "a7f24c90-4b8e-4e52-9b14-6d812e9f1a01",
       "oneClick": false,
       "perMachine": false,
       "allowElevation": true,
       "allowToChangeInstallationDirectory": true,
       "deleteAppDataOnUninstall": false,
       "runAfterFinish": true,
-      "installerIcon": "build/icon.ico",
-      "uninstallerIcon": "build/icon.ico",
-      "installerHeaderIcon": "build/icon.ico",
+      "installerIcon": "electron/icon.ico",
+      "uninstallerIcon": "electron/icon.ico",
+      "installerHeaderIcon": "electron/icon.ico",
       "artifactName": "MinhaTV-Windows-Setup.${ext}"
     },
     "portable": {

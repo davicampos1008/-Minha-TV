@@ -134,12 +134,14 @@ fun ChannelsScreen(
     onCancelBatchTest: () -> Unit,
     onGoToImport: () -> Unit,
     onToast: (String) -> Unit,
+    compactHeaderMode: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val showScrollToTop by remember { derivedStateOf { listState.firstVisibleItemIndex > 12 } }
+    var showFiltersInCompact by remember { mutableStateOf(false) }
 
     var showSourceDialog by remember { mutableStateOf(false) }
     var showGroupDialog by remember { mutableStateOf(false) }
@@ -213,43 +215,89 @@ fun ChannelsScreen(
         } else {
             Column(modifier = Modifier.fillMaxSize()) {
                 // Search & Batch Action Header
+                var showSearchInCompact by remember { mutableStateOf(false) }
                 Column(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = if (compactHeaderMode) 2.dp else 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(if (compactHeaderMode) 4.dp else 6.dp),
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        OutlinedTextField(
-                            value = filterState.searchQuery,
-                            onValueChange = onSearchChange,
-                            placeholder = { Text("Buscar canal, grupo ou tvg-id...") },
-                            leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
-                            trailingIcon = {
-                                if (filterState.searchQuery.isNotEmpty()) {
-                                    IconButton(onClick = { onSearchChange("") }) {
-                                        Icon(Icons.Filled.Close, contentDescription = "Limpar busca")
-                                    }
-                                }
-                            },
-                            singleLine = true,
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier.weight(1f).testTag("channel_search_input"),
-                        )
-
-                        FilledTonalButton(
-                            onClick = { showBatchConfigDialog = true },
-                            enabled = !batchProgress.isRunning && channels.isNotEmpty(),
-                            modifier = Modifier.height(52.dp).tvFocusRing().testTag("batch_test_open_button"),
+                    if (compactHeaderMode) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            Icon(AppIcons.Speed, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Testar")
+                            Text(
+                                text = "Trocar canal (${channels.size})",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = ElectricCyan,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                IconButton(
+                                    onClick = { showSearchInCompact = !showSearchInCompact },
+                                    modifier = Modifier.tvFocusRing().testTag("compact_search_toggle_button"),
+                                ) {
+                                    Icon(
+                                        imageVector = if (showSearchInCompact) Icons.Filled.Close else Icons.Filled.Search,
+                                        contentDescription = "Buscar canal",
+                                        tint = if (showSearchInCompact || filterState.searchQuery.isNotBlank()) ElectricCyan else TextSecondary,
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { showFiltersInCompact = !showFiltersInCompact },
+                                    modifier = Modifier.tvFocusRing().testTag("compact_filters_toggle_button"),
+                                ) {
+                                    Icon(
+                                        imageVector = AppIcons.FilterList,
+                                        contentDescription = "Filtros",
+                                        tint = if (showFiltersInCompact) ElectricCyan else TextSecondary,
+                                    )
+                                }
+                            }
                         }
                     }
 
+                    if (!compactHeaderMode || showSearchInCompact) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedTextField(
+                                value = filterState.searchQuery,
+                                onValueChange = onSearchChange,
+                                placeholder = { Text(if (compactHeaderMode) "Buscar canal..." else "Buscar canal, grupo ou tvg-id...") },
+                                leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                                trailingIcon = {
+                                    if (filterState.searchQuery.isNotEmpty()) {
+                                        IconButton(onClick = { onSearchChange("") }) {
+                                            Icon(Icons.Filled.Close, contentDescription = "Limpar busca")
+                                        }
+                                    }
+                                },
+                                singleLine = true,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.weight(1f).testTag("channel_search_input"),
+                            )
+
+                            if (!compactHeaderMode) {
+                                FilledTonalButton(
+                                    onClick = { showBatchConfigDialog = true },
+                                    enabled = !batchProgress.isRunning && channels.isNotEmpty(),
+                                    modifier = Modifier.height(52.dp).tvFocusRing().testTag("batch_test_open_button"),
+                                ) {
+                                    Icon(AppIcons.Speed, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Testar")
+                                }
+                            }
+                        }
+                    }
+
+                    if (!compactHeaderMode || showFiltersInCompact) {
                     // 3-State Separation Strip (Todos, Pendentes, Adicionados, Não funciona)
                     Row(
                         modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
@@ -419,6 +467,7 @@ fun ChannelsScreen(
                                 Text("Limpar filtros")
                             }
                         }
+                    }
                     }
 
                     // Batch Testing Progress Banner

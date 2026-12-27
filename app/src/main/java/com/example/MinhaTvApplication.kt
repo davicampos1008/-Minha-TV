@@ -15,6 +15,7 @@ import com.example.data.repository.TvRepository
 import com.example.domain.AppUpdateManager
 import com.example.domain.BatchTester
 import com.example.domain.LocalPlaylistServer
+import com.example.domain.NearbyTvDiscoveryManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -131,6 +132,13 @@ class AppContainer(application: Application) {
         AppUpdateManager(
             context = application,
             baseHttpClient = httpClient,
+        )
+    }
+    val nearbyTvDiscoveryManager: NearbyTvDiscoveryManager by lazy {
+        NearbyTvDiscoveryManager(
+            context = application,
+            baseHttpClient = httpClient,
+            scope = appScope,
         )
     }
 }
