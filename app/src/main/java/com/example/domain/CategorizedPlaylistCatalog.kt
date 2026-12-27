@@ -95,6 +95,7 @@ object CategorizedPlaylistCatalog {
                 section = PlaylistLanguageSection.PORTUGUESE,
                 languageFilter = LanguageFilterOption.PT_AND_SUBTITLED,
                 note = "Canais de filmes filtrados em Português e Legendados",
+                autoSyncOnFirstBoot = true,
             ),
             CategorizedPlaylistEntry(
                 id = "pt_series",
@@ -104,6 +105,7 @@ object CategorizedPlaylistCatalog {
                 section = PlaylistLanguageSection.PORTUGUESE,
                 languageFilter = LanguageFilterOption.PT_AND_SUBTITLED,
                 note = "Canais de séries filtrados em Português e Legendados",
+                autoSyncOnFirstBoot = true,
             ),
             CategorizedPlaylistEntry(
                 id = "pt_animacao",
@@ -113,6 +115,7 @@ object CategorizedPlaylistCatalog {
                 section = PlaylistLanguageSection.PORTUGUESE,
                 languageFilter = LanguageFilterOption.PT_AND_SUBTITLED,
                 note = "Animação e desenhos filtrados em Português e Legendados",
+                autoSyncOnFirstBoot = true,
             ),
             CategorizedPlaylistEntry(
                 id = "pt_documentarios",
@@ -122,6 +125,7 @@ object CategorizedPlaylistCatalog {
                 section = PlaylistLanguageSection.PORTUGUESE,
                 languageFilter = LanguageFilterOption.PT_AND_SUBTITLED,
                 note = "Documentários filtrados em Português e Legendados",
+                autoSyncOnFirstBoot = true,
             ),
             CategorizedPlaylistEntry(
                 id = "pt_esportes",
@@ -131,6 +135,7 @@ object CategorizedPlaylistCatalog {
                 section = PlaylistLanguageSection.PORTUGUESE,
                 languageFilter = LanguageFilterOption.PT_AND_SUBTITLED,
                 note = "Esportes filtrados em Português e Legendados",
+                autoSyncOnFirstBoot = true,
             ),
             CategorizedPlaylistEntry(
                 id = "pt_noticias",
@@ -140,6 +145,7 @@ object CategorizedPlaylistCatalog {
                 section = PlaylistLanguageSection.PORTUGUESE,
                 languageFilter = LanguageFilterOption.PT_AND_SUBTITLED,
                 note = "Notícias filtradas em Português e Legendados",
+                autoSyncOnFirstBoot = true,
             ),
             CategorizedPlaylistEntry(
                 id = "pt_classicos",
@@ -149,6 +155,7 @@ object CategorizedPlaylistCatalog {
                 section = PlaylistLanguageSection.PORTUGUESE,
                 languageFilter = LanguageFilterOption.PT_AND_SUBTITLED,
                 note = "Clássicos filtrados em Português e Legendados",
+                autoSyncOnFirstBoot = true,
             ),
             CategorizedPlaylistEntry(
                 id = "pt_freetv",

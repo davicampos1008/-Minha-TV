@@ -14,15 +14,28 @@ import androidx.compose.ui.test.performTextReplacement
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.curation.OpenSubtitlesClient
+import com.example.data.local.ChannelEntity
+import com.example.data.local.CustomPlaylistEntity
 import com.example.data.local.MinhaTvDatabase
+import com.example.data.local.PlaylistEntryWithChannel
+import com.example.data.local.PlaylistSourceEntity
+import com.example.data.local.VodItemEntity
+import com.example.data.model.ChannelStatus
+import com.example.data.model.CurationStatus
+import com.example.data.model.SecurityLevel
 import com.example.data.repository.TvRepository
 import com.example.domain.CategorizedPlaylistCatalog
 import com.example.domain.LanguageFilterOption
 import com.example.domain.LocalPlaylistServer
 import com.example.domain.MultiLinkExtractor
+import com.example.domain.NetflixCatalogEngine
 import com.example.domain.PlaylistLanguageSection
 import com.example.domain.StreamLanguageCategory
 import com.example.domain.StreamLanguageClassifier
+import com.example.domain.VodLinkKind
+import com.example.domain.VodMediaType
+import com.example.domain.WatchMediaCategory
+import com.example.domain.WatchPlaylistType
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -243,5 +256,161 @@ class SubtitlesAndMultiLinkLanguageTest {
             composeRule.onAllNodesWithText("Crunchyroll [LEG]").fetchSemanticsNodes().isNotEmpty()
         }
         composeRule.onNodeWithText("Crunchyroll [LEG]").assertIsDisplayed()
+    }
+
+    @Test
+    fun netflixCatalogEngine_unifiesCatalogSeparateFromMinhaPlaylist_includesMovies_andNormalizesSubdivisions() {
+        val myPlaylist = CustomPlaylistEntity(id = 10L, name = "Minha Playlist", divisionsRaw = "Meus Favoritos|Cinema Casa")
+        val srcBr = PlaylistSourceEntity(id = 1L, name = "PT • Brasil", sourceUrl = "https://example.com/br.m3u")
+        val srcMovies = PlaylistSourceEntity(id = 2L, name = "PT • Filmes", sourceUrl = "https://example.com/movies.m3u")
+
+        val channels =
+            listOf(
+                ChannelEntity(
+                    id = 101L,
+                    sourceId = 1L,
+                    name = "Globo SP HD",
+                    url = "https://stream.example.com/globo.m3u8",
+                    logoUrl = "",
+                    groupTitle = "PT • Brasil;News",
+                    tvgId = "Globo.br",
+                    userAgent = "",
+                    referrer = "",
+                    rawExtinf = "",
+                    status = ChannelStatus.ONLINE,
+                ),
+                ChannelEntity(
+                    id = 102L,
+                    sourceId = 2L,
+                    name = "CineBrasil Clássicos",
+                    url = "https://stream.example.com/cinebrasil.m3u8",
+                    logoUrl = "",
+                    groupTitle = "PT • Movies;Drama",
+                    tvgId = "CineBrasil.br",
+                    userAgent = "",
+                    referrer = "",
+                    rawExtinf = "",
+                    status = ChannelStatus.ONLINE,
+                ),
+                ChannelEntity(
+                    id = 103L,
+                    sourceId = 1L,
+                    name = "Canal Quebrado Offline",
+                    url = "https://stream.example.com/offline.m3u8",
+                    logoUrl = "",
+                    groupTitle = "Brasil",
+                    tvgId = "Broken.br",
+                    userAgent = "",
+                    referrer = "",
+                    rawExtinf = "",
+                    status = ChannelStatus.OFFLINE,
+                ),
+                ChannelEntity(
+                    id = 104L,
+                    sourceId = 1L,
+                    name = "CNN International EN",
+                    url = "https://stream.example.com/cnn.m3u8",
+                    logoUrl = "",
+                    groupTitle = "Outras Línguas • News",
+                    tvgId = "CNN.us",
+                    userAgent = "",
+                    referrer = "",
+                    rawExtinf = "",
+                    status = ChannelStatus.ONLINE,
+                ),
+            )
+
+        val vodMovie =
+            VodItemEntity(
+                id = 501L,
+                sourceId = 99L,
+                title = "Cidade de Deus (2002) Dublado",
+                rawTitle = "Cidade de Deus (2002) Dublado 1080p",
+                url = "https://vod.example.com/cidade_de_deus.mp4",
+                posterUrl = "",
+                category = "Filmes Nacionais",
+                synopsis = "",
+                mediaType = VodMediaType.MOVIE,
+                linkKind = VodLinkKind.DIRECT_STREAM,
+                year = "2002",
+                quality = "1080p",
+                seasonEpisode = "",
+                fileSize = "",
+            )
+
+        val customEntries =
+            listOf(
+                PlaylistEntryWithChannel(
+                    entryId = 1L,
+                    playlistId = 10L,
+                    channelId = 101L,
+                    customName = "Globo SP HD",
+                    customGroup = "Meus Favoritos",
+                    customLogoUrl = "",
+                    sortOrder = 0,
+                    url = "https://stream.example.com/globo.m3u8",
+                    tvgId = "Globo.br",
+                    userAgent = "",
+                    referrer = "",
+                    status = ChannelStatus.ONLINE,
+                    statusReason = "OK",
+                    latencyMs = 120L,
+                    securityLevel = SecurityLevel.SAFE,
+                    securitySummary = "HTTPS",
+                    isFavorite = true,
+                    curationStatus = CurationStatus.ADDED,
+                )
+            )
+
+        val unified =
+            NetflixCatalogEngine.buildCatalog(
+                activeProfile = null,
+                selectedPlaylistKey = NetflixCatalogEngine.KEY_UNIFIED_CATALOG,
+                customPlaylists = listOf(myPlaylist),
+                allPlaylistEntries = customEntries,
+                importedSources = listOf(srcBr, srcMovies),
+                allChannels = channels,
+                allVodItems = listOf(vodMovie),
+                curatedContents = emptyList(),
+                triageStreams = emptyList(),
+                myList = emptyList(),
+                watchHistory = emptyList(),
+            )
+
+        // Only 2 playlists exposed: "Minha Playlist" + single unified "Catálogo Geral"
+        assertEquals(2, unified.availablePlaylists.size)
+        assertTrue(unified.availablePlaylists.any { it.type == WatchPlaylistType.CUSTOM_PLAYLIST && it.name == "Minha Playlist" })
+        assertTrue(unified.availablePlaylists.any { it.type == WatchPlaylistType.UNIFIED_CATALOG && it.key == NetflixCatalogEngine.KEY_UNIFIED_CATALOG })
+
+        // Offline channel excluded, VOD movie + CineBrasil included as MOVIE
+        assertFalse(unified.allItems.any { it.title.contains("Quebrado") })
+        assertTrue(unified.movies.any { it.title.contains("Cidade de Deus") })
+        assertTrue(unified.movies.any { it.title.contains("CineBrasil") && it.category == WatchMediaCategory.MOVIE })
+        assertEquals(4, unified.verifiedFunctionalCount)
+
+        // Normalized subdivisions (semicolon-split & mapped to Portuguese)
+        val cine = unified.movies.first { it.title.contains("CineBrasil") }
+        assertEquals("Filmes", cine.effectiveSubdivision)
+        val cnn = unified.allItems.first { it.title.contains("CNN") }
+        assertEquals("Notícias", cnn.effectiveSubdivision)
+        assertFalse(cnn.isPortuguese)
+
+        // Custom playlist keeps its exact custom subdivision verbatim
+        val personal =
+            NetflixCatalogEngine.buildCatalog(
+                activeProfile = null,
+                selectedPlaylistKey = NetflixCatalogEngine.customPlaylistKey(10L),
+                customPlaylists = listOf(myPlaylist),
+                allPlaylistEntries = customEntries,
+                importedSources = listOf(srcBr, srcMovies),
+                allChannels = channels,
+                allVodItems = listOf(vodMovie),
+                curatedContents = emptyList(),
+                triageStreams = emptyList(),
+                myList = emptyList(),
+                watchHistory = emptyList(),
+            )
+        assertEquals(1, personal.allItems.size)
+        assertEquals("Meus Favoritos", personal.allItems.first().effectiveSubdivision)
     }
 }

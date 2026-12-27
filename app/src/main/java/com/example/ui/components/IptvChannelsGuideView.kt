@@ -77,17 +77,22 @@ fun IptvChannelsGuideView(
     val categoryBuckets =
         remember(channels) {
             channels
-                .groupBy { it.groupTitle.ifBlank { "Geral" } }
+                .groupBy { it.effectiveSubdivision }
                 .entries
                 .sortedByDescending { it.value.size }
                 .map { it.key to it.value.size }
         }
-    var selectedCategory by remember(playlistName, channels.size) { mutableStateOf<String?>(null) }
+    var selectedCategory by remember(playlistName) { mutableStateOf<String?>(null) }
+
+    val activeCategory =
+        remember(selectedCategory, categoryBuckets) {
+            selectedCategory?.takeIf { sel -> categoryBuckets.any { it.first.equals(sel, ignoreCase = true) } }
+        }
 
     val visibleChannels =
-        remember(channels, selectedCategory) {
-            if (selectedCategory == null) channels
-            else channels.filter { it.groupTitle.ifBlank { "Geral" }.equals(selectedCategory, ignoreCase = true) }
+        remember(channels, activeCategory) {
+            if (activeCategory == null) channels
+            else channels.filter { it.effectiveSubdivision.equals(activeCategory, ignoreCase = true) }
         }
 
     BoxWithConstraints(
@@ -139,7 +144,7 @@ fun IptvChannelsGuideView(
                                 CategorySidebarRow(
                                     label = "Todos os canais",
                                     count = channels.size,
-                                    selected = selectedCategory == null,
+                                    selected = activeCategory == null,
                                     onClick = { selectedCategory = null },
                                     tag = "iptv_cat_all",
                                 )
@@ -148,8 +153,8 @@ fun IptvChannelsGuideView(
                                 CategorySidebarRow(
                                     label = cat,
                                     count = count,
-                                    selected = selectedCategory.equals(cat, ignoreCase = true),
-                                    onClick = { selectedCategory = cat },
+                                    selected = activeCategory.equals(cat, ignoreCase = true),
+                                    onClick = { selectedCategory = if (activeCategory.equals(cat, ignoreCase = true)) null else cat },
                                     tag = "iptv_cat_$cat",
                                 )
                             }
@@ -160,7 +165,7 @@ fun IptvChannelsGuideView(
                 // Right Numbered Channel List
                 Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
                     BroadcastGuideHeader(
-                        categoryTitle = selectedCategory ?: "Todos os canais",
+                        categoryTitle = activeCategory ?: "Todos os canais",
                         channelCount = visibleChannels.size,
                         playlistName = playlistName,
                     )
@@ -185,7 +190,7 @@ fun IptvChannelsGuideView(
             // Compact Portrait Phone: Broadcast Header + Horizontal Subdivision/Category Chips + Numbered TV Channel Rows
             Column(modifier = Modifier.fillMaxSize()) {
                 BroadcastGuideHeader(
-                    categoryTitle = selectedCategory ?: "Todos os canais",
+                    categoryTitle = activeCategory ?: "Todos os canais",
                     channelCount = visibleChannels.size,
                     playlistName = playlistName,
                 )
@@ -201,7 +206,7 @@ fun IptvChannelsGuideView(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     FilterChip(
-                        selected = selectedCategory == null,
+                        selected = activeCategory == null,
                         onClick = { selectedCategory = null },
                         label = { Text("Todos (${channels.size})") },
                         colors =
@@ -214,14 +219,14 @@ fun IptvChannelsGuideView(
                         border =
                             FilterChipDefaults.filterChipBorder(
                                 enabled = true,
-                                selected = selectedCategory == null,
+                                selected = activeCategory == null,
                                 borderColor = CinemaBorder,
                                 selectedBorderColor = ElectricCyan,
                             ),
                         modifier = Modifier.tvFocusRing().testTag("iptv_cat_all"),
                     )
                     categoryBuckets.forEach { (cat, count) ->
-                        val isSelected = selectedCategory.equals(cat, ignoreCase = true)
+                        val isSelected = activeCategory.equals(cat, ignoreCase = true)
                         FilterChip(
                             selected = isSelected,
                             onClick = { selectedCategory = if (isSelected) null else cat },
@@ -453,7 +458,7 @@ fun IptvChannelGuideRow(
                         fontWeight = FontWeight.ExtraBold,
                     )
                     Text(
-                        text = "• ${item.groupTitle}",
+                        text = "• ${item.effectiveSubdivision}",
                         color = SilverMuted,
                         style = MaterialTheme.typography.labelSmall,
                         maxLines = 1,
@@ -465,17 +470,45 @@ fun IptvChannelGuideRow(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
+                    if (item.isVerifiedFunctional) {
+                        Surface(
+                            color = StatusOnline.copy(alpha = 0.18f),
+                            shape = RoundedCornerShape(4.dp),
+                        ) {
+                            Text(
+                                text = "ONLINE",
+                                color = StatusOnline,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                            )
+                        }
+                    }
+                    if (item.isPortuguese || item.isSubtitled) {
+                        Surface(
+                            color = ElectricCyan.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(4.dp),
+                        ) {
+                            Text(
+                                text = if (item.isPortuguese && item.isSubtitled) "PT • LEG" else if (item.isPortuguese) "PT" else "LEG",
+                                color = ElectricCyan,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                            )
+                        }
+                    }
                     if (item.qualityBadge.isNotBlank()) {
                         Surface(
-                            color = ElectricCyan.copy(alpha = 0.16f),
+                            color = Color.White.copy(alpha = 0.12f),
                             shape = RoundedCornerShape(4.dp),
                         ) {
                             Text(
                                 text = item.qualityBadge,
-                                color = ElectricCyan,
-                                fontSize = 10.sp,
+                                color = TextPrimary,
+                                fontSize = 9.sp,
                                 fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
                             )
                         }
                     }

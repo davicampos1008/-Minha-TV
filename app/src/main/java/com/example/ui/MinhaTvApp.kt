@@ -127,6 +127,7 @@ fun MinhaTvApp(
     val playlistCounts by viewModel.playlistCounts.collectAsStateWithLifecycle()
     val targetCurationPlaylistId by viewModel.targetCurationPlaylistId.collectAsStateWithLifecycle()
     val targetCurationDivision by viewModel.targetCurationDivision.collectAsStateWithLifecycle()
+    val targetPlaylistAvailableDivisions by viewModel.targetPlaylistAvailableDivisions.collectAsStateWithLifecycle()
     val selectedCustomPlaylistId by viewModel.selectedCustomPlaylistId.collectAsStateWithLifecycle()
     val selectedPlaylistEntries by viewModel.selectedPlaylistEntries.collectAsStateWithLifecycle()
     val batchProgress by viewModel.batchProgress.collectAsStateWithLifecycle()
@@ -331,6 +332,7 @@ fun MinhaTvApp(
                 customPlaylists = customPlaylists,
                 targetPlaylistId = targetCurationPlaylistId,
                 targetDivision = targetCurationDivision,
+                availableDivisionsOverride = targetPlaylistAvailableDivisions,
                 isFullscreen = true,
                 showCloseButton = true,
                 showKeyboardLegend = false,
@@ -548,6 +550,8 @@ fun MinhaTvApp(
                         isTvMirroringActive = tvMirroringState.isMirroringActive,
                         nearbyTvCount = tvMirroringState.devices.size,
                         onOpenTvMirroring = { showTvMirrorDialog = true },
+                        isBatchTesting = batchProgress.isRunning,
+                        onQuickTestFunctional = viewModel::quickTestFunctionalForWatch,
                         modifier = Modifier.weight(1f),
                     )
                 }
@@ -617,6 +621,7 @@ fun MinhaTvApp(
                                     customPlaylists = customPlaylists,
                                     targetPlaylistId = targetCurationPlaylistId,
                                     targetDivision = targetCurationDivision,
+                                    availableDivisionsOverride = targetPlaylistAvailableDivisions,
                                     isFullscreen = false,
                                     showCloseButton = false,
                                     showKeyboardLegend = showWideLegend,
@@ -670,6 +675,7 @@ fun MinhaTvApp(
                                     customPlaylists = customPlaylists,
                                     targetPlaylistId = targetCurationPlaylistId,
                                     targetDivision = targetCurationDivision,
+                                    availableDivisionsOverride = targetPlaylistAvailableDivisions,
                                     isFullscreen = false,
                                     showCloseButton = true,
                                     showKeyboardLegend = false,
@@ -824,6 +830,7 @@ private fun AdminTabContent(
                 onSelectCuration = viewModel::selectCurationFilter,
                 onSelectLanguageFilter = viewModel::selectLanguageFilter,
                 onSetChannelCuration = viewModel::setChannelCuration,
+                onToggleOnlyFunctional = viewModel::toggleOnlyFunctional,
                 onToggleFavorites = viewModel::toggleFavoritesFilter,
                 onToggleHideDangerous = viewModel::toggleHideDangerousFilter,
                 onToggleSortByScore = viewModel::toggleSortByScore,

@@ -110,7 +110,13 @@ object StreamLanguageClassifier {
                 lowerUrl.contains("portugues") ||
                 portugueseChannelKeywords.any { lowerCombined.contains(it) }
 
-        if (!isPt && isPortugueseSourceHint(sourceHint)) {
+        val explicitlyForeign =
+            groupTitle.contains("outras línguas", ignoreCase = true) ||
+                groupTitle.contains("outras linguas", ignoreCase = true) ||
+                Regex("""\.(?:us|uk|es|fr|de|it|jp|kr|ru|cn|ar|mx|co|ca|au|in|tr|nl|pl|se|no)\b""", RegexOption.IGNORE_CASE)
+                    .containsMatchIn(tvgId)
+
+        if (!isPt && !explicitlyForeign && isPortugueseSourceHint(sourceHint)) {
             isPt = true
         }
 

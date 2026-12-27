@@ -126,6 +126,7 @@ fun ChannelsScreen(
     onSelectCuration: (CurationStatus?) -> Unit = {},
     onSelectLanguageFilter: (LanguageFilterOption) -> Unit = {},
     onSetChannelCuration: (Long, CurationStatus) -> Unit = { _, _ -> },
+    onToggleOnlyFunctional: () -> Unit = {},
     onToggleFavorites: () -> Unit,
     onToggleHideDangerous: () -> Unit,
     onToggleSortByScore: () -> Unit,
@@ -389,12 +390,22 @@ fun ChannelsScreen(
                         }
                     }
 
-                    // Filter Chips Row (Saved Source, Groups, Favorites, Technical Status, Score)
+                    // Filter Chips Row (Somente Funcionais, Saved Source, Groups, Favorites, Technical Status, Score)
                     Row(
                         modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
+                        FilterChip(
+                            selected = filterState.onlyFunctional,
+                            onClick = onToggleOnlyFunctional,
+                            label = { Text("Somente funcionais") },
+                            leadingIcon = {
+                                Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(16.dp))
+                            },
+                            modifier = Modifier.tvFocusRing().testTag("channels_only_functional_chip"),
+                        )
+
                         if (sources.isNotEmpty()) {
                             val selectedSource = sources.firstOrNull { it.id == filterState.selectedSourceId }
                             FilterChip(

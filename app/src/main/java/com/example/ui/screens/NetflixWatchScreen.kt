@@ -7,6 +7,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -71,10 +72,10 @@ import com.example.R
 import com.example.data.local.UserProfileEntity
 import com.example.domain.LanguageFilterOption
 import com.example.domain.NetflixCatalogSnapshot
-import com.example.domain.StreamLanguageClassifier
 import com.example.domain.WatchMediaCategory
 import com.example.domain.WatchMediaItem
 import com.example.domain.WatchPlaylistOption
+import com.example.domain.WatchPlaylistType
 import com.example.domain.WatchSection
 import com.example.domain.WatchSeriesGroup
 import com.example.domain.WatchShelf
@@ -111,27 +112,52 @@ fun NetflixWatchScreen(
     isTvMirroringActive: Boolean = false,
     nearbyTvCount: Int = 0,
     onOpenTvMirroring: () -> Unit = {},
+    isBatchTesting: Boolean = false,
+    onQuickTestFunctional: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var showSearchBar by remember { mutableStateOf(false) }
     var showPlaylistDropdown by remember { mutableStateOf(false) }
-    var selectedLanguageFilter by remember { mutableStateOf(LanguageFilterOption.ALL) }
+    var onlyFunctional by remember { mutableStateOf(true) }
+    var selectedLanguageFilter by remember { mutableStateOf(LanguageFilterOption.PT_AND_SUBTITLED) }
+    var userPickedLanguage by remember { mutableStateOf(false) }
+    var selectedSubdivision by remember(catalog.activePlaylist?.key, selectedSection) { mutableStateOf<String?>(null) }
     var detailItem by remember { mutableStateOf<WatchMediaItem?>(null) }
     var detailSeries by remember { mutableStateOf<WatchSeriesGroup?>(null) }
 
+    val enforceStrictFunctional = onlyFunctional && catalog.verifiedFunctionalCount > 0
+
     val displayCatalog =
-        remember(catalog, selectedLanguageFilter) {
-            if (selectedLanguageFilter == LanguageFilterOption.ALL) {
+        remember(catalog, selectedLanguageFilter, enforceStrictFunctional, userPickedLanguage) {
+            fun matchesLanguage(item: WatchMediaItem, filter: LanguageFilterOption): Boolean =
+                when (filter) {
+                    LanguageFilterOption.ALL -> true
+                    LanguageFilterOption.PT_AND_SUBTITLED -> item.isPortuguese || item.isSubtitled
+                    LanguageFilterOption.PORTUGUESE_ONLY -> item.isPortuguese
+                    LanguageFilterOption.SUBTITLED_ONLY -> item.isSubtitled
+                    LanguageFilterOption.OTHER_ONLY -> !item.isPortuguese && !item.isSubtitled
+                }
+
+            val isPersonalCustom = catalog.activePlaylist?.type == WatchPlaylistType.CUSTOM_PLAYLIST
+            val effectiveLangFilter =
+                if (!userPickedLanguage && isPersonalCustom && selectedLanguageFilter == LanguageFilterOption.PT_AND_SUBTITLED) {
+                    val hasAnyPtInCustom =
+                        catalog.allItems.any { item ->
+                            (!enforceStrictFunctional || item.isVerifiedFunctional) && matchesLanguage(item, selectedLanguageFilter)
+                        }
+                    if (hasAnyPtInCustom) selectedLanguageFilter else LanguageFilterOption.ALL
+                } else {
+                    selectedLanguageFilter
+                }
+
+            if (effectiveLangFilter == LanguageFilterOption.ALL && !enforceStrictFunctional) {
                 catalog
             } else {
-                fun matchesItem(item: WatchMediaItem): Boolean =
-                    StreamLanguageClassifier.matches(
-                        name = item.title,
-                        groupTitle = item.groupTitle,
-                        url = item.streamUrl,
-                        sourceHint = catalog.sourceLabel,
-                        filter = selectedLanguageFilter,
-                    )
+                fun matchesItem(item: WatchMediaItem): Boolean {
+                    val funcOk = !enforceStrictFunctional || item.isVerifiedFunctional
+                    val langOk = matchesLanguage(item, effectiveLangFilter)
+                    return funcOk && langOk
+                }
 
                 val filteredAll = catalog.allItems.filter(::matchesItem)
                 val filteredLive = catalog.liveChannels.filter(::matchesItem)
@@ -182,12 +208,35 @@ fun NetflixWatchScreen(
             }
         }
 
+    // Working subdivisions for HOME, MOVIES, and SERIES (LIVE uses IptvChannelsGuideView)
+    val sectionSubdivisions =
+        remember(displayCatalog, selectedSection) {
+            val sourceItems =
+                when (selectedSection) {
+                    WatchSection.HOME -> displayCatalog.allItems
+                    WatchSection.MOVIES -> displayCatalog.movies
+                    WatchSection.SERIES -> displayCatalog.seriesGroups.map { it.representativeItem }
+                    else -> emptyList()
+                }
+            sourceItems
+                .groupBy { it.effectiveSubdivision }
+                .entries
+                .sortedByDescending { it.value.size }
+                .map { it.key to it.value.size }
+        }
+
+    val activeSubdivision =
+        remember(selectedSubdivision, sectionSubdivisions) {
+            selectedSubdivision?.takeIf { sel -> sectionSubdivisions.any { it.first.equals(sel, ignoreCase = true) } }
+        }
+
     val searchResults =
         remember(searchQuery, displayCatalog.allItems) {
             val q = searchQuery.trim().lowercase()
             if (q.isBlank()) emptyList()
             else displayCatalog.allItems.filter {
                 it.title.lowercase().contains(q) ||
+                    it.effectiveSubdivision.lowercase().contains(q) ||
                     it.groupTitle.lowercase().contains(q) ||
                     (it.seriesTitle?.lowercase()?.contains(q) == true)
             }
@@ -533,7 +582,7 @@ fun NetflixWatchScreen(
                         }
                     }
 
-                    // Compact Language Filter Strip (Português / Legendados / Outros)
+                    // Compact Functional + Language Filter Strip (Somente Funcionais + PT/LEG prioritized)
                     if (catalog.allItems.isNotEmpty()) {
                         Row(
                             modifier =
@@ -544,11 +593,86 @@ fun NetflixWatchScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            LanguageFilterOption.entries.forEach { langOpt ->
+                            FilterChip(
+                                selected = onlyFunctional,
+                                onClick = { onlyFunctional = !onlyFunctional },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Filled.Check,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                },
+                                label = {
+                                    Text(
+                                        text =
+                                            if (catalog.verifiedFunctionalCount > 0) "Funcionais (${catalog.verifiedFunctionalCount})"
+                                            else "Somente funcionais",
+                                        fontWeight = if (onlyFunctional) FontWeight.Bold else FontWeight.Medium,
+                                    )
+                                },
+                                colors =
+                                    FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = StatusOnline.copy(alpha = 0.22f),
+                                        selectedLabelColor = StatusOnline,
+                                        selectedLeadingIconColor = StatusOnline,
+                                        containerColor = CinemaSurface,
+                                        labelColor = SilverMuted,
+                                    ),
+                                border =
+                                    FilterChipDefaults.filterChipBorder(
+                                        enabled = true,
+                                        selected = onlyFunctional,
+                                        borderColor = CinemaBorder,
+                                        selectedBorderColor = StatusOnline,
+                                    ),
+                                modifier = Modifier.testTag("watch_only_functional_chip"),
+                            )
+
+                            if (catalog.verifiedFunctionalCount == 0) {
+                                FilterChip(
+                                    selected = isBatchTesting,
+                                    onClick = onQuickTestFunctional,
+                                    label = {
+                                        Text(
+                                            text = if (isBatchTesting) "Testando..." else "Testar agora",
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                    },
+                                    colors =
+                                        FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = NetflixRedMuted,
+                                            selectedLabelColor = Color.White,
+                                            containerColor = CinemaCard,
+                                            labelColor = ElectricCyan,
+                                        ),
+                                    border =
+                                        FilterChipDefaults.filterChipBorder(
+                                            enabled = true,
+                                            selected = isBatchTesting,
+                                            borderColor = ElectricCyan.copy(alpha = 0.5f),
+                                            selectedBorderColor = NetflixRed,
+                                        ),
+                                    modifier = Modifier.testTag("watch_quick_test_chip"),
+                                )
+                            }
+
+                            val orderedLangs =
+                                listOf(
+                                    LanguageFilterOption.PT_AND_SUBTITLED,
+                                    LanguageFilterOption.PORTUGUESE_ONLY,
+                                    LanguageFilterOption.SUBTITLED_ONLY,
+                                    LanguageFilterOption.ALL,
+                                    LanguageFilterOption.OTHER_ONLY,
+                                )
+                            orderedLangs.forEach { langOpt ->
                                 val selected = selectedLanguageFilter == langOpt
                                 FilterChip(
                                     selected = selected,
-                                    onClick = { selectedLanguageFilter = langOpt },
+                                    onClick = {
+                                        selectedLanguageFilter = langOpt
+                                        userPickedLanguage = true
+                                    },
                                     label = {
                                         Text(
                                             text = langOpt.shortLabel,
@@ -604,9 +728,29 @@ fun NetflixWatchScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                     modifier = Modifier.padding(24.dp),
                 ) {
-                    SectionEmptyMessage("Nenhum item em \"${selectedLanguageFilter.label}\" nesta playlist.")
-                    OutlinedButton(onClick = { selectedLanguageFilter = LanguageFilterOption.ALL }) {
-                        Text("Mostrar todos os idiomas", color = ElectricCyan)
+                    SectionEmptyMessage(
+                        if (enforceStrictFunctional) {
+                            "Nenhum item funcional encontrado em \"${selectedLanguageFilter.label}\" nesta playlist."
+                        } else {
+                            "Nenhum item em \"${selectedLanguageFilter.label}\" nesta playlist."
+                        }
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        if (enforceStrictFunctional) {
+                            OutlinedButton(onClick = { onlyFunctional = false }) {
+                                Text("Incluir não testados", color = StatusOnline)
+                            }
+                        }
+                        if (selectedLanguageFilter != LanguageFilterOption.ALL) {
+                            OutlinedButton(
+                                onClick = {
+                                    selectedLanguageFilter = LanguageFilterOption.ALL
+                                    userPickedLanguage = true
+                                }
+                            ) {
+                                Text("Todos os idiomas", color = ElectricCyan)
+                            }
+                        }
                     }
                 }
             }
@@ -630,16 +774,39 @@ fun NetflixWatchScreen(
             LazyColumn(
                 modifier = Modifier.fillMaxWidth().weight(1f).testTag("netflix_watch_feed"),
                 contentPadding = PaddingValues(bottom = 32.dp),
-                verticalArrangement = Arrangement.spacedBy(20.dp),
+                verticalArrangement = Arrangement.spacedBy(18.dp),
             ) {
                 when (selectedSection) {
                     WatchSection.HOME -> {
+                        val homeLive =
+                            if (activeSubdivision == null) displayCatalog.liveChannels
+                            else displayCatalog.liveChannels.filter { it.effectiveSubdivision.equals(activeSubdivision, ignoreCase = true) }
+                        val homeMovies =
+                            if (activeSubdivision == null) displayCatalog.movies
+                            else displayCatalog.movies.filter { it.effectiveSubdivision.equals(activeSubdivision, ignoreCase = true) }
+                        val homeHero =
+                            if (activeSubdivision == null) displayCatalog.heroItem
+                            else homeMovies.firstOrNull()
+                                ?: displayCatalog.allItems.firstOrNull { it.effectiveSubdivision.equals(activeSubdivision, ignoreCase = true) }
+
+                        // Working Subdivisions Filter Strip for Home
+                        if (sectionSubdivisions.size > 1) {
+                            item(key = "home_subdivisions_strip") {
+                                WatchSubdivisionsStrip(
+                                    subdivisions = sectionSubdivisions,
+                                    totalCount = displayCatalog.allItems.size,
+                                    selectedSubdivision = activeSubdivision,
+                                    onSelect = { selectedSubdivision = it },
+                                )
+                            }
+                        }
+
                         // Netflix Cinema Hero Billboard (prefers Movies/Series; fallback to Live)
-                        displayCatalog.heroItem?.let { hero ->
+                        homeHero?.let { hero ->
                             item(key = "hero_billboard") {
                                 NetflixHeroBillboard(
                                     item = hero,
-                                    playlistLabel = displayCatalog.sourceLabel,
+                                    playlistLabel = activeSubdivision ?: displayCatalog.sourceLabel,
                                     onPlay = { onPlayItem(hero) },
                                     onToggleMyList = { onToggleMyList(hero) },
                                     onOpenInfo = { detailItem = hero },
@@ -648,7 +815,7 @@ fun NetflixWatchScreen(
                         }
 
                         // Continue Watching for Active Profile
-                        if (displayCatalog.continueWatching.isNotEmpty()) {
+                        if (activeSubdivision == null && displayCatalog.continueWatching.isNotEmpty()) {
                             item(key = "continue_watching_shelf") {
                                 ContinueWatchingShelf(
                                     profileName = activeProfile?.name ?: "você",
@@ -659,11 +826,30 @@ fun NetflixWatchScreen(
                             }
                         }
 
+                        // Featured Movies shelf right near the top when movies exist
+                        if (homeMovies.isNotEmpty()) {
+                            item(key = "home_featured_movies_shelf") {
+                                NetflixHorizontalShelf(
+                                    shelf =
+                                        WatchShelf(
+                                            id = "home_movies",
+                                            title = if (activeSubdivision != null) "Filmes • $activeSubdivision" else "Filmes em destaque",
+                                            items = homeMovies.take(24),
+                                            isLandscape = false,
+                                        ),
+                                    onPlay = onPlayItem,
+                                    onOpenInfo = { detailItem = it },
+                                    actionLabel = if (activeSubdivision == null) "Ver todos (${homeMovies.size})" else null,
+                                    onActionClick = { onSelectSection(WatchSection.MOVIES) },
+                                )
+                            }
+                        }
+
                         // Live Channels rendered in IPTV Channel App Guide format (distinct from Netflix movie posters)
-                        if (displayCatalog.liveChannels.isNotEmpty()) {
+                        if (homeLive.isNotEmpty()) {
                             item(key = "home_live_tv_guide_strip") {
                                 HomeLiveTvGuideStrip(
-                                    channels = displayCatalog.liveChannels,
+                                    channels = homeLive,
                                     onPlayChannel = onPlayItem,
                                     onToggleMyList = onToggleMyList,
                                     onOpenInfo = { detailItem = it },
@@ -673,7 +859,7 @@ fun NetflixWatchScreen(
                         }
 
                         // My List quick row
-                        if (displayCatalog.myListItems.isNotEmpty()) {
+                        if (activeSubdivision == null && displayCatalog.myListItems.isNotEmpty()) {
                             item(key = "home_my_list_shelf") {
                                 NetflixHorizontalShelf(
                                     shelf = WatchShelf("my_list", "Minha Lista", displayCatalog.myListItems, isLandscape = false),
@@ -684,7 +870,7 @@ fun NetflixWatchScreen(
                         }
 
                         // Top 10 Ranked Row (Netflix style)
-                        if (displayCatalog.topTenItems.size >= 3) {
+                        if (activeSubdivision == null && displayCatalog.topTenItems.size >= 3) {
                             item(key = "top_ten_shelf") {
                                 TopTenShelf(
                                     playlistName = displayCatalog.sourceLabel,
@@ -697,9 +883,15 @@ fun NetflixWatchScreen(
 
                         // Categorized Netflix Cinema Shelves (Movies, Series & Non-Live categories)
                         val cinemaShelves =
-                            displayCatalog.shelves.filter { shelf ->
-                                shelf.id != "live_now" && !shelf.items.all { it.isLive }
-                            }
+                            displayCatalog.shelves
+                                .filter { shelf -> shelf.id != "live_now" && shelf.id != "movies_featured" && !shelf.items.all { it.isLive } }
+                                .mapNotNull { shelf ->
+                                    if (activeSubdivision == null) shelf
+                                    else {
+                                        val matching = shelf.items.filter { it.effectiveSubdivision.equals(activeSubdivision, ignoreCase = true) }
+                                        if (matching.isEmpty()) null else shelf.copy(items = matching)
+                                    }
+                                }
                         items(cinemaShelves, key = { it.id }) { shelf ->
                             NetflixHorizontalShelf(
                                 shelf = shelf,
@@ -728,39 +920,82 @@ fun NetflixWatchScreen(
                                 SectionEmptyMessage("Nenhum filme encontrado em \"${displayCatalog.sourceLabel}\".")
                             }
                         } else {
+                            val visibleMovies =
+                                if (activeSubdivision == null) displayCatalog.movies
+                                else displayCatalog.movies.filter { it.effectiveSubdivision.equals(activeSubdivision, ignoreCase = true) }
+
+                            // Working Subdivisions Strip for Movies
+                            if (sectionSubdivisions.size > 1) {
+                                item(key = "movies_subdivisions_strip") {
+                                    WatchSubdivisionsStrip(
+                                        subdivisions = sectionSubdivisions,
+                                        totalCount = displayCatalog.movies.size,
+                                        selectedSubdivision = activeSubdivision,
+                                        onSelect = { selectedSubdivision = it },
+                                    )
+                                }
+                            }
+
                             // Dedicated Netflix Movie Hero Billboard
                             val featuredMovie =
-                                displayCatalog.movies.maxByOrNull {
+                                visibleMovies.maxByOrNull {
                                     it.score + (if (it.posterUrl.isNotBlank()) 40.0 else 0.0)
-                                } ?: displayCatalog.movies.first()
+                                } ?: visibleMovies.first()
                             item(key = "movies_hero_billboard") {
                                 NetflixHeroBillboard(
                                     item = featuredMovie,
-                                    playlistLabel = "Filmes • ${displayCatalog.sourceLabel}",
+                                    playlistLabel = activeSubdivision?.let { "Filmes • $it" } ?: "Filmes • ${displayCatalog.sourceLabel}",
                                     onPlay = { onPlayItem(featuredMovie) },
                                     onToggleMyList = { onToggleMyList(featuredMovie) },
                                     onOpenInfo = { detailItem = featuredMovie },
                                 )
                             }
 
-                            if (displayCatalog.movies.size >= 3) {
-                                item(key = "movies_top_ten_shelf") {
-                                    TopTenShelf(
-                                        playlistName = "Filmes em ${displayCatalog.sourceLabel}",
-                                        items = displayCatalog.movies.sortedByDescending { it.score }.take(10),
+                            if (activeSubdivision != null) {
+                                // Netflix Cinema Poster Grid for the selected subdivision
+                                item(key = "movies_subdivision_grid_header") {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = "$activeSubdivision (${visibleMovies.size})",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = TextPrimary,
+                                            fontWeight = FontWeight.Bold,
+                                        )
+                                        TextButton(onClick = { selectedSubdivision = null }) {
+                                            Text("Ver todas", color = ElectricCyan, fontWeight = FontWeight.SemiBold)
+                                        }
+                                    }
+                                }
+                                item(key = "movies_subdivision_grid") {
+                                    NetflixPosterGrid(
+                                        items = visibleMovies,
+                                        onSelect = { detailItem = it },
+                                    )
+                                }
+                            } else {
+                                if (visibleMovies.size >= 3) {
+                                    item(key = "movies_top_ten_shelf") {
+                                        TopTenShelf(
+                                            playlistName = "Filmes em ${displayCatalog.sourceLabel}",
+                                            items = visibleMovies.sortedByDescending { it.score }.take(10),
+                                            onPlay = onPlayItem,
+                                            onOpenInfo = { detailItem = it },
+                                        )
+                                    }
+                                }
+
+                                // Netflix 2:3 Poster Rows by Genre / Subdivision
+                                items(displayCatalog.movieShelves, key = { it.id }) { shelf ->
+                                    NetflixHorizontalShelf(
+                                        shelf = shelf.copy(isLandscape = false),
                                         onPlay = onPlayItem,
                                         onOpenInfo = { detailItem = it },
                                     )
                                 }
-                            }
-
-                            // Netflix 2:3 Poster Rows by Genre / Subdivision
-                            items(displayCatalog.movieShelves, key = { it.id }) { shelf ->
-                                NetflixHorizontalShelf(
-                                    shelf = shelf.copy(isLandscape = false),
-                                    onPlay = onPlayItem,
-                                    onOpenInfo = { detailItem = it },
-                                )
                             }
                         }
                     }
@@ -771,17 +1006,32 @@ fun NetflixWatchScreen(
                                 SectionEmptyMessage("Nenhuma série encontrada em \"${displayCatalog.sourceLabel}\".")
                             }
                         } else {
-                            val featuredSeries = displayCatalog.seriesGroups.first()
+                            val visibleSeries =
+                                if (activeSubdivision == null) displayCatalog.seriesGroups
+                                else displayCatalog.seriesGroups.filter {
+                                    it.representativeItem.effectiveSubdivision.equals(activeSubdivision, ignoreCase = true)
+                                }
+                            if (sectionSubdivisions.size > 1) {
+                                item(key = "series_subdivisions_strip") {
+                                    WatchSubdivisionsStrip(
+                                        subdivisions = sectionSubdivisions,
+                                        totalCount = displayCatalog.seriesGroups.size,
+                                        selectedSubdivision = activeSubdivision,
+                                        onSelect = { selectedSubdivision = it },
+                                    )
+                                }
+                            }
+                            val featuredSeries = visibleSeries.firstOrNull() ?: displayCatalog.seriesGroups.first()
                             item(key = "series_hero_billboard") {
                                 NetflixHeroBillboard(
                                     item = featuredSeries.representativeItem,
-                                    playlistLabel = "Séries • ${displayCatalog.sourceLabel}",
+                                    playlistLabel = activeSubdivision?.let { "Séries • $it" } ?: "Séries • ${displayCatalog.sourceLabel}",
                                     onPlay = { onPlayItem(featuredSeries.representativeItem) },
                                     onToggleMyList = { onToggleMyList(featuredSeries.representativeItem) },
                                     onOpenInfo = { detailSeries = featuredSeries },
                                 )
                             }
-                            items(displayCatalog.seriesGroups, key = { it.seriesKey }) { series ->
+                            items(visibleSeries, key = { it.seriesKey }) { series ->
                                 SeriesRowCard(
                                     series = series,
                                     onClick = { detailSeries = series },
@@ -926,8 +1176,9 @@ private fun NetflixHeroBillboard(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
                 verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
             ) {
                 Surface(
                     color = NetflixRed,
@@ -940,6 +1191,34 @@ private fun NetflixHeroBillboard(
                         fontWeight = FontWeight.ExtraBold,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                     )
+                }
+                if (item.isVerifiedFunctional) {
+                    Surface(
+                        color = StatusOnline.copy(alpha = 0.22f),
+                        shape = RoundedCornerShape(4.dp),
+                    ) {
+                        Text(
+                            text = "ONLINE",
+                            color = StatusOnline,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                        )
+                    }
+                }
+                if (item.isPortuguese || item.isSubtitled) {
+                    Surface(
+                        color = ElectricCyan.copy(alpha = 0.2f),
+                        shape = RoundedCornerShape(4.dp),
+                    ) {
+                        Text(
+                            text = if (item.isPortuguese && item.isSubtitled) "PT • LEG" else if (item.isPortuguese) "PT" else "LEG",
+                            color = ElectricCyan,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                        )
+                    }
                 }
                 if (item.qualityBadge.isNotBlank()) {
                     Surface(
@@ -956,7 +1235,7 @@ private fun NetflixHeroBillboard(
                     }
                 }
                 Text(
-                    text = "${item.groupTitle} • $playlistLabel",
+                    text = "${item.effectiveSubdivision} • $playlistLabel",
                     color = SilverMuted,
                     style = MaterialTheme.typography.labelMedium,
                     maxLines = 1,
@@ -1175,10 +1454,122 @@ private fun TopTenShelf(
 }
 
 @Composable
+private fun WatchSubdivisionsStrip(
+    subdivisions: List<Pair<String, Int>>,
+    totalCount: Int,
+    selectedSubdivision: String?,
+    onSelect: (String?) -> Unit,
+) {
+    Row(
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp)
+                .testTag("watch_subdivision_strip"),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        FilterChip(
+            selected = selectedSubdivision == null,
+            onClick = { onSelect(null) },
+            label = {
+                Text(
+                    text = "Todas ($totalCount)",
+                    fontWeight = if (selectedSubdivision == null) FontWeight.Bold else FontWeight.Medium,
+                )
+            },
+            colors =
+                FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = Color.White,
+                    selectedLabelColor = Color.Black,
+                    containerColor = CinemaCard,
+                    labelColor = SilverMuted,
+                ),
+            border =
+                FilterChipDefaults.filterChipBorder(
+                    enabled = true,
+                    selected = selectedSubdivision == null,
+                    borderColor = CinemaBorder,
+                    selectedBorderColor = Color.White,
+                ),
+            modifier = Modifier.testTag("watch_sub_all"),
+        )
+        subdivisions.forEach { (name, count) ->
+            val selected = selectedSubdivision.equals(name, ignoreCase = true)
+            FilterChip(
+                selected = selected,
+                onClick = { onSelect(if (selected) null else name) },
+                label = {
+                    Text(
+                        text = "$name ($count)",
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                    )
+                },
+                colors =
+                    FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = Color.White,
+                        selectedLabelColor = Color.Black,
+                        containerColor = CinemaCard,
+                        labelColor = SilverMuted,
+                    ),
+                border =
+                    FilterChipDefaults.filterChipBorder(
+                        enabled = true,
+                        selected = selected,
+                        borderColor = CinemaBorder,
+                        selectedBorderColor = Color.White,
+                    ),
+                modifier = Modifier.testTag("watch_sub_$name"),
+            )
+        }
+    }
+}
+
+@Composable
+private fun NetflixPosterGrid(
+    items: List<WatchMediaItem>,
+    onSelect: (WatchMediaItem) -> Unit,
+) {
+    BoxWithConstraints(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).testTag("netflix_movies_poster_grid"),
+    ) {
+        val columns =
+            when {
+                maxWidth >= 900.dp -> 6
+                maxWidth >= 600.dp -> 4
+                else -> 3
+            }
+        val rows = remember(items, columns) { items.chunked(columns) }
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            rows.forEach { rowItems ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    rowItems.forEach { item ->
+                        PosterPortraitCard(
+                            item = item,
+                            onClick = { onSelect(item) },
+                            modifier = Modifier.weight(1f).aspectRatio(2f / 3f),
+                        )
+                    }
+                    repeat(columns - rowItems.size) {
+                        Spacer(Modifier.weight(1f))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun NetflixHorizontalShelf(
     shelf: WatchShelf,
     onPlay: (WatchMediaItem) -> Unit,
     onOpenInfo: (WatchMediaItem) -> Unit,
+    actionLabel: String? = null,
+    onActionClick: (() -> Unit)? = null,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(
@@ -1195,11 +1586,17 @@ private fun NetflixHorizontalShelf(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            Text(
-                text = "${shelf.items.size}",
-                style = MaterialTheme.typography.labelSmall,
-                color = SilverMuted,
-            )
+            if (actionLabel != null && onActionClick != null) {
+                TextButton(onClick = onActionClick) {
+                    Text(actionLabel, color = ElectricCyan, fontWeight = FontWeight.Bold)
+                }
+            } else {
+                Text(
+                    text = "${shelf.items.size}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = SilverMuted,
+                )
+            }
         }
         LazyRow(
             contentPadding = PaddingValues(horizontal = 16.dp),
@@ -1301,15 +1698,14 @@ private fun LiveLandscapeCard(
 private fun PosterPortraitCard(
     item: WatchMediaItem,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier.width(126.dp).height(188.dp),
 ) {
     Surface(
         color = CinemaCard,
         shape = RoundedCornerShape(10.dp),
-        border = BorderStroke(1.dp, CinemaBorder),
+        border = BorderStroke(1.dp, if (item.isVerifiedFunctional) StatusOnline.copy(alpha = 0.35f) else CinemaBorder),
         modifier =
-            Modifier
-                .width(122.dp)
-                .height(180.dp)
+            modifier
                 .clickable(onClick = onClick)
                 .testTag("watch_poster_card_${item.itemKey}"),
     ) {
@@ -1323,16 +1719,42 @@ private fun PosterPortraitCard(
                             Brush.verticalGradient(
                                 colorStops =
                                     arrayOf(
-                                        0.0f to Color.Transparent,
-                                        0.55f to Color.Transparent,
-                                        1.0f to Color.Black.copy(alpha = 0.9f),
+                                        0.0f to Color.Black.copy(alpha = 0.25f),
+                                        0.48f to Color.Transparent,
+                                        1.0f to Color.Black.copy(alpha = 0.94f),
                                     )
                             )
                         ),
             )
+            // Top-left language & online indicator
+            Row(
+                modifier = Modifier.align(Alignment.TopStart).padding(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (item.isVerifiedFunctional) {
+                    Box(
+                        modifier = Modifier.size(7.dp).clip(CircleShape).background(StatusOnline),
+                    )
+                }
+                if (item.isPortuguese || item.isSubtitled) {
+                    Surface(
+                        color = Color.Black.copy(alpha = 0.72f),
+                        shape = RoundedCornerShape(4.dp),
+                    ) {
+                        Text(
+                            text = if (item.isPortuguese) "PT" else "LEG",
+                            color = ElectricCyan,
+                            fontSize = 8.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
+                        )
+                    }
+                }
+            }
             if (item.qualityBadge.isNotBlank()) {
                 Surface(
-                    color = Color.Black.copy(alpha = 0.72f),
+                    color = Color.Black.copy(alpha = 0.76f),
                     shape = RoundedCornerShape(4.dp),
                     modifier = Modifier.align(Alignment.TopEnd).padding(6.dp),
                 ) {
@@ -1347,6 +1769,7 @@ private fun PosterPortraitCard(
             }
             Column(
                 modifier = Modifier.align(Alignment.BottomStart).padding(8.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 Text(
                     text = item.title,
@@ -1356,11 +1779,21 @@ private fun PosterPortraitCard(
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (item.year != null) {
+                val subtitleLine =
+                    buildString {
+                        if (item.year != null) append(item.year)
+                        if (item.effectiveSubdivision.isNotBlank()) {
+                            if (isNotEmpty()) append(" • ")
+                            append(item.effectiveSubdivision)
+                        }
+                    }
+                if (subtitleLine.isNotBlank()) {
                     Text(
-                        text = item.year.toString(),
+                        text = subtitleLine,
                         color = SilverMuted,
-                        fontSize = 10.sp,
+                        fontSize = 9.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
@@ -1383,14 +1816,26 @@ private fun PosterArtwork(
     } else {
         val gradient =
             when (item.category) {
-                WatchMediaCategory.LIVE -> listOf(Color(0xFF281018), Color(0xFF141828))
-                WatchMediaCategory.MOVIE -> listOf(Color(0xFF350B10), Color(0xFF13131A))
-                WatchMediaCategory.SERIES -> listOf(Color(0xFF141F35), Color(0xFF12121A))
+                WatchMediaCategory.LIVE -> listOf(Color(0xFF2B111C), Color(0xFF141B2D), Color(0xFF0E0F16))
+                WatchMediaCategory.MOVIE -> listOf(Color(0xFF450E16), Color(0xFF1A121C), Color(0xFF0E0E14))
+                WatchMediaCategory.SERIES -> listOf(Color(0xFF12233E), Color(0xFF161624), Color(0xFF0D0E14))
             }
         Box(
             modifier = modifier.background(Brush.linearGradient(gradient)),
-            contentAlignment = Alignment.Center,
         ) {
+            // Subtle top cinema accent bar
+            Box(
+                modifier =
+                    Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .background(
+                            if (item.category == WatchMediaCategory.MOVIE) NetflixRed
+                            else if (item.category == WatchMediaCategory.SERIES) ElectricCyan
+                            else NetflixRed.copy(alpha = 0.65f)
+                        ),
+            )
             Icon(
                 imageVector =
                     when (item.category) {
@@ -1399,8 +1844,8 @@ private fun PosterArtwork(
                         WatchMediaCategory.SERIES -> AppIcons.VideoLibrary
                     },
                 contentDescription = null,
-                tint = Color.White.copy(alpha = 0.25f),
-                modifier = Modifier.size(36.dp),
+                tint = Color.White.copy(alpha = 0.22f),
+                modifier = Modifier.align(Alignment.Center).size(38.dp),
             )
         }
     }

@@ -73,6 +73,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
@@ -136,6 +137,7 @@ data class ChannelsFilterState(
     val selectedStatus: ChannelStatus? = null,
     val selectedCuration: CurationStatus? = null,
     val languageFilter: LanguageFilterOption = LanguageFilterOption.ALL,
+    val onlyFunctional: Boolean = false,
     val onlyFavorites: Boolean = false,
     val hideDangerous: Boolean = false,
     val sortByScore: Boolean = false,
@@ -458,6 +460,21 @@ class MinhaTvViewModel(
             }
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val targetPlaylistAvailableDivisions: StateFlow<List<String>> =
+        combine(customPlaylists, _targetCurationPlaylistId, repository.allPlaylistEntries) { lists, targetId, entries ->
+            val targetPl = lists.firstOrNull { it.id == targetId } ?: lists.firstOrNull()
+            val defined = targetPl?.divisionsList().orEmpty()
+            val fromEntries =
+                if (targetPl == null) emptyList()
+                else entries
+                    .filter { it.playlistId == targetPl.id }
+                    .map { it.customGroup.trim() }
+                    .filter { it.isNotBlank() && !it.equals("Sem grupo", ignoreCase = true) }
+            (defined + fromEntries).distinctBy { it.lowercase() }
+        }
+            .flowOn(Dispatchers.Default)
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     val profiles: StateFlow<List<com.example.data.local.UserProfileEntity>> =
         profileRepository.profiles.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
@@ -546,6 +563,10 @@ class MinhaTvViewModel(
                                 url = ch.url,
                                 filter = filter.languageFilter,
                             )
+                    val matchesFunctional =
+                        !filter.onlyFunctional ||
+                            ch.status == ChannelStatus.ONLINE ||
+                            ch.curationStatus == CurationStatus.ADDED
                     val matchesFav = !filter.onlyFavorites || ch.isFavorite
                     val matchesSafe = !filter.hideDangerous || ch.securityLevel != SecurityLevel.DANGEROUS
                     val matchesQuery =
@@ -553,7 +574,7 @@ class MinhaTvViewModel(
                             ch.name.contains(q, ignoreCase = true) ||
                             ch.groupTitle.contains(q, ignoreCase = true) ||
                             ch.tvgId.contains(q, ignoreCase = true)
-                    matchesSource && matchesGroup && matchesStatus && matchesCuration && matchesLanguage && matchesFav && matchesSafe && matchesQuery
+                    matchesSource && matchesGroup && matchesStatus && matchesCuration && matchesLanguage && matchesFunctional && matchesFav && matchesSafe && matchesQuery
                 }
             if (filter.sortByScore) {
                 filtered.sortedWith(
@@ -668,12 +689,39 @@ class MinhaTvViewModel(
             curationJobManager.initializeOnBoot()
             appUpdateManager.cleanupStaleApks()
             if (Build.FINGERPRINT != "robolectric") {
-                if (seededCatalog > 0) {
-                    // Populate core Portuguese lists on first boot so PT channels are ready immediately
+                val bootPrefs = getApplication<Application>().getSharedPreferences("minhatv_boot_prefs", android.content.Context.MODE_PRIVATE)
+                val corePtMoviesSynced = bootPrefs.getBoolean("core_pt_movies_synced_v2", false)
+                if (seededCatalog > 0 || !corePtMoviesSynced) {
+                    // Populate core Portuguese TV + Movies + Series + Categories lists so Watch Mode has PT channels & films ready
                     repository.loadCategorizedSectionSources(
                         section = PlaylistLanguageSection.PORTUGUESE,
                         onlyFirstBootCore = true,
                     )
+                    bootPrefs.edit().putBoolean("core_pt_movies_synced_v2", true).apply()
+                }
+                // If no channels have been verified ONLINE yet, run a fast background functional probe on PT/subtitled channels
+                runCatching {
+                    val snapshot = repository.allChannels.first()
+                    val alreadyVerified = snapshot.any { it.status == ChannelStatus.ONLINE || it.curationStatus == CurationStatus.ADDED }
+                    if (!alreadyVerified && snapshot.isNotEmpty() && !batchTester.progress.value.isRunning) {
+                        val ptUnchecked =
+                            snapshot
+                                .filter { it.status == ChannelStatus.UNCHECKED && it.curationStatus != CurationStatus.NOT_WORKING }
+                                .filter { ch ->
+                                    StreamLanguageClassifier.matches(
+                                        name = ch.name,
+                                        groupTitle = ch.groupTitle,
+                                        tvgId = ch.tvgId,
+                                        rawExtinf = ch.rawExtinf,
+                                        url = ch.url,
+                                        filter = LanguageFilterOption.PT_AND_SUBTITLED,
+                                    )
+                                }
+                                .take(140)
+                        if (ptUnchecked.isNotEmpty()) {
+                            batchTester.start(ptUnchecked, concurrency = 16, timeoutSeconds = 5)
+                        }
+                    }
                 }
                 checkForAppUpdates(manual = false)
             }
@@ -684,14 +732,6 @@ class MinhaTvViewModel(
                     if (_targetCurationPlaylistId.value == null || lists.none { it.id == _targetCurationPlaylistId.value }) {
                         _targetCurationPlaylistId.value = lists.first().id
                         _targetCurationDivision.value = null
-                    } else {
-                        val activePl = lists.firstOrNull { it.id == _targetCurationPlaylistId.value }
-                        val currentDiv = _targetCurationDivision.value
-                        if (currentDiv != null && activePl != null &&
-                            activePl.divisionsList().none { it.equals(currentDiv, ignoreCase = true) }
-                        ) {
-                            _targetCurationDivision.value = null
-                        }
                     }
                     if (_selectedCustomPlaylistId.value == null || lists.none { it.id == _selectedCustomPlaylistId.value }) {
                         _selectedCustomPlaylistId.value = lists.first().id
@@ -1015,6 +1055,49 @@ class MinhaTvViewModel(
         _filterState.update { it.copy(languageFilter = languageFilter) }
     }
 
+    fun toggleOnlyFunctional() {
+        _filterState.update { it.copy(onlyFunctional = !it.onlyFunctional) }
+    }
+
+    fun quickTestFunctionalForWatch() {
+        if (batchTester.progress.value.isRunning) {
+            emitToast("Teste de canais já está em andamento (${batchTester.progress.value.completed}/${batchTester.progress.value.total}).")
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val all = repository.allChannels.first()
+            val candidates =
+                all
+                    .filter { it.curationStatus != CurationStatus.NOT_WORKING && it.status != ChannelStatus.OFFLINE }
+                    .let { nonBroken ->
+                        val ptFirst =
+                            nonBroken.filter { ch ->
+                                StreamLanguageClassifier.matches(
+                                    name = ch.name,
+                                    groupTitle = ch.groupTitle,
+                                    tvgId = ch.tvgId,
+                                    rawExtinf = ch.rawExtinf,
+                                    url = ch.url,
+                                    filter = LanguageFilterOption.PT_AND_SUBTITLED,
+                                )
+                            }
+                        val uncheckedPt = ptFirst.filter { it.status == ChannelStatus.UNCHECKED }
+                        when {
+                            uncheckedPt.isNotEmpty() -> uncheckedPt
+                            ptFirst.isNotEmpty() -> ptFirst
+                            else -> nonBroken
+                        }
+                    }
+                    .take(250)
+            if (candidates.isEmpty()) {
+                emitToast("Nenhum canal disponível para testar. Importe uma lista primeiro.")
+            } else {
+                batchTester.start(candidates, concurrency = 16, timeoutSeconds = 5)
+                emitToast("Testando ${candidates.size} canais PT/LEG para filtrar somente os funcionais...")
+            }
+        }
+    }
+
     fun toggleFavoritesFilter() {
         _filterState.update { it.copy(onlyFavorites = !it.onlyFavorites) }
     }
@@ -1082,11 +1165,14 @@ class MinhaTvViewModel(
     }
 
     fun selectTargetCurationPlaylist(playlistId: Long) {
+        val changed = _targetCurationPlaylistId.value != playlistId
         _targetCurationPlaylistId.value = playlistId
-        val target = customPlaylists.value.firstOrNull { it.id == playlistId }
-        val currentDiv = _targetCurationDivision.value
-        if (currentDiv != null && target != null && target.divisionsList().none { it.equals(currentDiv, ignoreCase = true) }) {
-            _targetCurationDivision.value = null
+        if (changed) {
+            val target = customPlaylists.value.firstOrNull { it.id == playlistId }
+            val currentDiv = _targetCurationDivision.value
+            if (currentDiv != null && target != null && target.divisionsList().none { it.equals(currentDiv, ignoreCase = true) }) {
+                _targetCurationDivision.value = null
+            }
         }
     }
 

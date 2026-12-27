@@ -149,17 +149,19 @@ fun PlaylistsScreen(
     val categories =
         remember(entries, selectedPlaylist?.divisionsRaw) {
             val defined = selectedPlaylist?.divisionsList().orEmpty()
-            val fromEntries = entries.map { it.customGroup.ifBlank { "Sem grupo" } }
-            (defined + fromEntries).distinctBy { it.lowercase() }
+            val fromEntries = entries.map { it.customGroup.trim().ifBlank { "Sem grupo" } }
+            (defined + fromEntries).distinctBy { it.trim().lowercase() }
         }
     val categoryCounts =
         remember(entries) {
-            entries.groupingBy { it.customGroup.ifBlank { "Sem grupo" } }.eachCount()
+            entries.groupingBy { it.customGroup.trim().ifBlank { "Sem grupo" }.lowercase() }.eachCount()
         }
     val filteredEntries =
         remember(entries, selectedCategory, selectedEntryFilter) {
             entries.filter { e ->
-                val matchesCat = selectedCategory == null || e.customGroup.ifBlank { "Sem grupo" }.equals(selectedCategory, ignoreCase = true)
+                val matchesCat =
+                    selectedCategory == null ||
+                        e.customGroup.trim().ifBlank { "Sem grupo" }.equals(selectedCategory!!.trim(), ignoreCase = true)
                 val matchesCuration = selectedEntryFilter == null || e.curationStatus == selectedEntryFilter
                 matchesCat && matchesCuration
             }
@@ -717,13 +719,16 @@ fun PlaylistsScreen(
                                     selected = selectedCategory == null,
                                     onClick = { selectedCategory = null },
                                     label = { Text("Todas (${entries.size})") },
+                                    modifier = Modifier.testTag("playlist_division_chip_all"),
                                 )
                                 categories.forEach { cat ->
-                                    val count = categoryCounts[cat] ?: 0
+                                    val count = categoryCounts[cat.trim().lowercase()] ?: 0
+                                    val isSelected = selectedCategory.equals(cat, ignoreCase = true)
                                     FilterChip(
-                                        selected = selectedCategory.equals(cat, ignoreCase = true),
-                                        onClick = { selectedCategory = cat },
+                                        selected = isSelected,
+                                        onClick = { selectedCategory = if (isSelected) null else cat },
                                         label = { Text("$cat ($count)") },
+                                        modifier = Modifier.testTag("playlist_division_chip_$cat"),
                                     )
                                 }
                             }

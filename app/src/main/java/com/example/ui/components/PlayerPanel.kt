@@ -118,6 +118,7 @@ fun PlayerPanel(
     onCopyFeedback: (String) -> Unit,
     modifier: Modifier = Modifier,
     targetDivision: String? = null,
+    availableDivisionsOverride: List<String> = emptyList(),
     onSelectTargetDivision: (String?) -> Unit = {},
     onCreateDivisionForTargetPlaylist: (String) -> Unit = {},
     compactMode: Boolean = false,
@@ -154,8 +155,12 @@ fun PlayerPanel(
             customPlaylists.firstOrNull { it.id == targetPlaylistId } ?: customPlaylists.firstOrNull()
         }
     val playlistDivisions =
-        remember(selectedPlaylist) {
-            selectedPlaylist?.divisionsList().orEmpty()
+        remember(selectedPlaylist, availableDivisionsOverride, targetDivision) {
+            buildList {
+                addAll(selectedPlaylist?.divisionsList().orEmpty())
+                addAll(availableDivisionsOverride)
+                targetDivision?.trim()?.takeIf { it.isNotBlank() }?.let { add(it) }
+            }.distinctBy { it.trim().lowercase() }
         }
 
     if (showCreateDivisionDialog) {
