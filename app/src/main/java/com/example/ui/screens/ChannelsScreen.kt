@@ -79,7 +79,9 @@ import com.example.data.model.ChannelStatus
 import com.example.data.model.CurationStatus
 import com.example.data.model.ExportChannel
 import com.example.domain.BatchTestProgress
+import com.example.domain.LanguageFilterOption
 import com.example.domain.M3uParser
+import com.example.domain.StreamLanguageClassifier
 import com.example.ui.components.AddToPlaylistDialog
 import com.example.ui.components.ChannelLogo
 import com.example.ui.components.ClipboardHelper
@@ -90,6 +92,7 @@ import com.example.ui.components.StatusPill
 import com.example.ui.components.tvFocusRing
 import com.example.ui.state.ChannelsFilterState
 import com.example.ui.state.CurationCounts
+import com.example.ui.state.LanguageCounts
 import com.example.ui.theme.CardElevated
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.ObsidianBg
@@ -109,6 +112,7 @@ fun ChannelsScreen(
     totalChannelCount: Int,
     sources: List<PlaylistSourceEntity> = emptyList(),
     curationCounts: CurationCounts = CurationCounts(),
+    languageCounts: LanguageCounts = LanguageCounts(),
     groups: List<String>,
     filterState: ChannelsFilterState,
     activeChannelId: Long?,
@@ -120,6 +124,7 @@ fun ChannelsScreen(
     onSelectGroup: (String?) -> Unit,
     onSelectStatus: (ChannelStatus?) -> Unit,
     onSelectCuration: (CurationStatus?) -> Unit = {},
+    onSelectLanguageFilter: (LanguageFilterOption) -> Unit = {},
     onSetChannelCuration: (Long, CurationStatus) -> Unit = { _, _ -> },
     onToggleFavorites: () -> Unit,
     onToggleHideDangerous: () -> Unit,
@@ -352,6 +357,36 @@ fun ChannelsScreen(
                             },
                             modifier = Modifier.tvFocusRing().testTag("curation_filter_not_working"),
                         )
+                    }
+
+                    // Language Filter Strip (Português, Legendados, PT + LEG, Outros)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        LanguageFilterOption.entries.forEach { langOpt ->
+                            val count =
+                                when (langOpt) {
+                                    LanguageFilterOption.ALL -> languageCounts.all
+                                    LanguageFilterOption.PT_AND_SUBTITLED -> languageCounts.ptAndSubtitled
+                                    LanguageFilterOption.PORTUGUESE_ONLY -> languageCounts.portuguese
+                                    LanguageFilterOption.SUBTITLED_ONLY -> languageCounts.subtitled
+                                    LanguageFilterOption.OTHER_ONLY -> languageCounts.other
+                                }
+                            FilterChip(
+                                selected = filterState.languageFilter == langOpt,
+                                onClick = { onSelectLanguageFilter(langOpt) },
+                                label = { Text("${langOpt.shortLabel} ($count)") },
+                                leadingIcon =
+                                    if (langOpt == LanguageFilterOption.SUBTITLED_ONLY || langOpt == LanguageFilterOption.PT_AND_SUBTITLED) {
+                                        { Icon(AppIcons.Subtitles, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                                    } else {
+                                        null
+                                    },
+                                modifier = Modifier.tvFocusRing().testTag("channel_lang_filter_${langOpt.name.lowercase()}"),
+                            )
+                        }
                     }
 
                     // Filter Chips Row (Saved Source, Groups, Favorites, Technical Status, Score)
@@ -682,6 +717,37 @@ private fun ChannelListRow(
                 ) {
                     CurationBadge(curationStatus = channel.curationStatus)
                     StatusPill(status = channel.status, latencyMs = channel.latencyMs)
+                    val langInfo =
+                        remember(channel.id, channel.name, channel.groupTitle, channel.tvgId, channel.rawExtinf, channel.url) {
+                            StreamLanguageClassifier.classify(
+                                name = channel.name,
+                                groupTitle = channel.groupTitle,
+                                tvgId = channel.tvgId,
+                                rawExtinf = channel.rawExtinf,
+                                url = channel.url,
+                            )
+                        }
+                    if (langInfo.isPortuguese || langInfo.isSubtitled) {
+                        val langBadgeText =
+                            when {
+                                langInfo.isPortuguese && langInfo.isSubtitled -> "PT + LEG"
+                                langInfo.isPortuguese -> "PT"
+                                else -> "LEG"
+                            }
+                        val langBadgeColor = if (langInfo.isPortuguese) StatusOnline else ElectricCyan
+                        Surface(
+                            color = langBadgeColor.copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(999.dp),
+                        ) {
+                            Text(
+                                text = langBadgeText,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = langBadgeColor,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                            )
+                        }
+                    }
                     val resBadge = remember(channel.resolution) {
                         com.example.domain.M3uDoctorAnalyzer.formatResolutionBadge(channel.resolution)
                     }

@@ -41,6 +41,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -48,6 +49,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.example.domain.LocalServerStatus
 import com.example.domain.NearbyTvDevice
 import com.example.domain.TvDiscoveryProtocol
 import com.example.domain.TvMirroringUiState
@@ -68,14 +70,21 @@ import com.example.ui.theme.TextPrimary
 fun TvMirroringDialog(
     state: TvMirroringUiState,
     activeStreamTitle: String?,
+    localServerStatus: LocalServerStatus = LocalServerStatus(),
     onStartScan: () -> Unit,
     onStopScan: () -> Unit,
     onMirrorToDevice: (NearbyTvDevice) -> Unit,
     onCastDlnaToDevice: (NearbyTvDevice) -> Unit,
     onOpenSystemCastSettings: () -> Unit,
+    onOpenConnectionSettings: () -> Unit = {},
+    onOpenWifiSettings: () -> Unit = {},
+    onOpenLocationSettings: () -> Unit = {},
+    onToggleTvWebReceiver: (Boolean) -> Unit = {},
+    onCopyFeedback: (String) -> Unit = {},
     onDisconnect: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val context = LocalContext.current
     LaunchedEffect(Unit) {
         onStartScan()
     }
@@ -148,6 +157,15 @@ fun TvMirroringDialog(
                     }
                 }
 
+                Column(
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .weight(1f, fill = false)
+                            .verticalScroll(rememberScrollState())
+                            .testTag("tv_mirroring_scroll_body"),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
                 // Active Mirroring Banner
                 if (state.isMirroringActive) {
                     val activeName =
@@ -192,25 +210,60 @@ fun TvMirroringDialog(
                     }
                 }
 
-                // Wi-Fi warning if disconnected
-                if (!state.isWifiConnected) {
+                // Prerequisites diagnostic card (Fixes disabled "Display sem fios" toggle on Xiaomi/HyperOS/Android!)
+                if (!state.isWifiEnabled || !state.isWifiConnected || !state.isLocationEnabled) {
                     Surface(
                         color = StatusUnverifiable.copy(alpha = 0.14f),
-                        shape = RoundedCornerShape(10.dp),
+                        shape = RoundedCornerShape(12.dp),
                         border = BorderStroke(1.dp, StatusUnverifiable.copy(alpha = 0.5f)),
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().testTag("tv_mirror_prereq_banner"),
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        Column(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Icon(AppIcons.WifiOff, contentDescription = null, tint = StatusUnverifiable, modifier = Modifier.size(18.dp))
-                            Text(
-                                text = "Wi-Fi desconectado. Para identificar TVs na rede local, conecte o celular ao mesmo Wi-Fi da TV.",
-                                color = TextPrimary,
-                                style = MaterialTheme.typography.labelSmall,
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(AppIcons.WifiOff, contentDescription = null, tint = StatusUnverifiable, modifier = Modifier.size(18.dp))
+                                Text(
+                                    text =
+                                        when {
+                                            !state.isWifiEnabled && !state.isLocationEnabled ->
+                                                "Wi-Fi e Localização (GPS) desligados. O Android/Xiaomi bloqueia o botão \"Display sem fios\" até ambos estarem ligados."
+                                            !state.isLocationEnabled ->
+                                                "Localização (GPS) desligada. Ative o GPS para desbloquear o botão \"Display sem fios\" no Android/Xiaomi."
+                                            !state.isWifiEnabled ->
+                                                "Wi-Fi desligado. Ligue o Wi-Fi para espelhar e encontrar TVs próximas."
+                                            else ->
+                                                "Conecte-se ao mesmo Wi-Fi da TV para identificar Smart TVs e transmitir."
+                                        },
+                                    color = TextPrimary,
+                                    style = MaterialTheme.typography.labelSmall,
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                if (!state.isWifiEnabled || !state.isWifiConnected) {
+                                    OutlinedButton(
+                                        onClick = onOpenWifiSettings,
+                                        modifier = Modifier.weight(1f).height(48.dp).testTag("tv_mirror_open_wifi_button"),
+                                    ) {
+                                        Text("Ativar Wi-Fi", color = ElectricCyan, maxLines = 1)
+                                    }
+                                }
+                                if (!state.isLocationEnabled) {
+                                    OutlinedButton(
+                                        onClick = onOpenLocationSettings,
+                                        modifier = Modifier.weight(1f).height(48.dp).testTag("tv_mirror_open_location_button"),
+                                    ) {
+                                        Text("Ativar GPS", color = StatusUnverifiable, maxLines = 1)
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -264,11 +317,7 @@ fun TvMirroringDialog(
 
                 // Discovered TVs list OR clear empty-state instructions
                 Column(
-                    modifier =
-                        Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 310.dp)
-                            .verticalScroll(rememberScrollState()),
+                    modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     if (state.devices.isEmpty()) {
@@ -317,7 +366,124 @@ fun TvMirroringDialog(
 
                 HorizontalDivider(color = CinemaBorder)
 
-                // Always-available Native Android Wireless Display / Miracast / Cast Picker
+                // Direct Wi-Fi TV Web Receiver (works on ANY Smart TV / Projector browser even if Miracast toggle is blocked!)
+                val webCastActive = localServerStatus.isRunning && localServerStatus.allowLan
+                Surface(
+                    color = if (webCastActive) ElectricCyan.copy(alpha = 0.12f) else CinemaCard,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, if (webCastActive) ElectricCyan.copy(alpha = 0.7f) else CinemaBorder),
+                    modifier = Modifier.fillMaxWidth().testTag("tv_web_mirror_card"),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Transmitir para navegador da TV (Wi-Fi)",
+                                    color = if (webCastActive) ElectricCyan else TextPrimary,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                                Text(
+                                    text =
+                                        if (webCastActive) "Abra o endereço abaixo no navegador da Smart TV ou projetor:"
+                                        else "Alternativa sem Miracast: funciona em qualquer Smart TV ou projetor no mesmo Wi-Fi.",
+                                    color = SilverMuted,
+                                    style = MaterialTheme.typography.labelSmall,
+                                )
+                            }
+                        }
+
+                        if (webCastActive) {
+                            val tvUrl = localServerStatus.tvReceiverUrl()
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Surface(
+                                    color = CinemaBlack,
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text(
+                                        text = tvUrl,
+                                        color = ElectricCyan,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        ClipboardHelper.copyText(context, "TV Wi-Fi", tvUrl)
+                                        onCopyFeedback("Endereço $tvUrl copiado!")
+                                    },
+                                    modifier = Modifier.height(48.dp).testTag("tv_web_mirror_copy_button"),
+                                ) {
+                                    Icon(AppIcons.ContentCopy, contentDescription = "Copiar endereço", tint = ElectricCyan, modifier = Modifier.size(18.dp))
+                                }
+                            }
+                        }
+
+                        OutlinedButton(
+                            onClick = { onToggleTvWebReceiver(!webCastActive) },
+                            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("tv_web_mirror_toggle_button"),
+                        ) {
+                            Icon(
+                                imageVector = if (webCastActive) AppIcons.Stop else AppIcons.Tv,
+                                contentDescription = null,
+                                tint = if (webCastActive) StatusOffline else ElectricCyan,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = if (webCastActive) "Desativar transmissão Wi-Fi na TV" else "Ativar transmissão Wi-Fi (Navegador da TV)",
+                                color = if (webCastActive) StatusOffline else ElectricCyan,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+
+                OutlinedButton(
+                    onClick = onOpenConnectionSettings,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("open_connection_settings_button"),
+                ) {
+                    Text(
+                        text = "Botão travado? Abrir Conexão e compartilhamento",
+                        color = TextPrimary,
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                Text(
+                    text = "Dica: se \"Display sem fios\" não ligar, ative Wi-Fi + GPS, desligue Roteador/VPN ou use a transmissão Wi-Fi pelo navegador da TV acima.",
+                    color = SilverMuted,
+                    style = MaterialTheme.typography.labelSmall,
+                )
+                }
+
+                HorizontalDivider(color = CinemaBorder)
+
+                // Always-visible pinned OEM-aware Cast / Mi Cast / Smart View CTA
                 Button(
                     onClick = onOpenSystemCastSettings,
                     colors = ButtonDefaults.buttonColors(containerColor = NetflixRed, contentColor = Color.White),
@@ -331,7 +497,9 @@ fun TvMirroringDialog(
                     Icon(AppIcons.ScreenShare, contentDescription = null, modifier = Modifier.size(20.dp))
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = "Abrir Espelhamento do Android (Miracast / Cast)",
+                        text =
+                            if (state.isXiaomiDevice) "Abrir Transmitir (Xiaomi / Mi Cast)"
+                            else "Abrir Espelhamento do Android (Transmitir)",
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,

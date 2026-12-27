@@ -7,7 +7,17 @@
     "tags": ["metadados"],
     "needs_debrid": false,
     "enabled_by_default": false,
-    "note": "catálogo apenas"
+    "note": "catálogo e metadados IMDb sem chave"
+  },
+  {
+    "id": "opensubtitles-v3",
+    "label": "OpenSubtitles v3 (Legendas PT-BR / EN)",
+    "kind": "addon",
+    "base_url": "https://opensubtitles-v3.strem.io/manifest.json",
+    "tags": ["legendas", "portugues"],
+    "needs_debrid": false,
+    "enabled_by_default": false,
+    "note": "legendas públicas gratuitas sem chave de API"
   },
   {
     "id": "webstreamr",
@@ -28,5 +38,185 @@
     "needs_debrid": true,
     "enabled_by_default": false,
     "note": "exige chave de debrid"
+  },
+  {
+    "id": "iptv-org-br",
+    "label": "IPTV-Org Brasil (TV Aberta BR)",
+    "kind": "m3u",
+    "base_url": "https://iptv-org.github.io/iptv/countries/br.m3u",
+    "tags": ["portugues", "brasil", "canais"],
+    "needs_debrid": false,
+    "enabled_by_default": false,
+    "note": "canais públicos do Brasil"
+  },
+  {
+    "id": "iptv-org-por",
+    "label": "IPTV-Org Idioma Português",
+    "kind": "m3u",
+    "base_url": "https://iptv-org.github.io/iptv/languages/por.m3u",
+    "tags": ["portugues", "canais"],
+    "needs_debrid": false,
+    "enabled_by_default": false,
+    "note": "todos os canais públicos em português"
+  },
+  {
+    "id": "iptv-org-pt",
+    "label": "IPTV-Org Portugal",
+    "kind": "m3u",
+    "base_url": "https://iptv-org.github.io/iptv/countries/pt.m3u",
+    "tags": ["portugues", "canais"],
+    "needs_debrid": false,
+    "enabled_by_default": false,
+    "note": "canais públicos de Portugal"
+  },
+  {
+    "id": "iptv-org-br-sp",
+    "label": "IPTV-Org São Paulo (BR-SP)",
+    "kind": "m3u",
+    "base_url": "https://iptv-org.github.io/iptv/subdivisions/br-sp.m3u",
+    "tags": ["portugues", "brasil", "canais"],
+    "needs_debrid": false,
+    "enabled_by_default": false,
+    "note": "canais regionais de SP"
+  },
+  {
+    "id": "iptv-org-br-rj",
+    "label": "IPTV-Org Rio de Janeiro (BR-RJ)",
+    "kind": "m3u",
+    "base_url": "https://iptv-org.github.io/iptv/subdivisions/br-rj.m3u",
+    "tags": ["portugues", "brasil", "canais"],
+    "needs_debrid": false,
+    "enabled_by_default": false,
+    "note": "canais regionais do RJ"
+  },
+  {
+    "id": "iptv-org-br-mg",
+    "label": "IPTV-Org Minas Gerais (BR-MG)",
+    "kind": "m3u",
+    "base_url": "https://iptv-org.github.io/iptv/subdivisions/br-mg.m3u",
+    "tags": ["portugues", "brasil", "canais"],
+    "needs_debrid": false,
+    "enabled_by_default": false,
+    "note": "canais regionais de MG"
+  },
+  {
+    "id": "free-tv-iptv",
+    "label": "Free-TV Curada (Canais Testados)",
+    "kind": "m3u",
+    "base_url": "https://raw.githubusercontent.com/Free-TV/IPTV/master/playlist.m3u8",
+    "tags": ["curada", "canais"],
+    "needs_debrid": false,
+    "enabled_by_default": false,
+    "note": "lista curada de canais abertos de alta estabilidade"
+  },
+  {
+    "id": "iptv-org-movies",
+    "label": "IPTV-Org Filmes",
+    "kind": "m3u",
+    "base_url": "https://iptv-org.github.io/iptv/categories/movies.m3u",
+    "tags": ["filmes", "canais"],
+    "needs_debrid": false,
+    "enabled_by_default": false,
+    "note": "canais públicos de filmes"
+  },
+  {
+    "id": "iptv-org-series",
+    "label": "IPTV-Org Séries",
+    "kind": "m3u",
+    "base_url": "https://iptv-org.github.io/iptv/categories/series.m3u",
+    "tags": ["series", "canais"],
+    "needs_debrid": false,
+    "enabled_by_default": false,
+    "note": "canais públicos de séries"
+  },
+  {
+    "id": "iptv-org-classic",
+    "label": "IPTV-Org Clássicos",
+    "kind": "m3u",
+    "base_url": "https://iptv-org.github.io/iptv/categories/classic.m3u",
+    "tags": ["filmes", "canais"],
+    "needs_debrid": false,
+    "enabled_by_default": false,
+    "note": "filmes e canais clássicos"
+  },
+  {
+    "id": "iptv-org-documentary",
+    "label": "IPTV-Org Documentários",
+    "kind": "m3u",
+    "base_url": "https://iptv-org.github.io/iptv/categories/documentary.m3u",
+    "tags": ["documentarios", "canais"],
+    "needs_debrid": false,
+    "enabled_by_default": false,
+    "note": "canais de documentários"
+  },
+  {
+    "id": "iptv-org-animation",
+    "label": "IPTV-Org Animação & Animes",
+    "kind": "m3u",
+    "base_url": "https://iptv-org.github.io/iptv/categories/animation.m3u",
+    "tags": ["animacao", "canais"],
+    "needs_debrid": false,
+    "enabled_by_default": false,
+    "note": "canais de animação e desenhos"
+  },
+  {
+    "id": "iptv-org-sports",
+    "label": "IPTV-Org Esportes",
+    "kind": "m3u",
+    "base_url": "https://iptv-org.github.io/iptv/categories/sports.m3u",
+    "tags": ["esportes", "canais"],
+    "needs_debrid": false,
+    "enabled_by_default": false,
+    "note": "canais esportivos públicos"
+  },
+  {
+    "id": "iptv-org-news",
+    "label": "IPTV-Org Notícias",
+    "kind": "m3u",
+    "base_url": "https://iptv-org.github.io/iptv/categories/news.m3u",
+    "tags": ["noticias", "canais"],
+    "needs_debrid": false,
+    "enabled_by_default": false,
+    "note": "canais de notícias ao vivo"
+  },
+  {
+    "id": "iptv-org-us",
+    "label": "IPTV-Org Estados Unidos",
+    "kind": "m3u",
+    "base_url": "https://iptv-org.github.io/iptv/countries/us.m3u",
+    "tags": ["internacional", "canais"],
+    "needs_debrid": false,
+    "enabled_by_default": false,
+    "note": "canais públicos dos EUA"
+  },
+  {
+    "id": "iptv-org-ar",
+    "label": "IPTV-Org Argentina",
+    "kind": "m3u",
+    "base_url": "https://iptv-org.github.io/iptv/countries/ar.m3u",
+    "tags": ["espanhol", "canais"],
+    "needs_debrid": false,
+    "enabled_by_default": false,
+    "note": "canais públicos da Argentina"
+  },
+  {
+    "id": "iptv-org-spa",
+    "label": "IPTV-Org Idioma Espanhol",
+    "kind": "m3u",
+    "base_url": "https://iptv-org.github.io/iptv/languages/spa.m3u",
+    "tags": ["espanhol", "canais"],
+    "needs_debrid": false,
+    "enabled_by_default": false,
+    "note": "canais públicos em espanhol"
+  },
+  {
+    "id": "iptv-org-index",
+    "label": "IPTV-Org Índice Completo Global",
+    "kind": "m3u",
+    "base_url": "https://iptv-org.github.io/iptv/index.m3u",
+    "tags": ["internacional", "canais"],
+    "needs_debrid": false,
+    "enabled_by_default": false,
+    "note": "catálogo completo de TV aberta mundial"
   }
 ]

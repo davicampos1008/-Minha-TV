@@ -78,6 +78,8 @@ import com.example.data.local.ChannelEntity
 import com.example.data.local.CustomPlaylistEntity
 import com.example.data.model.ExportChannel
 import com.example.domain.M3uParser
+import com.example.player.EmbeddedAudioTrack
+import com.example.player.EmbeddedSubtitleTrack
 import com.example.player.MinhaTvPlayerEngine
 import com.example.player.PlayerUiState
 import com.example.player.VideoQualityTrack
@@ -128,8 +130,11 @@ fun PlayerPanel(
     onSwitchServerManually: (Long) -> Unit = {},
     onPinPreferredServer: (Long, Long?) -> Unit = { _, _ -> },
     onSelectVideoQuality: (VideoQualityTrack?) -> Unit = { playerEngine.selectVideoQuality(it) },
+    onSelectEmbeddedSubtitle: (EmbeddedSubtitleTrack?) -> Unit = { playerEngine.selectEmbeddedSubtitle(it) },
+    onSelectEmbeddedAudio: (EmbeddedAudioTrack?) -> Unit = { playerEngine.selectEmbeddedAudio(it) },
     onAttachLocalSubtitle: (Uri, String) -> Unit = { uri, label -> playerEngine.attachSubtitle(uri, label) },
-    onSearchOpenSubtitles: (String, String?) -> Unit = { _, _ -> },
+    onAttachSubtitleUrl: (String, String) -> Unit = { _, _ -> },
+    onSearchOpenSubtitles: (String, String?, String) -> Unit = { _, _, _ -> },
     onApplyOpenSubtitle: (OpenSubtitleCandidate) -> Unit = {},
     onClearSubtitle: () -> Unit = { playerEngine.clearSubtitle() },
 ) {
@@ -143,7 +148,6 @@ fun PlayerPanel(
     var showServerMenu by remember { mutableStateOf(false) }
     var showQualityMenu by remember { mutableStateOf(false) }
     var showSubtitleDialog by remember { mutableStateOf(false) }
-    var subtitleQuery by remember(channel?.name) { mutableStateOf(channel?.name.orEmpty()) }
 
     val selectedPlaylist =
         remember(customPlaylists, targetPlaylistId) {
@@ -152,14 +156,6 @@ fun PlayerPanel(
     val playlistDivisions =
         remember(selectedPlaylist) {
             selectedPlaylist?.divisionsList().orEmpty()
-        }
-
-    val localSubtitlePicker =
-        rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            if (uri != null) {
-                onAttachLocalSubtitle(uri, uri.lastPathSegment ?: "Legenda local")
-                showSubtitleDialog = false
-            }
         }
 
     if (showCreateDivisionDialog) {
@@ -223,76 +219,21 @@ fun PlayerPanel(
     }
 
     if (showSubtitleDialog) {
-        AlertDialog(
-            onDismissRequest = { showSubtitleDialog = false },
-            containerColor = SlateSurface,
-            title = { Text("Legendas (.srt / .vtt / .ass)", color = TextPrimary, fontWeight = FontWeight.Bold) },
-            text = {
-                Column(
-                    modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    OutlinedButton(
-                        onClick = { localSubtitlePicker.launch(arrayOf("*/*")) },
-                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("subtitle_pick_local_button"),
-                    ) {
-                        Icon(AppIcons.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Carregar arquivo local (.srt / .vtt / .ass)")
-                    }
-                    if (playerUiState.activeSubtitleLabel != null) {
-                        TextButton(
-                            onClick = {
-                                onClearSubtitle()
-                                showSubtitleDialog = false
-                            },
-                        ) {
-                            Text("Remover legenda ativa (${playerUiState.activeSubtitleLabel})", color = StatusOffline)
-                        }
-                    }
-                    OutlinedTextField(
-                        value = subtitleQuery,
-                        onValueChange = { subtitleQuery = it },
-                        label = { Text("Buscar no OpenSubtitles") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Button(
-                        onClick = {
-                            onSearchOpenSubtitles(subtitleQuery, failoverState?.content?.imdbId)
-                        },
-                        enabled = !isSearchingSubtitles && subtitleQuery.isNotBlank(),
-                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("subtitle_search_opensub_button"),
-                    ) {
-                        Text(if (isSearchingSubtitles) "Buscando..." else "Buscar OpenSubtitles")
-                    }
-                    openSubtitleResults.forEach { candidate ->
-                        Surface(
-                            color = SlateSurfaceVariant,
-                            shape = RoundedCornerShape(8.dp),
-                            modifier =
-                                Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        onApplyOpenSubtitle(candidate)
-                                        showSubtitleDialog = false
-                                    },
-                        ) {
-                            Column(modifier = Modifier.padding(10.dp)) {
-                                Text(candidate.fileName, color = TextPrimary, style = MaterialTheme.typography.labelMedium)
-                                Text(
-                                    text = "${candidate.language.uppercase()} • ${candidate.release} • ${candidate.downloadCount}x",
-                                    color = TextSecondary,
-                                    style = MaterialTheme.typography.labelSmall,
-                                )
-                            }
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { showSubtitleDialog = false }) { Text("Fechar") }
-            },
+        SubtitleManagerDialog(
+            initialQuery = channel?.name.orEmpty(),
+            imdbId = failoverState?.content?.imdbId,
+            playerUiState = playerUiState,
+            openSubtitleResults = openSubtitleResults,
+            isSearchingSubtitles = isSearchingSubtitles,
+            onSelectEmbeddedSubtitle = onSelectEmbeddedSubtitle,
+            onSelectEmbeddedAudio = onSelectEmbeddedAudio,
+            onAttachLocalSubtitle = onAttachLocalSubtitle,
+            onAttachSubtitleUrl = onAttachSubtitleUrl,
+            onSearchOnlineSubtitles = onSearchOpenSubtitles,
+            onApplyOnlineSubtitle = onApplyOpenSubtitle,
+            onClearSubtitle = onClearSubtitle,
+            onDismiss = { showSubtitleDialog = false },
+            accentColor = ElectricCyan,
         )
     }
 
@@ -511,6 +452,21 @@ fun PlayerPanel(
                                 )
                             }
                             Row {
+                                IconButton(
+                                    onClick = { showSubtitleDialog = true },
+                                    modifier = Modifier.tvFocusRing().testTag("player_subtitles_quick_button"),
+                                ) {
+                                    Icon(
+                                        imageVector = AppIcons.Subtitles,
+                                        contentDescription = "Legendas e idioma",
+                                        tint =
+                                            if (playerUiState.activeSubtitleLabel != null || playerUiState.embeddedSubtitles.isNotEmpty()) {
+                                                ElectricCyan
+                                            } else {
+                                                TextPrimary
+                                            },
+                                    )
+                                }
                                 IconButton(
                                     onClick = onToggleFullscreen,
                                     modifier = Modifier.tvFocusRing().testTag("player_fullscreen_button"),

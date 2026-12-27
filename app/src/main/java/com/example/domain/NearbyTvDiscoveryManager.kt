@@ -1,8 +1,10 @@
 package com.example.domain
 
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.hardware.display.DisplayManager
+import android.location.LocationManager
 import android.media.MediaRouter
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
@@ -75,6 +77,9 @@ data class NearbyTvDevice(
 data class TvMirroringUiState(
     val isScanning: Boolean = false,
     val isWifiConnected: Boolean = true,
+    val isWifiEnabled: Boolean = true,
+    val isLocationEnabled: Boolean = true,
+    val manufacturerName: String = Build.MANUFACTURER.orEmpty(),
     val activeMirroredDisplayName: String? = null,
     val devices: List<NearbyTvDevice> = emptyList(),
     val lastScanAtMs: Long = 0L,
@@ -83,6 +88,15 @@ data class TvMirroringUiState(
 ) {
     val isMirroringActive: Boolean
         get() = !activeMirroredDisplayName.isNullOrBlank() || devices.any { it.isConnected }
+
+    val isXiaomiDevice: Boolean
+        get() {
+            val m = manufacturerName.lowercase()
+            return m.contains("xiaomi") || m.contains("redmi") || m.contains("poco")
+        }
+
+    val wirelessDisplayPrereqsMet: Boolean
+        get() = isWifiEnabled && isLocationEnabled
 }
 
 data class SsdpAnnouncement(
@@ -122,7 +136,15 @@ class NearbyTvDiscoveryManager(
             .build()
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val _state = MutableStateFlow(TvMirroringUiState(isWifiConnected = checkWifiConnected()))
+    private val _state =
+        MutableStateFlow(
+            TvMirroringUiState(
+                isWifiConnected = checkWifiConnected(),
+                isWifiEnabled = checkWifiEnabled(),
+                isLocationEnabled = checkLocationEnabled(),
+                manufacturerName = Build.MANUFACTURER.orEmpty(),
+            ),
+        )
     val state: StateFlow<TvMirroringUiState> = _state.asStateFlow()
 
     private val discoveredMap = ConcurrentHashMap<String, NearbyTvDevice>()
@@ -197,9 +219,21 @@ class NearbyTvDiscoveryManager(
         }
     }
 
+    fun refreshEnvironmentDiagnostics() {
+        _state.update {
+            it.copy(
+                isWifiConnected = checkWifiConnected(),
+                isWifiEnabled = checkWifiEnabled(),
+                isLocationEnabled = checkLocationEnabled(),
+            )
+        }
+    }
+
     fun startScan() {
         stopScanInternal(keepDevices = true)
         val wifiUp = checkWifiConnected()
+        val wifiEnabled = checkWifiEnabled()
+        val locationEnabled = checkLocationEnabled()
         refreshPresentationDisplays()
         refreshMediaRoutes()
 
@@ -207,11 +241,14 @@ class NearbyTvDiscoveryManager(
             it.copy(
                 isScanning = true,
                 isWifiConnected = wifiUp,
+                isWifiEnabled = wifiEnabled,
+                isLocationEnabled = locationEnabled,
                 statusMessage =
-                    if (wifiUp) {
-                        "Procurando TVs, Chromecast, Android TV e telas Miracast na rede..."
-                    } else {
-                        "Wi-Fi desconectado. Conecte-se ao mesmo Wi-Fi da TV ou use o Miracast do Android."
+                    when {
+                        !wifiEnabled -> "Ligue o Wi-Fi do celular para encontrar TVs e ativar o Display sem fios."
+                        !locationEnabled -> "Ative a Localização (GPS) do aparelho — o Android/Xiaomi exige GPS ligado para ativar 'Display sem fios'."
+                        wifiUp -> "Procurando TVs, Chromecast, Android TV e telas Miracast na rede..."
+                        else -> "Conecte-se ao mesmo Wi-Fi da TV ou use o espelhamento sem fio / navegador da TV."
                     },
             )
         }
@@ -386,18 +423,99 @@ class NearbyTvDiscoveryManager(
     }
 
     /**
-     * Opens Android's native Cast / Wireless Display / Smart View / Miracast system screen.
+     * Opens the manufacturer's real Cast / Transmitir / Smart View / Wireless Display screen.
+     * On Xiaomi/Redmi/POCO (HyperOS/MIUI), AOSP `ACTION_CAST_SETTINGS` often opens a disabled
+     * "Display sem fios" toggle, so we prioritize Xiaomi's native Mi Cast / Connection & Sharing
+     * activities first before falling back to standard Android Cast settings.
      */
     fun openSystemCastSettings(): Result<String> {
-        val candidateIntents =
-            listOf(
-                Intent(Settings.ACTION_CAST_SETTINGS) to "Tela de Espelhamento (Transmitir / Cast) aberta.",
-                Intent("com.samsung.wfd.LAUNCH_WFD_PICKER_DLG") to "Smart View / Wireless Display aberto.",
-                Intent("android.settings.WIFI_DISPLAY_SETTINGS") to "Configurações de Tela sem Fio abertas.",
-                Intent(Settings.ACTION_DISPLAY_SETTINGS) to "Configurações de Tela abertas (procure Transmitir / Espelhar).",
-            )
+        refreshEnvironmentDiagnostics()
+        val manufacturer = "${Build.MANUFACTURER} ${Build.BRAND}".lowercase()
+        val candidateIntents = buildList {
+            if (manufacturer.contains("xiaomi") || manufacturer.contains("redmi") || manufacturer.contains("poco")) {
+                add(Intent("com.milink.service.action.CAST") to "Transmitir (Xiaomi Mi Cast) aberto.")
+                add(
+                    Intent().setComponent(
+                        ComponentName("com.milink.service", "com.xiaomi.miplay.phone.ui.MiPlayActivity"),
+                    ) to "Xiaomi MiPlay / Transmitir aberto.",
+                )
+                add(
+                    Intent().setComponent(
+                        ComponentName("com.android.settings", "com.android.settings.Settings\$MiuiCastSettingsActivity"),
+                    ) to "Configurações Transmitir (HyperOS/MIUI) abertas.",
+                )
+                add(Intent("miui.intent.action.CAST_SETTINGS") to "Configurações Transmitir (MIUI) abertas.")
+                add(Intent("com.xiaomi.mirror.action.SETTINGS") to "Xiaomi Espelhamento aberto.")
+                add(
+                    Intent().setComponent(
+                        ComponentName("com.android.settings", "com.android.settings.Settings\$ConnectionAndSharingSettingsActivity"),
+                    ) to "Conexão e compartilhamento aberto — toque em 'Transmitir'.",
+                )
+            } else if (manufacturer.contains("samsung")) {
+                add(Intent("com.samsung.wfd.LAUNCH_WFD_PICKER_DLG") to "Samsung Smart View aberto.")
+                add(
+                    Intent().setComponent(
+                        ComponentName("com.samsung.android.smartmirroring", "com.samsung.android.smartmirroring.CastingDialog"),
+                    ) to "Samsung Smart View aberto.",
+                )
+            }
+            add(Intent("android.settings.WIFI_DISPLAY_SETTINGS") to "Configurações de Tela sem Fio abertas.")
+            add(Intent(Settings.ACTION_CAST_SETTINGS) to "Tela de Espelhamento (Transmitir / Cast) aberta.")
+            add(Intent(Settings.ACTION_WIRELESS_SETTINGS) to "Conexões sem fio abertas (procure Transmitir / Espelhar).")
+            add(Intent(Settings.ACTION_DISPLAY_SETTINGS) to "Configurações de Tela abertas (procure Transmitir / Espelhar).")
+        }
 
-        for ((intent, successMsg) in candidateIntents) {
+        return launchFirstResolvableIntent(
+            candidates = candidateIntents,
+            fallbackError = "Não foi possível abrir as configurações de espelhamento neste dispositivo.",
+        )
+    }
+
+    /**
+     * Opens OEM "Conexão e compartilhamento" / Wireless settings directly so users whose
+     * AOSP "Display sem fios" toggle is disabled can activate the manufacturer's native Cast menu.
+     */
+    fun openConnectionAndSharingSettings(): Result<String> {
+        val candidates =
+            listOf(
+                Intent().setComponent(
+                    ComponentName("com.android.settings", "com.android.settings.Settings\$ConnectionAndSharingSettingsActivity"),
+                ) to "Conexão e compartilhamento aberto — toque em 'Transmitir'.",
+                Intent("com.samsung.wfd.LAUNCH_WFD_PICKER_DLG") to "Smart View aberto.",
+                Intent(Settings.ACTION_WIRELESS_SETTINGS) to "Conexões sem fio abertas — procure 'Transmitir' ou 'Espelhar'.",
+                Intent(Settings.ACTION_DISPLAY_SETTINGS) to "Configurações de Tela abertas — procure 'Transmitir'.",
+            )
+        return launchFirstResolvableIntent(
+            candidates = candidates,
+            fallbackError = "Abra Configurações > Conexão e compartilhamento > Transmitir no aparelho.",
+        )
+    }
+
+    fun openWifiSettings(): Result<String> =
+        launchFirstResolvableIntent(
+            candidates =
+                listOf(
+                    Intent(Settings.ACTION_WIFI_SETTINGS) to "Configurações de Wi-Fi abertas.",
+                    Intent(Settings.ACTION_WIRELESS_SETTINGS) to "Configurações de rede abertas.",
+                ),
+            fallbackError = "Não foi possível abrir as configurações de Wi-Fi.",
+        )
+
+    fun openLocationSettings(): Result<String> =
+        launchFirstResolvableIntent(
+            candidates =
+                listOf(
+                    Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS) to "Configurações de Localização (GPS) abertas — ative para liberar 'Display sem fios'.",
+                    Intent(Settings.ACTION_SETTINGS) to "Configurações do aparelho abertas.",
+                ),
+            fallbackError = "Não foi possível abrir as configurações de Localização.",
+        )
+
+    private fun launchFirstResolvableIntent(
+        candidates: List<Pair<Intent, String>>,
+        fallbackError: String,
+    ): Result<String> {
+        for ((intent, successMsg) in candidates) {
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             val resolved =
                 runCatching {
@@ -410,7 +528,7 @@ class NearbyTvDiscoveryManager(
                 }
             }
         }
-        return Result.failure(IllegalStateException("Não foi possível abrir as configurações de espelhamento neste dispositivo."))
+        return Result.failure(IllegalStateException(fallbackError))
     }
 
     /**
@@ -727,6 +845,24 @@ class NearbyTvDiscoveryManager(
             val caps = cm.getNetworkCapabilities(active) ?: return@runCatching false
             caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+        }.getOrDefault(true)
+
+    private fun checkWifiEnabled(): Boolean =
+        runCatching {
+            val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            wm?.isWifiEnabled ?: true
+        }.getOrDefault(true)
+
+    @Suppress("DEPRECATION")
+    private fun checkLocationEnabled(): Boolean =
+        runCatching {
+            val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                lm?.isLocationEnabled ?: true
+            } else {
+                val mode = Settings.Secure.getInt(context.contentResolver, Settings.Secure.LOCATION_MODE, Settings.Secure.LOCATION_MODE_OFF)
+                mode != Settings.Secure.LOCATION_MODE_OFF
+            }
         }.getOrDefault(true)
 
     @Suppress("DEPRECATION")

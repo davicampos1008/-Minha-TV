@@ -35,19 +35,28 @@ import com.example.data.model.ServerKind
 import com.example.data.model.ServerTestResult
 import com.example.data.model.StreamDecision
 import com.example.data.model.TriageFilterState
+import com.example.data.repository.BatchLinkImportProgress
 import com.example.data.repository.ImportSummary
 import com.example.data.repository.TmdbItem
 import com.example.data.repository.TvRepository
 import com.example.data.repository.WatchProvidersResult
+import com.example.domain.AppUpdateManager
 import com.example.domain.AppUpdateUiState
 import com.example.domain.BatchTestProgress
+import com.example.domain.CategorizedPlaylistCatalog
+import com.example.domain.LanguageFilterOption
 import com.example.domain.LocalServerStatus
+import com.example.domain.MultiLinkExtractor
 import com.example.domain.NearbyTvDevice
+import com.example.domain.PlaylistLanguageSection
+import com.example.domain.StreamLanguageClassifier
 import com.example.domain.TvMirroringUiState
 import com.example.domain.VodLinkKind
 import com.example.domain.VodMediaType
 import com.example.domain.VodRepositoryParser
 import java.io.File
+import com.example.player.EmbeddedAudioTrack
+import com.example.player.EmbeddedSubtitleTrack
 import com.example.player.MinhaTvPlayerEngine
 import com.example.player.PlayerUiState
 import com.example.player.VideoQualityTrack
@@ -112,12 +121,21 @@ data class CurationCounts(
     val notWorking: Int = 0,
 )
 
+data class LanguageCounts(
+    val all: Int = 0,
+    val ptAndSubtitled: Int = 0,
+    val portuguese: Int = 0,
+    val subtitled: Int = 0,
+    val other: Int = 0,
+)
+
 data class ChannelsFilterState(
     val searchQuery: String = "",
     val selectedSourceId: Long? = null,
     val selectedGroup: String? = null,
     val selectedStatus: ChannelStatus? = null,
     val selectedCuration: CurationStatus? = null,
+    val languageFilter: LanguageFilterOption = LanguageFilterOption.ALL,
     val onlyFavorites: Boolean = false,
     val hideDangerous: Boolean = false,
     val sortByScore: Boolean = false,
@@ -244,6 +262,9 @@ class MinhaTvViewModel(
 
     private val _isImporting = MutableStateFlow(false)
     val isImporting: StateFlow<Boolean> = _isImporting.asStateFlow()
+
+    private val _batchLinkImportProgress = MutableStateFlow(BatchLinkImportProgress())
+    val batchLinkImportProgress: StateFlow<BatchLinkImportProgress> = _batchLinkImportProgress.asStateFlow()
 
     private val _refreshingSourceId = MutableStateFlow<Long?>(null)
     val refreshingSourceId: StateFlow<Long?> = _refreshingSourceId.asStateFlow()
@@ -390,6 +411,37 @@ class MinhaTvViewModel(
             .flowOn(Dispatchers.Default)
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), CurationCounts())
 
+    val languageCounts: StateFlow<LanguageCounts> =
+        combine(repository.allChannels, _filterState.map { it.selectedSourceId }) { all, sourceId ->
+            val scoped = if (sourceId == null) all else all.filter { it.sourceId == sourceId }
+            var pt = 0
+            var sub = 0
+            var ptOrSub = 0
+            var other = 0
+            scoped.forEach { ch ->
+                val cls =
+                    StreamLanguageClassifier.classify(
+                        name = ch.name,
+                        groupTitle = ch.groupTitle,
+                        tvgId = ch.tvgId,
+                        rawExtinf = ch.rawExtinf,
+                        url = ch.url,
+                    )
+                if (cls.isPortuguese) pt++
+                if (cls.isSubtitled) sub++
+                if (cls.isPortuguese || cls.isSubtitled) ptOrSub++ else other++
+            }
+            LanguageCounts(
+                all = scoped.size,
+                ptAndSubtitled = ptOrSub,
+                portuguese = pt,
+                subtitled = sub,
+                other = other,
+            )
+        }
+            .flowOn(Dispatchers.Default)
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), LanguageCounts())
+
     val customPlaylists: StateFlow<List<CustomPlaylistEntity>> =
         repository.customPlaylists.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
@@ -484,6 +536,16 @@ class MinhaTvViewModel(
                     val matchesGroup = filter.selectedGroup == null || ch.groupTitle == filter.selectedGroup
                     val matchesStatus = filter.selectedStatus == null || ch.status == filter.selectedStatus
                     val matchesCuration = filter.selectedCuration == null || ch.curationStatus == filter.selectedCuration
+                    val matchesLanguage =
+                        filter.languageFilter == LanguageFilterOption.ALL ||
+                            StreamLanguageClassifier.matches(
+                                name = ch.name,
+                                groupTitle = ch.groupTitle,
+                                tvgId = ch.tvgId,
+                                rawExtinf = ch.rawExtinf,
+                                url = ch.url,
+                                filter = filter.languageFilter,
+                            )
                     val matchesFav = !filter.onlyFavorites || ch.isFavorite
                     val matchesSafe = !filter.hideDangerous || ch.securityLevel != SecurityLevel.DANGEROUS
                     val matchesQuery =
@@ -491,7 +553,7 @@ class MinhaTvViewModel(
                             ch.name.contains(q, ignoreCase = true) ||
                             ch.groupTitle.contains(q, ignoreCase = true) ||
                             ch.tvgId.contains(q, ignoreCase = true)
-                    matchesSource && matchesGroup && matchesStatus && matchesCuration && matchesFav && matchesSafe && matchesQuery
+                    matchesSource && matchesGroup && matchesStatus && matchesCuration && matchesLanguage && matchesFav && matchesSafe && matchesQuery
                 }
             if (filter.sortByScore) {
                 filtered.sortedWith(
@@ -597,6 +659,7 @@ class MinhaTvViewModel(
             if (chosen != null && _activeProfileId.value == null) {
                 _activeProfileId.value = chosen.id
             }
+            val seededCatalog = repository.seedCategorizedPublicPlaylistsIfNeeded(force = false)
             val refreshed = repository.refreshDueAutoUpdateSources()
             if (refreshed > 0) {
                 emitToast("$refreshed playlist(s) atualizada(s) automaticamente.")
@@ -605,6 +668,13 @@ class MinhaTvViewModel(
             curationJobManager.initializeOnBoot()
             appUpdateManager.cleanupStaleApks()
             if (Build.FINGERPRINT != "robolectric") {
+                if (seededCatalog > 0) {
+                    // Populate core Portuguese lists on first boot so PT channels are ready immediately
+                    repository.loadCategorizedSectionSources(
+                        section = PlaylistLanguageSection.PORTUGUESE,
+                        onlyFirstBootCore = true,
+                    )
+                }
                 checkForAppUpdates(manual = false)
             }
         }
@@ -853,6 +923,7 @@ class MinhaTvViewModel(
                 )
             _activeCuratedChannel.value = ch
             _activeChannelId.value = ch.id
+            localServer.setNowPlayingForTv(title = item.title, streamUrl = item.streamUrl, groupTitle = item.groupTitle)
             playerEngine.playChannel(ch, resumePositionMs = if (item.isLive) 0L else item.resumePositionMs)
         }
     }
@@ -940,6 +1011,10 @@ class MinhaTvViewModel(
         _filterState.update { it.copy(selectedCuration = curation) }
     }
 
+    fun selectLanguageFilter(languageFilter: LanguageFilterOption) {
+        _filterState.update { it.copy(languageFilter = languageFilter) }
+    }
+
     fun toggleFavoritesFilter() {
         _filterState.update { it.copy(onlyFavorites = !it.onlyFavorites) }
     }
@@ -976,6 +1051,11 @@ class MinhaTvViewModel(
         if (expandOnPhone) {
             _isPlayerExpandedOnPhone.value = true
         }
+        localServer.setNowPlayingForTv(
+            title = channel.name,
+            streamUrl = channel.bestUrl.ifBlank { channel.url },
+            groupTitle = channel.groupTitle,
+        )
         playerEngine.playChannel(channel)
     }
 
@@ -1123,6 +1203,7 @@ class MinhaTvViewModel(
         updateIntervalHours: Int,
         replaceExisting: Boolean,
         skipDangerousLinks: Boolean,
+        languageFilter: LanguageFilterOption = LanguageFilterOption.ALL,
     ) {
         viewModelScope.launch {
             _isImporting.value = true
@@ -1134,13 +1215,20 @@ class MinhaTvViewModel(
                     updateIntervalHours = updateIntervalHours,
                     replaceExisting = replaceExisting,
                     skipDangerousLinks = skipDangerousLinks,
+                    languageFilter = languageFilter,
                 )
             _isImporting.value = false
             result
                 .onSuccess { summary ->
                     _lastImportSummary.value = summary
                     _selectedTab.value = AppTab.CHANNELS
-                    emitToast("${summary.importedCount} canais importados!")
+                    val langNote =
+                        if (summary.filteredOutByLanguageCount > 0) {
+                            " (${summary.filteredOutByLanguageCount} filtrado(s) por idioma)"
+                        } else {
+                            ""
+                        }
+                    emitToast("${summary.importedCount} canais importados!$langNote")
                 }
                 .onFailure { err ->
                     emitToast(err.message ?: "Erro ao importar URL.")
@@ -1153,6 +1241,7 @@ class MinhaTvViewModel(
         sourceName: String,
         replaceExisting: Boolean,
         skipDangerousLinks: Boolean,
+        languageFilter: LanguageFilterOption = LanguageFilterOption.ALL,
     ) {
         viewModelScope.launch {
             _isImporting.value = true
@@ -1162,13 +1251,20 @@ class MinhaTvViewModel(
                     sourceName = sourceName,
                     replaceExisting = replaceExisting,
                     skipDangerousLinks = skipDangerousLinks,
+                    languageFilter = languageFilter,
                 )
             _isImporting.value = false
             result
                 .onSuccess { summary ->
                     _lastImportSummary.value = summary
                     _selectedTab.value = AppTab.CHANNELS
-                    emitToast("${summary.importedCount} canais importados do arquivo!")
+                    val langNote =
+                        if (summary.filteredOutByLanguageCount > 0) {
+                            " (${summary.filteredOutByLanguageCount} filtrado(s) por idioma)"
+                        } else {
+                            ""
+                        }
+                    emitToast("${summary.importedCount} canais importados do arquivo!$langNote")
                 }
                 .onFailure { err ->
                     emitToast(err.message ?: "Erro ao ler arquivo M3U.")
@@ -1181,6 +1277,7 @@ class MinhaTvViewModel(
         sourceName: String,
         replaceExisting: Boolean,
         skipDangerousLinks: Boolean,
+        languageFilter: LanguageFilterOption = LanguageFilterOption.ALL,
     ) {
         viewModelScope.launch {
             _isImporting.value = true
@@ -1190,16 +1287,142 @@ class MinhaTvViewModel(
                     sourceName = sourceName,
                     replaceExisting = replaceExisting,
                     skipDangerousLinks = skipDangerousLinks,
+                    languageFilter = languageFilter,
                 )
             _isImporting.value = false
             result
                 .onSuccess { summary ->
                     _lastImportSummary.value = summary
                     _selectedTab.value = AppTab.CHANNELS
-                    emitToast("${summary.importedCount} canais importados!")
+                    val langNote =
+                        if (summary.filteredOutByLanguageCount > 0) {
+                            " (${summary.filteredOutByLanguageCount} filtrado(s) por idioma)"
+                        } else {
+                            ""
+                        }
+                    emitToast("${summary.importedCount} canais importados!$langNote")
                 }
                 .onFailure { err ->
                     emitToast(err.message ?: "Playlist colada inválida.")
+                }
+        }
+    }
+
+    fun importMultipleLinksFromText(
+        rawText: String,
+        sourceNamePrefix: String,
+        replaceExisting: Boolean,
+        skipDangerousLinks: Boolean,
+        languageFilter: LanguageFilterOption,
+    ) {
+        viewModelScope.launch {
+            _isImporting.value = true
+            _batchLinkImportProgress.value = BatchLinkImportProgress(isRunning = true)
+            val result =
+                repository.importMultipleLinksFromText(
+                    rawText = rawText,
+                    sourceNamePrefix = sourceNamePrefix,
+                    replaceExisting = replaceExisting,
+                    skipDangerousLinks = skipDangerousLinks,
+                    languageFilter = languageFilter,
+                    onProgress = { progress -> _batchLinkImportProgress.value = progress },
+                )
+            _batchLinkImportProgress.value = BatchLinkImportProgress(isRunning = false)
+            _isImporting.value = false
+            result
+                .onSuccess { summary ->
+                    _lastImportSummary.value = summary
+                    if (summary.importedCount > 0) {
+                        _selectedTab.value = AppTab.CHANNELS
+                    }
+                    val langNote =
+                        if (summary.filteredOutByLanguageCount > 0) {
+                            " • ${summary.filteredOutByLanguageCount} filtrados por idioma"
+                        } else {
+                            ""
+                        }
+                    emitToast("${summary.importedCount} canais importados de ${summary.linksProcessedCount} link(s)!$langNote")
+                }
+                .onFailure { err ->
+                    emitToast(err.message ?: "Não foi possível importar os links informados.")
+                }
+        }
+    }
+
+    fun importMultipleLinksFromUri(
+        uri: Uri,
+        sourceNamePrefix: String,
+        replaceExisting: Boolean,
+        skipDangerousLinks: Boolean,
+        languageFilter: LanguageFilterOption,
+    ) {
+        viewModelScope.launch {
+            _isImporting.value = true
+            _batchLinkImportProgress.value = BatchLinkImportProgress(isRunning = true)
+            val result =
+                repository.importMultipleLinksFromUri(
+                    uri = uri,
+                    sourceNamePrefix = sourceNamePrefix,
+                    replaceExisting = replaceExisting,
+                    skipDangerousLinks = skipDangerousLinks,
+                    languageFilter = languageFilter,
+                    onProgress = { progress -> _batchLinkImportProgress.value = progress },
+                )
+            _batchLinkImportProgress.value = BatchLinkImportProgress(isRunning = false)
+            _isImporting.value = false
+            result
+                .onSuccess { summary ->
+                    _lastImportSummary.value = summary
+                    if (summary.importedCount > 0) {
+                        _selectedTab.value = AppTab.CHANNELS
+                    }
+                    val langNote =
+                        if (summary.filteredOutByLanguageCount > 0) {
+                            " • ${summary.filteredOutByLanguageCount} filtrados por idioma"
+                        } else {
+                            ""
+                        }
+                    emitToast("${summary.importedCount} canais importados do arquivo .txt!$langNote")
+                }
+                .onFailure { err ->
+                    emitToast(err.message ?: "Não foi possível ler o arquivo de links.")
+                }
+        }
+    }
+
+    fun importPublicLegalIptvPack(
+        languageFilter: LanguageFilterOption,
+        replaceExisting: Boolean,
+        skipDangerousLinks: Boolean,
+    ) {
+        importMultipleLinksFromText(
+            rawText = MultiLinkExtractor.PUBLIC_LEGAL_PACK_URLS.joinToString("\n"),
+            sourceNamePrefix = "IPTV Público",
+            replaceExisting = replaceExisting,
+            skipDangerousLinks = skipDangerousLinks,
+            languageFilter = languageFilter,
+        )
+    }
+
+    fun loadCategorizedPlaylistsSection(section: PlaylistLanguageSection?) {
+        viewModelScope.launch {
+            _isImporting.value = true
+            _batchLinkImportProgress.value = BatchLinkImportProgress(isRunning = true)
+            val result =
+                repository.loadCategorizedSectionSources(
+                    section = section,
+                    onlyFirstBootCore = false,
+                    onProgress = { progress -> _batchLinkImportProgress.value = progress },
+                )
+            _batchLinkImportProgress.value = BatchLinkImportProgress(isRunning = false)
+            _isImporting.value = false
+            result
+                .onSuccess { summary ->
+                    _lastImportSummary.value = summary
+                    emitToast("${summary.sourceName}: ${summary.importedCount} canais carregados em ${summary.linksProcessedCount} playlists!")
+                }
+                .onFailure { err ->
+                    emitToast(err.message ?: "Erro ao carregar playlists categorizadas.")
                 }
         }
     }
@@ -2192,22 +2415,55 @@ class MinhaTvViewModel(
 
     fun selectVideoQuality(option: VideoQualityTrack?) = playerEngine.selectVideoQuality(option)
 
-    fun attachLocalSubtitle(uri: Uri, label: String) = playerEngine.attachSubtitle(uri, label)
+    fun selectEmbeddedSubtitle(track: EmbeddedSubtitleTrack?) {
+        playerEngine.selectEmbeddedSubtitle(track)
+        emitToast(if (track == null) "Legendas desativadas." else "Legenda ativada: ${track.label}")
+    }
+
+    fun selectEmbeddedAudio(track: EmbeddedAudioTrack?) {
+        playerEngine.selectEmbeddedAudio(track)
+        if (track != null) emitToast("Áudio alterado para: ${track.label}")
+    }
+
+    fun attachLocalSubtitle(uri: Uri, label: String) {
+        playerEngine.attachSubtitle(uri, label)
+        emitToast("Legenda aplicada: $label")
+    }
+
+    fun attachSubtitleFromUrl(url: String, label: String) {
+        viewModelScope.launch {
+            openSubtitlesClient.downloadDirectSubtitleUrl(url, label)
+                .onSuccess { uri ->
+                    playerEngine.attachSubtitle(uri, label)
+                    emitToast("Legenda aplicada com sucesso!")
+                }
+                .onFailure { err ->
+                    emitToast(err.message ?: "Não foi possível carregar o link da legenda.")
+                }
+        }
+    }
 
     fun clearSubtitle() = playerEngine.clearSubtitle()
 
-    fun searchOpenSubtitles(query: String, imdbId: String?) {
+    fun searchOpenSubtitles(
+        query: String,
+        imdbId: String?,
+        languagesCsv: String = "pt-br,pt",
+    ) {
         viewModelScope.launch {
             _isSearchingSubtitles.value = true
             openSubtitlesClient.searchSubtitles(
                 query = query,
                 imdbId = imdbId,
                 apiKey = curationRepository.getOpenSubtitlesApiKey(),
+                languages = languagesCsv,
             ).onSuccess { list ->
                 _openSubtitleResults.value = list
-                if (list.isEmpty()) emitToast("Nenhuma legenda encontrada no OpenSubtitles.")
+                if (list.isEmpty()) {
+                    emitToast("Nenhuma legenda encontrada para \"$query\". Tente apenas o nome do filme/série ou carregue um arquivo .srt.")
+                }
             }.onFailure { err ->
-                emitToast(err.message ?: "Erro ao buscar legendas.")
+                emitToast(err.message ?: "Não foi possível buscar legendas online agora.")
             }
             _isSearchingSubtitles.value = false
         }
@@ -2216,8 +2472,7 @@ class MinhaTvViewModel(
     fun applyOpenSubtitle(candidate: OpenSubtitleCandidate) {
         viewModelScope.launch {
             openSubtitlesClient.downloadSubtitleToCache(
-                fileId = candidate.fileId,
-                fileName = candidate.fileName,
+                candidate = candidate,
                 apiKey = curationRepository.getOpenSubtitlesApiKey(),
             ).onSuccess { uri ->
                 playerEngine.attachSubtitle(uri, candidate.fileName)
@@ -2360,6 +2615,44 @@ class MinhaTvViewModel(
             .onFailure { err ->
                 emitToast(err.message ?: "Abra Transmitir / Espelhar Tela nas configurações do Android.")
             }
+    }
+
+    fun openConnectionAndSharingSettings() {
+        nearbyTvDiscoveryManager
+            .openConnectionAndSharingSettings()
+            .onSuccess { emitToast(it) }
+            .onFailure { emitToast(it.message ?: "Abra Configurações > Conexão e compartilhamento > Transmitir.") }
+    }
+
+    fun openWifiSettings() {
+        nearbyTvDiscoveryManager
+            .openWifiSettings()
+            .onSuccess { emitToast(it) }
+            .onFailure { emitToast(it.message ?: "Abra as configurações de Wi-Fi.") }
+    }
+
+    fun openLocationSettings() {
+        nearbyTvDiscoveryManager
+            .openLocationSettings()
+            .onSuccess { emitToast(it) }
+            .onFailure { emitToast(it.message ?: "Abra as configurações de Localização (GPS).") }
+    }
+
+    fun toggleTvWebReceiver(enable: Boolean) {
+        if (enable) {
+            val watchItem = _activeWatchItem.value
+            val ch = activeChannel.value
+            if (watchItem != null) {
+                localServer.setNowPlayingForTv(watchItem.title, watchItem.streamUrl, watchItem.groupTitle)
+            } else if (ch != null) {
+                localServer.setNowPlayingForTv(ch.name, ch.bestUrl.ifBlank { ch.url }, ch.groupTitle)
+            }
+            localServer.start(allowLan = true)
+            emitToast("Transmissão Wi-Fi para TV ativada! Abra o endereço no navegador da sua Smart TV.")
+        } else {
+            localServer.start(allowLan = false)
+            emitToast("Transmissão Wi-Fi para TV desativada.")
+        }
     }
 
     fun disconnectTvMirroring() {

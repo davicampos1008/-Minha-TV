@@ -49,6 +49,24 @@ data class VideoQualityTrack(
     val isSelected: Boolean,
 )
 
+data class EmbeddedSubtitleTrack(
+    val id: String,
+    val label: String,
+    val language: String,
+    val groupIndex: Int,
+    val trackIndex: Int,
+    val isSelected: Boolean,
+)
+
+data class EmbeddedAudioTrack(
+    val id: String,
+    val label: String,
+    val language: String,
+    val groupIndex: Int,
+    val trackIndex: Int,
+    val isSelected: Boolean,
+)
+
 data class PlayerUiState(
     val isPlaying: Boolean = false,
     val isBuffering: Boolean = false,
@@ -61,6 +79,9 @@ data class PlayerUiState(
     val activeStreamUrl: String = "",
     val activeSubtitleLabel: String? = null,
     val videoQualities: List<VideoQualityTrack> = emptyList(),
+    val embeddedSubtitles: List<EmbeddedSubtitleTrack> = emptyList(),
+    val embeddedAudioTracks: List<EmbeddedAudioTrack> = emptyList(),
+    val subtitlesEnabled: Boolean = true,
     val error: PlayerDiagnostics? = null,
 )
 
@@ -137,7 +158,23 @@ class MinhaTvPlayerEngine(
             override fun onTracksChanged(tracks: Tracks) {
                 lastTracks = tracks
                 val qualities = extractVideoQualities(tracks)
-                _uiState.update { it.copy(videoQualities = qualities) }
+                val textTracks = extractEmbeddedSubtitles(tracks)
+                val audioTracks = extractEmbeddedAudioTracks(tracks)
+                val selectedEmbeddedText = textTracks.firstOrNull { it.isSelected }?.label
+                _uiState.update { cur ->
+                    val effectiveSubtitleLabel =
+                        when {
+                            activeSubtitles.isNotEmpty() -> cur.activeSubtitleLabel
+                            !cur.subtitlesEnabled -> null
+                            else -> selectedEmbeddedText
+                        }
+                    cur.copy(
+                        videoQualities = qualities,
+                        embeddedSubtitles = textTracks,
+                        embeddedAudioTracks = audioTracks,
+                        activeSubtitleLabel = effectiveSubtitleLabel,
+                    )
+                }
             }
 
             override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
@@ -174,6 +211,13 @@ class MinhaTvPlayerEngine(
                 .setVideoScalingMode(C.VIDEO_SCALING_MODE_SCALE_TO_FIT)
                 .build()
                 .apply {
+                    trackSelectionParameters =
+                        trackSelectionParameters
+                            .buildUpon()
+                            .setPreferredAudioLanguages("pt-BR", "pt", "por")
+                            .setPreferredTextLanguages("pt-BR", "pt", "por", "pob")
+                            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                            .build()
                     addListener(listener)
                     playWhenReady = true
                 }
@@ -225,7 +269,7 @@ class MinhaTvPlayerEngine(
         val detectedMime =
             mimeType ?: when {
                 uri.toString().lowercase().contains(".vtt") -> MimeTypes.TEXT_VTT
-                uri.toString().lowercase().contains(".ass") -> MimeTypes.TEXT_SSA
+                uri.toString().lowercase().contains(".ass") || uri.toString().lowercase().contains(".ssa") -> MimeTypes.TEXT_SSA
                 else -> MimeTypes.APPLICATION_SUBRIP
             }
         val config =
@@ -233,21 +277,74 @@ class MinhaTvPlayerEngine(
                 .setMimeType(detectedMime)
                 .setLanguage("pt")
                 .setLabel(label)
-                .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+                .setSelectionFlags(C.SELECTION_FLAG_DEFAULT or C.SELECTION_FLAG_FORCED)
                 .build()
         activeSubtitles = listOf(config)
+        exoPlayer?.let { player ->
+            player.trackSelectionParameters =
+                player.trackSelectionParameters
+                    .buildUpon()
+                    .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                    .build()
+        }
         val curPos = exoPlayer?.currentPosition ?: 0L
-        _uiState.update { it.copy(activeSubtitleLabel = label) }
+        _uiState.update { it.copy(activeSubtitleLabel = label, subtitlesEnabled = true) }
         if (activeMediaUrl.isNotBlank()) {
             playUrlInternal(activeMediaUrl, activeHeaders, resumeMs = curPos)
         }
     }
 
+    fun selectEmbeddedSubtitle(track: EmbeddedSubtitleTrack?) {
+        val player = exoPlayer ?: return
+        val builder = player.trackSelectionParameters.buildUpon()
+        if (track == null) {
+            activeSubtitles = emptyList()
+            builder.clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+            player.trackSelectionParameters = builder.build()
+            _uiState.update { it.copy(activeSubtitleLabel = null, subtitlesEnabled = false) }
+        } else {
+            val textGroups = lastTracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }
+            val targetGroup: TrackGroup? = textGroups.getOrNull(track.groupIndex)?.mediaTrackGroup
+            builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            if (targetGroup != null) {
+                builder.setOverrideForType(TrackSelectionOverride(targetGroup, track.trackIndex))
+            }
+            player.trackSelectionParameters = builder.build()
+            _uiState.update { it.copy(activeSubtitleLabel = track.label, subtitlesEnabled = true) }
+        }
+    }
+
+    fun selectEmbeddedAudio(track: EmbeddedAudioTrack?) {
+        val player = exoPlayer ?: return
+        val builder = player.trackSelectionParameters.buildUpon()
+        if (track == null) {
+            builder.clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+        } else {
+            val audioGroups = lastTracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
+            val targetGroup: TrackGroup? = audioGroups.getOrNull(track.groupIndex)?.mediaTrackGroup
+            if (targetGroup != null) {
+                builder.setOverrideForType(TrackSelectionOverride(targetGroup, track.trackIndex))
+            }
+        }
+        player.trackSelectionParameters = builder.build()
+    }
+
     fun clearSubtitle() {
+        val hadExternal = activeSubtitles.isNotEmpty()
         activeSubtitles = emptyList()
+        exoPlayer?.let { player ->
+            player.trackSelectionParameters =
+                player.trackSelectionParameters
+                    .buildUpon()
+                    .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                    .build()
+        }
         val curPos = exoPlayer?.currentPosition ?: 0L
-        _uiState.update { it.copy(activeSubtitleLabel = null) }
-        if (activeMediaUrl.isNotBlank()) {
+        _uiState.update { it.copy(activeSubtitleLabel = null, subtitlesEnabled = false) }
+        if (hadExternal && activeMediaUrl.isNotBlank()) {
             playUrlInternal(activeMediaUrl, activeHeaders, resumeMs = curPos)
         }
     }
@@ -352,6 +449,9 @@ class MinhaTvPlayerEngine(
                 error = null,
                 activeStreamUrl = streamUrl,
                 videoQualities = emptyList(),
+                embeddedSubtitles = emptyList(),
+                embeddedAudioTracks = emptyList(),
+                activeSubtitleLabel = if (activeSubtitles.isNotEmpty()) it.activeSubtitleLabel else null,
             )
         }
         val mediaSource = mediaSourceFactory.createMediaSource(mediaItemBuilder.build())
@@ -441,6 +541,76 @@ class MinhaTvPlayerEngine(
         }
         return out.sortedByDescending { it.height * 10_000 + it.bitrate }
     }
+
+    private fun extractEmbeddedSubtitles(tracks: Tracks): List<EmbeddedSubtitleTrack> {
+        val out = mutableListOf<EmbeddedSubtitleTrack>()
+        val textGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }
+        textGroups.forEachIndexed { gIdx, group ->
+            for (tIdx in 0 until group.length) {
+                if (!group.isTrackSupported(tIdx)) continue
+                val fmt = group.getTrackFormat(tIdx)
+                val lang = fmt.language.orEmpty().trim()
+                val displayLang = formatTrackLanguage(lang)
+                val label =
+                    listOfNotNull(
+                        fmt.label?.takeIf { it.isNotBlank() },
+                        displayLang.takeIf { it.isNotBlank() && fmt.label?.contains(it, ignoreCase = true) != true },
+                    ).joinToString(" • ").ifBlank { "Legenda #${out.size + 1}" }
+                out +=
+                    EmbeddedSubtitleTrack(
+                        id = "txt:$gIdx:$tIdx",
+                        label = label,
+                        language = lang,
+                        groupIndex = gIdx,
+                        trackIndex = tIdx,
+                        isSelected = group.isTrackSelected(tIdx),
+                    )
+            }
+        }
+        return out
+    }
+
+    private fun extractEmbeddedAudioTracks(tracks: Tracks): List<EmbeddedAudioTrack> {
+        val out = mutableListOf<EmbeddedAudioTrack>()
+        val audioGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
+        audioGroups.forEachIndexed { gIdx, group ->
+            for (tIdx in 0 until group.length) {
+                if (!group.isTrackSupported(tIdx)) continue
+                val fmt = group.getTrackFormat(tIdx)
+                val lang = fmt.language.orEmpty().trim()
+                val displayLang = formatTrackLanguage(lang)
+                val label =
+                    listOfNotNull(
+                        fmt.label?.takeIf { it.isNotBlank() },
+                        displayLang.takeIf { it.isNotBlank() && fmt.label?.contains(it, ignoreCase = true) != true },
+                    ).joinToString(" • ").ifBlank { "Áudio #${out.size + 1}" }
+                out +=
+                    EmbeddedAudioTrack(
+                        id = "aud:$gIdx:$tIdx",
+                        label = label,
+                        language = lang,
+                        groupIndex = gIdx,
+                        trackIndex = tIdx,
+                        isSelected = group.isTrackSelected(tIdx),
+                    )
+            }
+        }
+        return out
+    }
+
+    private fun formatTrackLanguage(code: String): String =
+        when (code.lowercase()) {
+            "pt-br", "pt_br", "pob", "pb" -> "Português (BR)"
+            "pt", "por" -> "Português"
+            "en", "eng" -> "Inglês"
+            "es", "spa" -> "Espanhol"
+            "ja", "jpn" -> "Japonês"
+            "fr", "fra", "fre" -> "Francês"
+            "it", "ita" -> "Italiano"
+            "de", "deu", "ger" -> "Alemão"
+            "" -> ""
+            else -> code.uppercase()
+        }
 
     fun togglePlayPause() {
         val player = exoPlayer ?: return

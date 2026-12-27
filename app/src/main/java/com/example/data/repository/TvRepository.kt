@@ -291,7 +291,28 @@ class TvRepository(
                     error(msg)
                 }
 
-                val validParsed = parsed.channels.filter { it.securityReport.level != SecurityLevel.DANGEROUS }
+                val catalogEntry = CategorizedPlaylistCatalog.findEntryForSource(source)
+                val effectiveLangFilter = catalogEntry?.languageFilter ?: LanguageFilterOption.ALL
+                val sourceHint = "${source.name} $url"
+                val isPtSource =
+                    catalogEntry?.section == PlaylistLanguageSection.PORTUGUESE &&
+                        effectiveLangFilter == LanguageFilterOption.ALL ||
+                        StreamLanguageClassifier.isPortugueseSourceHint(sourceHint)
+
+                val validParsed =
+                    parsed.channels.filter { ch ->
+                        if (ch.securityReport.level == SecurityLevel.DANGEROUS) return@filter false
+                        if (effectiveLangFilter == LanguageFilterOption.ALL) return@filter true
+                        StreamLanguageClassifier.matches(
+                            name = ch.name,
+                            groupTitle = ch.groupTitle,
+                            tvgId = ch.tvgId,
+                            rawExtinf = ch.rawExtinf,
+                            url = ch.url,
+                            sourceHint = if (effectiveLangFilter == LanguageFilterOption.ALL) sourceHint else "",
+                            filter = effectiveLangFilter,
+                        )
+                    }
                 val existing = dao.getChannelsBySource(sourceId)
                 val existingByUrl = existing.associateBy { it.url }
 
@@ -301,6 +322,32 @@ class TvRepository(
                 val toUpsert = mutableListOf<ChannelEntity>()
 
                 validParsed.forEach { parsedCh ->
+                    val enrichedExtinf =
+                        if (isPtSource && !parsedCh.rawExtinf.contains("tvg-language=", ignoreCase = true)) {
+                            if (parsedCh.rawExtinf.isBlank()) "tvg-language=\"por\""
+                            else "${parsedCh.rawExtinf} tvg-language=\"por\""
+                        } else {
+                            parsedCh.rawExtinf
+                        }
+                    val langClass =
+                        StreamLanguageClassifier.classify(
+                            name = parsedCh.name,
+                            groupTitle = parsedCh.groupTitle,
+                            tvgId = parsedCh.tvgId,
+                            rawExtinf = enrichedExtinf,
+                            url = parsedCh.url,
+                            sourceHint = if (isPtSource) sourceHint else "",
+                        )
+                    val categorizedGroup =
+                        if (catalogEntry != null) {
+                            CategorizedPlaylistCatalog.formatCategorizedGroupTitle(
+                                rawGroup = parsedCh.groupTitle,
+                                classification = langClass,
+                                entry = catalogEntry,
+                            )
+                        } else {
+                            parsedCh.groupTitle
+                        }
                     val old = existingByUrl[parsedCh.url]
                     if (old != null) {
                         updated++
@@ -308,11 +355,11 @@ class TvRepository(
                             old.copy(
                                 name = parsedCh.name,
                                 logoUrl = parsedCh.logoUrl,
-                                groupTitle = parsedCh.groupTitle,
+                                groupTitle = categorizedGroup,
                                 tvgId = parsedCh.tvgId,
                                 userAgent = parsedCh.userAgent,
                                 referrer = parsedCh.referrer,
-                                rawExtinf = parsedCh.rawExtinf,
+                                rawExtinf = enrichedExtinf,
                                 securityLevel = parsedCh.securityReport.level,
                                 securitySummary = parsedCh.securityReport.summary,
                                 normKey = M3uDoctorAnalyzer.normalizeChannelKey(parsedCh.name),
@@ -326,11 +373,11 @@ class TvRepository(
                                 name = parsedCh.name,
                                 url = parsedCh.url,
                                 logoUrl = parsedCh.logoUrl,
-                                groupTitle = parsedCh.groupTitle,
+                                groupTitle = categorizedGroup,
                                 tvgId = parsedCh.tvgId,
                                 userAgent = parsedCh.userAgent,
                                 referrer = parsedCh.referrer,
-                                rawExtinf = parsedCh.rawExtinf,
+                                rawExtinf = enrichedExtinf,
                                 securityLevel = parsedCh.securityReport.level,
                                 securitySummary = parsedCh.securityReport.summary,
                                 normKey = M3uDoctorAnalyzer.normalizeChannelKey(parsedCh.name),
@@ -357,6 +404,113 @@ class TvRepository(
                     addedCount = added,
                     updatedCount = updated,
                     totalCount = validParsed.size,
+                )
+            }
+        }
+
+    /**
+     * Registers all categorized public legal IPTV playlists (14 Português subcategories + 15 Outras Línguas)
+     * idempotently into `playlist_sources`. Uses SharedPreferences so user deletions are respected unless `force = true`.
+     */
+    suspend fun seedCategorizedPublicPlaylistsIfNeeded(force: Boolean = false): Int =
+        withContext(Dispatchers.IO) {
+            val prefs = context.getSharedPreferences("minhatv_catalog_prefs", Context.MODE_PRIVATE)
+            if (!force && prefs.getBoolean("categorized_public_seeded_v1", false)) {
+                return@withContext 0
+            }
+            val existing = dao.getAllSourcesSync()
+            val existingKeys = existing.map { "${it.name.lowercase()}|${it.sourceUrl.orEmpty().lowercase()}" }.toMutableSet()
+            var inserted = 0
+            val now = System.currentTimeMillis()
+            CategorizedPlaylistCatalog.ALL_ENTRIES.forEach { entry ->
+                val key = "${entry.name.lowercase()}|${entry.url.lowercase()}"
+                if (key !in existingKeys) {
+                    dao.insertSource(
+                        PlaylistSourceEntity(
+                            name = entry.name,
+                            sourceUrl = entry.url,
+                            autoUpdate = false,
+                            updateIntervalHours = 24,
+                            lastUpdatedAt = now,
+                            lastError = null,
+                            channelCount = 0,
+                        ),
+                    )
+                    existingKeys += key
+                    inserted++
+                }
+            }
+            prefs.edit().putBoolean("categorized_public_seeded_v1", true).apply()
+            inserted
+        }
+
+    /**
+     * Refreshes/downloads channels for all categorized public sources belonging to [section]
+     * (Português subcategories, Outras Línguas, or both if null), preserving language separation.
+     */
+    suspend fun loadCategorizedSectionSources(
+        section: PlaylistLanguageSection?,
+        onlyFirstBootCore: Boolean = false,
+        onProgress: (BatchLinkImportProgress) -> Unit = {},
+    ): Result<ImportSummary> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                seedCategorizedPublicPlaylistsIfNeeded(force = false)
+                val allSources = dao.getAllSourcesSync()
+                val targets =
+                    allSources.mapNotNull { src ->
+                        val entry = CategorizedPlaylistCatalog.findEntryForSource(src) ?: return@mapNotNull null
+                        if (section != null && entry.section != section) return@mapNotNull null
+                        if (onlyFirstBootCore && !entry.autoSyncOnFirstBoot) return@mapNotNull null
+                        src to entry
+                    }
+                if (targets.isEmpty()) {
+                    error("Nenhuma playlist categorizada encontrada para sincronizar.")
+                }
+
+                var importedTotal = 0
+                var failedCount = 0
+                targets.forEachIndexed { idx, (src, entry) ->
+                    onProgress(
+                        BatchLinkImportProgress(
+                            isRunning = true,
+                            currentIndex = idx,
+                            totalLinks = targets.size,
+                            currentUrl = entry.name,
+                            importedChannels = importedTotal,
+                            failedLinks = failedCount,
+                        ),
+                    )
+                    refreshSource(src.id)
+                        .onSuccess { summary -> importedTotal += summary.totalCount }
+                        .onFailure { failedCount++ }
+                }
+                onProgress(
+                    BatchLinkImportProgress(
+                        isRunning = false,
+                        currentIndex = targets.size,
+                        totalLinks = targets.size,
+                        currentUrl = "",
+                        importedChannels = importedTotal,
+                        failedLinks = failedCount,
+                    ),
+                )
+
+                val sectionLabel =
+                    when (section) {
+                        PlaylistLanguageSection.PORTUGUESE -> "Português • Subcategorias"
+                        PlaylistLanguageSection.OTHER_LANGUAGES -> "Outras Línguas"
+                        null -> "Todas as Playlists Categorizadas"
+                    }
+                ImportSummary(
+                    sourceName = sectionLabel,
+                    importedCount = importedTotal,
+                    blockedDangerCount = 0,
+                    warningCount = 0,
+                    warnings = emptyList(),
+                    sourceSecurity = SecurityReport(SecurityLevel.SAFE, 100, listOf("Listas públicas oficiais"), "Listas públicas"),
+                    linksProcessedCount = targets.size,
+                    failedLinksCount = failedCount,
                 )
             }
         }

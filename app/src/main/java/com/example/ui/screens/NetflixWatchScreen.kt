@@ -69,7 +69,9 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.example.R
 import com.example.data.local.UserProfileEntity
+import com.example.domain.LanguageFilterOption
 import com.example.domain.NetflixCatalogSnapshot
+import com.example.domain.StreamLanguageClassifier
 import com.example.domain.WatchMediaCategory
 import com.example.domain.WatchMediaItem
 import com.example.domain.WatchPlaylistOption
@@ -113,14 +115,78 @@ fun NetflixWatchScreen(
 ) {
     var showSearchBar by remember { mutableStateOf(false) }
     var showPlaylistDropdown by remember { mutableStateOf(false) }
+    var selectedLanguageFilter by remember { mutableStateOf(LanguageFilterOption.ALL) }
     var detailItem by remember { mutableStateOf<WatchMediaItem?>(null) }
     var detailSeries by remember { mutableStateOf<WatchSeriesGroup?>(null) }
 
+    val displayCatalog =
+        remember(catalog, selectedLanguageFilter) {
+            if (selectedLanguageFilter == LanguageFilterOption.ALL) {
+                catalog
+            } else {
+                fun matchesItem(item: WatchMediaItem): Boolean =
+                    StreamLanguageClassifier.matches(
+                        name = item.title,
+                        groupTitle = item.groupTitle,
+                        url = item.streamUrl,
+                        sourceHint = catalog.sourceLabel,
+                        filter = selectedLanguageFilter,
+                    )
+
+                val filteredAll = catalog.allItems.filter(::matchesItem)
+                val filteredLive = catalog.liveChannels.filter(::matchesItem)
+                val filteredMovies = catalog.movies.filter(::matchesItem)
+                val filteredSeries =
+                    catalog.seriesGroups.mapNotNull { series ->
+                        val filteredSeasons =
+                            series.seasons.mapValues { (_, eps) -> eps.filter(::matchesItem) }
+                                .filterValues { it.isNotEmpty() }
+                        if (filteredSeasons.isEmpty()) null
+                        else series.copy(
+                            seasons = filteredSeasons,
+                            representativeItem = filteredSeasons.values.flatten().first(),
+                        )
+                    }
+                val filteredShelves =
+                    catalog.shelves.mapNotNull { shelf ->
+                        val items = shelf.items.filter(::matchesItem)
+                        if (items.isEmpty()) null else shelf.copy(items = items)
+                    }
+                val filteredMovieShelves =
+                    catalog.movieShelves.mapNotNull { shelf ->
+                        val items = shelf.items.filter(::matchesItem)
+                        if (items.isEmpty()) null else shelf.copy(items = items)
+                    }
+                val filteredMyList = catalog.myListItems.filter(::matchesItem)
+                val filteredContinue = catalog.continueWatching.filter(::matchesItem)
+                val filteredTopTen = catalog.topTenItems.filter(::matchesItem)
+                val filteredHero =
+                    catalog.heroItem?.takeIf(::matchesItem)
+                        ?: filteredMovies.firstOrNull()
+                        ?: filteredSeries.firstOrNull()?.representativeItem
+                        ?: filteredLive.firstOrNull()
+                        ?: filteredAll.firstOrNull()
+
+                catalog.copy(
+                    heroItem = filteredHero,
+                    continueWatching = filteredContinue,
+                    myListItems = filteredMyList,
+                    topTenItems = filteredTopTen,
+                    liveChannels = filteredLive,
+                    movies = filteredMovies,
+                    seriesGroups = filteredSeries,
+                    allItems = filteredAll,
+                    shelves = filteredShelves,
+                    movieShelves = filteredMovieShelves,
+                )
+            }
+        }
+
     val searchResults =
-        remember(searchQuery, catalog.allItems) {
+        remember(searchQuery, displayCatalog.allItems) {
             val q = searchQuery.trim().lowercase()
             if (q.isBlank()) emptyList()
-            else catalog.allItems.filter {
+            else displayCatalog.allItems.filter {
                 it.title.lowercase().contains(q) ||
                     it.groupTitle.lowercase().contains(q) ||
                     (it.seriesTitle?.lowercase()?.contains(q) == true)
@@ -142,7 +208,7 @@ fun NetflixWatchScreen(
     if (detailItem != null) {
         val matchingSeries =
             if (detailItem!!.category == WatchMediaCategory.SERIES) {
-                catalog.seriesGroups.firstOrNull { grp ->
+                displayCatalog.seriesGroups.firstOrNull { grp ->
                     grp.seasons.values.flatten().any { it.itemKey == detailItem!!.itemKey }
                 }
             } else {
@@ -433,10 +499,10 @@ fun NetflixWatchScreen(
                             val selected = selectedSection == sec
                             val countSuffix =
                                 when (sec) {
-                                    WatchSection.LIVE -> if (catalog.liveChannels.isNotEmpty()) " (${catalog.liveChannels.size})" else ""
-                                    WatchSection.MOVIES -> if (catalog.movies.isNotEmpty()) " (${catalog.movies.size})" else ""
-                                    WatchSection.SERIES -> if (catalog.seriesGroups.isNotEmpty()) " (${catalog.seriesGroups.size})" else ""
-                                    WatchSection.MY_LIST -> if (catalog.myListItems.isNotEmpty()) " (${catalog.myListItems.size})" else ""
+                                    WatchSection.LIVE -> if (displayCatalog.liveChannels.isNotEmpty()) " (${displayCatalog.liveChannels.size})" else ""
+                                    WatchSection.MOVIES -> if (displayCatalog.movies.isNotEmpty()) " (${displayCatalog.movies.size})" else ""
+                                    WatchSection.SERIES -> if (displayCatalog.seriesGroups.isNotEmpty()) " (${displayCatalog.seriesGroups.size})" else ""
+                                    WatchSection.MY_LIST -> if (displayCatalog.myListItems.isNotEmpty()) " (${displayCatalog.myListItems.size})" else ""
                                     WatchSection.HOME -> ""
                                 }
                             FilterChip(
@@ -466,6 +532,48 @@ fun NetflixWatchScreen(
                             )
                         }
                     }
+
+                    // Compact Language Filter Strip (Português / Legendados / Outros)
+                    if (catalog.allItems.isNotEmpty()) {
+                        Row(
+                            modifier =
+                                Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState())
+                                    .padding(start = 14.dp, end = 14.dp, bottom = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            LanguageFilterOption.entries.forEach { langOpt ->
+                                val selected = selectedLanguageFilter == langOpt
+                                FilterChip(
+                                    selected = selected,
+                                    onClick = { selectedLanguageFilter = langOpt },
+                                    label = {
+                                        Text(
+                                            text = langOpt.shortLabel,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        )
+                                    },
+                                    colors =
+                                        FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = ElectricCyan.copy(alpha = 0.22f),
+                                            selectedLabelColor = ElectricCyan,
+                                            containerColor = CinemaSurface,
+                                            labelColor = SilverMuted,
+                                        ),
+                                    border =
+                                        FilterChipDefaults.filterChipBorder(
+                                            enabled = true,
+                                            selected = selected,
+                                            borderColor = CinemaBorder,
+                                            selectedBorderColor = ElectricCyan,
+                                        ),
+                                    modifier = Modifier.testTag("watch_lang_filter_${langOpt.name.lowercase()}"),
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -489,16 +597,29 @@ fun NetflixWatchScreen(
                 onOpenAdmDrawer = onOpenAdmDrawer,
                 modifier = Modifier.weight(1f),
             )
+        } else if (displayCatalog.allItems.isEmpty()) {
+            Box(modifier = Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.padding(24.dp),
+                ) {
+                    SectionEmptyMessage("Nenhum item em \"${selectedLanguageFilter.label}\" nesta playlist.")
+                    OutlinedButton(onClick = { selectedLanguageFilter = LanguageFilterOption.ALL }) {
+                        Text("Mostrar todos os idiomas", color = ElectricCyan)
+                    }
+                }
+            }
         } else if (selectedSection == WatchSection.LIVE) {
             // Dedicated IPTV Channel App format (numbered TV channels + category/subdivision rail)
-            if (catalog.liveChannels.isEmpty()) {
+            if (displayCatalog.liveChannels.isEmpty()) {
                 Box(modifier = Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
-                    SectionEmptyMessage("Nenhum canal ao vivo encontrado em \"${catalog.sourceLabel}\".")
+                    SectionEmptyMessage("Nenhum canal ao vivo encontrado em \"${displayCatalog.sourceLabel}\".")
                 }
             } else {
                 IptvChannelsGuideView(
-                    playlistName = catalog.sourceLabel,
-                    channels = catalog.liveChannels,
+                    playlistName = displayCatalog.sourceLabel,
+                    channels = displayCatalog.liveChannels,
                     onPlayChannel = onPlayItem,
                     onToggleMyList = onToggleMyList,
                     onOpenInfo = { detailItem = it },
@@ -514,11 +635,11 @@ fun NetflixWatchScreen(
                 when (selectedSection) {
                     WatchSection.HOME -> {
                         // Netflix Cinema Hero Billboard (prefers Movies/Series; fallback to Live)
-                        catalog.heroItem?.let { hero ->
+                        displayCatalog.heroItem?.let { hero ->
                             item(key = "hero_billboard") {
                                 NetflixHeroBillboard(
                                     item = hero,
-                                    playlistLabel = catalog.sourceLabel,
+                                    playlistLabel = displayCatalog.sourceLabel,
                                     onPlay = { onPlayItem(hero) },
                                     onToggleMyList = { onToggleMyList(hero) },
                                     onOpenInfo = { detailItem = hero },
@@ -527,11 +648,11 @@ fun NetflixWatchScreen(
                         }
 
                         // Continue Watching for Active Profile
-                        if (catalog.continueWatching.isNotEmpty()) {
+                        if (displayCatalog.continueWatching.isNotEmpty()) {
                             item(key = "continue_watching_shelf") {
                                 ContinueWatchingShelf(
                                     profileName = activeProfile?.name ?: "você",
-                                    items = catalog.continueWatching,
+                                    items = displayCatalog.continueWatching,
                                     onPlay = onPlayItem,
                                     onRemove = onRemoveContinueWatching,
                                 )
@@ -539,10 +660,10 @@ fun NetflixWatchScreen(
                         }
 
                         // Live Channels rendered in IPTV Channel App Guide format (distinct from Netflix movie posters)
-                        if (catalog.liveChannels.isNotEmpty()) {
+                        if (displayCatalog.liveChannels.isNotEmpty()) {
                             item(key = "home_live_tv_guide_strip") {
                                 HomeLiveTvGuideStrip(
-                                    channels = catalog.liveChannels,
+                                    channels = displayCatalog.liveChannels,
                                     onPlayChannel = onPlayItem,
                                     onToggleMyList = onToggleMyList,
                                     onOpenInfo = { detailItem = it },
@@ -552,10 +673,10 @@ fun NetflixWatchScreen(
                         }
 
                         // My List quick row
-                        if (catalog.myListItems.isNotEmpty()) {
+                        if (displayCatalog.myListItems.isNotEmpty()) {
                             item(key = "home_my_list_shelf") {
                                 NetflixHorizontalShelf(
-                                    shelf = WatchShelf("my_list", "Minha Lista", catalog.myListItems, isLandscape = false),
+                                    shelf = WatchShelf("my_list", "Minha Lista", displayCatalog.myListItems, isLandscape = false),
                                     onPlay = onPlayItem,
                                     onOpenInfo = { detailItem = it },
                                 )
@@ -563,11 +684,11 @@ fun NetflixWatchScreen(
                         }
 
                         // Top 10 Ranked Row (Netflix style)
-                        if (catalog.topTenItems.size >= 3) {
+                        if (displayCatalog.topTenItems.size >= 3) {
                             item(key = "top_ten_shelf") {
                                 TopTenShelf(
-                                    playlistName = catalog.sourceLabel,
-                                    items = catalog.topTenItems,
+                                    playlistName = displayCatalog.sourceLabel,
+                                    items = displayCatalog.topTenItems,
                                     onPlay = onPlayItem,
                                     onOpenInfo = { detailItem = it },
                                 )
@@ -576,7 +697,7 @@ fun NetflixWatchScreen(
 
                         // Categorized Netflix Cinema Shelves (Movies, Series & Non-Live categories)
                         val cinemaShelves =
-                            catalog.shelves.filter { shelf ->
+                            displayCatalog.shelves.filter { shelf ->
                                 shelf.id != "live_now" && !shelf.items.all { it.isLive }
                             }
                         items(cinemaShelves, key = { it.id }) { shelf ->
@@ -585,7 +706,7 @@ fun NetflixWatchScreen(
                                 onPlay = onPlayItem,
                                 onOpenInfo = { item ->
                                     if (item.category == WatchMediaCategory.SERIES) {
-                                        val s = catalog.seriesGroups.firstOrNull { g ->
+                                        val s = displayCatalog.seriesGroups.firstOrNull { g ->
                                             g.seasons.values.flatten().any { it.itemKey == item.itemKey }
                                         }
                                         if (s != null) detailSeries = s else detailItem = item
@@ -602,31 +723,31 @@ fun NetflixWatchScreen(
                     }
 
                     WatchSection.MOVIES -> {
-                        if (catalog.movies.isEmpty()) {
+                        if (displayCatalog.movies.isEmpty()) {
                             item(key = "empty_movies") {
-                                SectionEmptyMessage("Nenhum filme encontrado em \"${catalog.sourceLabel}\".")
+                                SectionEmptyMessage("Nenhum filme encontrado em \"${displayCatalog.sourceLabel}\".")
                             }
                         } else {
                             // Dedicated Netflix Movie Hero Billboard
                             val featuredMovie =
-                                catalog.movies.maxByOrNull {
+                                displayCatalog.movies.maxByOrNull {
                                     it.score + (if (it.posterUrl.isNotBlank()) 40.0 else 0.0)
-                                } ?: catalog.movies.first()
+                                } ?: displayCatalog.movies.first()
                             item(key = "movies_hero_billboard") {
                                 NetflixHeroBillboard(
                                     item = featuredMovie,
-                                    playlistLabel = "Filmes • ${catalog.sourceLabel}",
+                                    playlistLabel = "Filmes • ${displayCatalog.sourceLabel}",
                                     onPlay = { onPlayItem(featuredMovie) },
                                     onToggleMyList = { onToggleMyList(featuredMovie) },
                                     onOpenInfo = { detailItem = featuredMovie },
                                 )
                             }
 
-                            if (catalog.movies.size >= 3) {
+                            if (displayCatalog.movies.size >= 3) {
                                 item(key = "movies_top_ten_shelf") {
                                     TopTenShelf(
-                                        playlistName = "Filmes em ${catalog.sourceLabel}",
-                                        items = catalog.movies.sortedByDescending { it.score }.take(10),
+                                        playlistName = "Filmes em ${displayCatalog.sourceLabel}",
+                                        items = displayCatalog.movies.sortedByDescending { it.score }.take(10),
                                         onPlay = onPlayItem,
                                         onOpenInfo = { detailItem = it },
                                     )
@@ -634,7 +755,7 @@ fun NetflixWatchScreen(
                             }
 
                             // Netflix 2:3 Poster Rows by Genre / Subdivision
-                            items(catalog.movieShelves, key = { it.id }) { shelf ->
+                            items(displayCatalog.movieShelves, key = { it.id }) { shelf ->
                                 NetflixHorizontalShelf(
                                     shelf = shelf.copy(isLandscape = false),
                                     onPlay = onPlayItem,
@@ -645,22 +766,22 @@ fun NetflixWatchScreen(
                     }
 
                     WatchSection.SERIES -> {
-                        if (catalog.seriesGroups.isEmpty()) {
+                        if (displayCatalog.seriesGroups.isEmpty()) {
                             item(key = "empty_series") {
-                                SectionEmptyMessage("Nenhuma série encontrada em \"${catalog.sourceLabel}\".")
+                                SectionEmptyMessage("Nenhuma série encontrada em \"${displayCatalog.sourceLabel}\".")
                             }
                         } else {
-                            val featuredSeries = catalog.seriesGroups.first()
+                            val featuredSeries = displayCatalog.seriesGroups.first()
                             item(key = "series_hero_billboard") {
                                 NetflixHeroBillboard(
                                     item = featuredSeries.representativeItem,
-                                    playlistLabel = "Séries • ${catalog.sourceLabel}",
+                                    playlistLabel = "Séries • ${displayCatalog.sourceLabel}",
                                     onPlay = { onPlayItem(featuredSeries.representativeItem) },
                                     onToggleMyList = { onToggleMyList(featuredSeries.representativeItem) },
                                     onOpenInfo = { detailSeries = featuredSeries },
                                 )
                             }
-                            items(catalog.seriesGroups, key = { it.seriesKey }) { series ->
+                            items(displayCatalog.seriesGroups, key = { it.seriesKey }) { series ->
                                 SeriesRowCard(
                                     series = series,
                                     onClick = { detailSeries = series },
@@ -671,12 +792,12 @@ fun NetflixWatchScreen(
                     }
 
                     WatchSection.MY_LIST -> {
-                        if (catalog.myListItems.isEmpty()) {
+                        if (displayCatalog.myListItems.isEmpty()) {
                             item(key = "empty_mylist") {
                                 SectionEmptyMessage("Sua Lista está vazia nesta playlist. Toque em \"+ Minha Lista\" em qualquer título.")
                             }
                         } else {
-                            items(catalog.myListItems, key = { it.itemKey }) { item ->
+                            items(displayCatalog.myListItems, key = { it.itemKey }) { item ->
                                 MyListRowCard(
                                     item = item,
                                     onPlay = { onPlayItem(item) },

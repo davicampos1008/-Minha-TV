@@ -49,8 +49,17 @@ data class LocalServerStatus(
 
     fun xtreamApiUrl(): String = "${baseUrl()}/player_api.php"
 
+    fun tvReceiverUrl(): String = "${baseUrl()}/tv"
+
     fun proxyUrlForStream(streamId: Long): String = "http://127.0.0.1:$port/proxy?streamId=$streamId"
 }
+
+data class TvCastStreamInfo(
+    val title: String = "",
+    val streamUrl: String = "",
+    val groupTitle: String = "",
+    val updatedAtMs: Long = 0L,
+)
 
 /**
  * Local loopback/LAN HTTP server providing:
@@ -80,6 +89,26 @@ class LocalPlaylistServer(
 
     private var serverSocket: ServerSocket? = null
     private var acceptJob: Job? = null
+
+    @Volatile
+    private var activeTvStream: TvCastStreamInfo = TvCastStreamInfo()
+
+    fun setNowPlayingForTv(
+        title: String,
+        streamUrl: String,
+        groupTitle: String = "",
+    ) {
+        if (streamUrl.isBlank()) return
+        activeTvStream =
+            TvCastStreamInfo(
+                title = title.ifBlank { "Minha TV" },
+                streamUrl = streamUrl,
+                groupTitle = groupTitle,
+                updatedAtMs = System.currentTimeMillis(),
+            )
+    }
+
+    fun getNowPlayingForTv(): TvCastStreamInfo = activeTvStream
 
     fun start(allowLan: Boolean = _status.value.allowLan) {
         stop()
@@ -221,12 +250,31 @@ class LocalPlaylistServer(
                     }
                 }
 
+                path == "/tv-now.json" -> {
+                    val info = activeTvStream
+                    responseBody =
+                        JSONObject().apply {
+                            put("title", info.title)
+                            put("url", info.streamUrl)
+                            put("group", info.groupTitle)
+                            put("updatedAtMs", info.updatedAtMs)
+                        }.toString()
+                    contentType = "application/json; charset=utf-8"
+                    extraHeader = "Access-Control-Allow-Origin: *\r\n"
+                }
+
+                path == "/tv" -> {
+                    responseBody = buildSmartTvReceiverHtml()
+                    contentType = "text/html; charset=utf-8"
+                }
+
                 else -> {
                     val playlists = dao.getAllCustomPlaylists()
                     val base = _status.value
                     responseBody =
                         buildString {
                             appendLine("Minha TV - Servidor Local (Curadoria & Xtream Virtual)")
+                            appendLine("- Assistir na TV (Navegador): ${base.tvReceiverUrl()}")
                             appendLine("- Curado M3U: ${base.curatedM3uUrl()}")
                             appendLine("- Curado JSON: ${base.curatedJsonUrl()}")
                             appendLine("- Xtream Virtual API: ${base.xtreamApiUrl()}")
@@ -528,4 +576,78 @@ class LocalPlaylistServer(
                 ?: "127.0.0.1"
         }.getOrDefault("127.0.0.1")
     }
+
+    private fun buildSmartTvReceiverHtml(): String =
+        """<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Minha TV • Receptor Smart TV</title>
+<style>
+  html,body{margin:0;padding:0;width:100%;height:100%;background:#06080d;color:#f8fafc;font-family:system-ui,-apple-system,sans-serif;overflow:hidden}
+  #wrap{position:relative;width:100%;height:100%;display:flex;align-items:center;justify-content:center}
+  video{width:100%;height:100%;background:#000;object-fit:contain}
+  #hud{position:absolute;top:16px;left:16px;right:16px;display:flex;justify-content:space-between;align-items:center;pointer-events:none}
+  .pill{background:rgba(12,18,28,.82);border:1px solid rgba(56,189,248,.35);padding:10px 16px;border-radius:12px;backdrop-filter:blur(8px)}
+  .title{font-size:18px;font-weight:700;color:#fff}
+  .sub{font-size:13px;color:#94a3b8;margin-top:2px}
+  #empty{position:absolute;text-align:center;padding:32px;max-width:560px}
+  #empty h1{color:#e50914;margin:0 0 10px 0;font-size:32px}
+  #empty p{color:#cbd5e1;font-size:16px;line-height:1.5}
+</style>
+<script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
+</head>
+<body>
+<div id="wrap">
+  <video id="player" controls autoplay playsinline></video>
+  <div id="hud">
+    <div class="pill">
+      <div class="title" id="chTitle">Minha TV • Conectado</div>
+      <div class="sub" id="chSub">Aguardando canal ou filme do celular...</div>
+    </div>
+  </div>
+  <div id="empty">
+    <h1>MINHA TV</h1>
+    <p>TV conectada com sucesso na rede Wi-Fi!<br/>Dê Play em qualquer canal, filme ou série no celular e o vídeo abrirá automaticamente aqui.</p>
+  </div>
+</div>
+<script>
+  const video = document.getElementById('player');
+  const titleEl = document.getElementById('chTitle');
+  const subEl = document.getElementById('chSub');
+  const emptyEl = document.getElementById('empty');
+  let currentUrl = '';
+  let hls = null;
+
+  function loadStream(url, title, group) {
+    if (!url || url === currentUrl) return;
+    currentUrl = url;
+    emptyEl.style.display = 'none';
+    titleEl.textContent = title || 'Minha TV';
+    subEl.textContent = group || 'Transmitindo pelo Wi-Fi local';
+    if (hls) { hls.destroy(); hls = null; }
+    if (window.Hls && Hls.isSupported() && (url.includes('.m3u8') || url.includes('m3u'))) {
+      hls = new Hls();
+      hls.loadSource(url);
+      hls.attachMedia(video);
+      hls.on(Hls.Events.MANIFEST_PARSED, () => video.play().catch(() => {}));
+    } else {
+      video.src = url;
+      video.play().catch(() => {});
+    }
+  }
+
+  async function poll() {
+    try {
+      const r = await fetch('/tv-now.json?t=' + Date.now(), { cache: 'no-store' });
+      const data = await r.json();
+      if (data && data.url) loadStream(data.url, data.title, data.group);
+    } catch (e) {}
+  }
+  poll();
+  setInterval(poll, 2500);
+</script>
+</body>
+</html>"""
 }

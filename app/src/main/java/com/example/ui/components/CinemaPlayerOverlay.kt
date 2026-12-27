@@ -78,6 +78,8 @@ import com.example.curation.FailoverSessionState
 import com.example.curation.OpenSubtitleCandidate
 import com.example.data.model.StreamStatus
 import com.example.domain.WatchMediaItem
+import com.example.player.EmbeddedAudioTrack
+import com.example.player.EmbeddedSubtitleTrack
 import com.example.player.MinhaTvPlayerEngine
 import com.example.player.PlayerUiState
 import com.example.player.VideoQualityTrack
@@ -123,8 +125,11 @@ fun CinemaPlayerOverlay(
     onSwitchServerManually: (Long) -> Unit,
     onPinPreferredServer: (Long, Long?) -> Unit,
     onSelectVideoQuality: (VideoQualityTrack?) -> Unit,
+    onSelectEmbeddedSubtitle: (EmbeddedSubtitleTrack?) -> Unit = { playerEngine.selectEmbeddedSubtitle(it) },
+    onSelectEmbeddedAudio: (EmbeddedAudioTrack?) -> Unit = { playerEngine.selectEmbeddedAudio(it) },
     onAttachLocalSubtitle: (Uri, String) -> Unit,
-    onSearchOpenSubtitles: (String, String?) -> Unit,
+    onAttachSubtitleUrl: (String, String) -> Unit = { _, _ -> },
+    onSearchOpenSubtitles: (String, String?, String) -> Unit,
     onApplyOpenSubtitle: (OpenSubtitleCandidate) -> Unit,
     onClearSubtitle: () -> Unit,
     isTvMirroringActive: Boolean = false,
@@ -139,7 +144,6 @@ fun CinemaPlayerOverlay(
     var showSpeedMenu by remember { mutableStateOf(false) }
     var showSubtitleDialog by remember { mutableStateOf(false) }
     var showQuickQueueDialog by remember { mutableStateOf(false) }
-    var subtitleQuery by remember(item.title) { mutableStateOf(item.title) }
     var interactionNonce by remember { mutableIntStateOf(0) }
 
     val resizeModes =
@@ -159,78 +163,22 @@ fun CinemaPlayerOverlay(
         }
     }
 
-    val localSubtitlePicker =
-        rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            if (uri != null) {
-                onAttachLocalSubtitle(uri, uri.lastPathSegment ?: "Legenda local")
-                showSubtitleDialog = false
-            }
-        }
-
     if (showSubtitleDialog) {
-        AlertDialog(
-            onDismissRequest = { showSubtitleDialog = false },
-            containerColor = CinemaSurface,
-            title = { Text("Legendas (.srt / .vtt / .ass)", color = TextPrimary, fontWeight = FontWeight.Bold) },
-            text = {
-                Column(
-                    modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    OutlinedButton(
-                        onClick = { localSubtitlePicker.launch(arrayOf("*/*")) },
-                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("cinema_subtitle_local_button"),
-                    ) {
-                        Icon(AppIcons.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Carregar legenda local")
-                    }
-                    if (playerUiState.activeSubtitleLabel != null) {
-                        TextButton(
-                            onClick = {
-                                onClearSubtitle()
-                                showSubtitleDialog = false
-                            },
-                        ) {
-                            Text("Desativar legenda (${playerUiState.activeSubtitleLabel})", color = StatusOffline)
-                        }
-                    }
-                    OutlinedTextField(
-                        value = subtitleQuery,
-                        onValueChange = { subtitleQuery = it },
-                        label = { Text("Buscar no OpenSubtitles") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Button(
-                        onClick = { onSearchOpenSubtitles(subtitleQuery, failoverState?.content?.imdbId) },
-                        enabled = !isSearchingSubtitles && subtitleQuery.isNotBlank(),
-                        colors = ButtonDefaults.buttonColors(containerColor = NetflixRed),
-                        modifier = Modifier.fillMaxWidth().height(48.dp),
-                    ) {
-                        Text(if (isSearchingSubtitles) "Buscando..." else "Buscar OpenSubtitles", color = Color.White)
-                    }
-                    openSubtitleResults.forEach { cand ->
-                        Surface(
-                            color = CinemaCard,
-                            shape = RoundedCornerShape(8.dp),
-                            modifier =
-                                Modifier.fillMaxWidth().clickable {
-                                    onApplyOpenSubtitle(cand)
-                                    showSubtitleDialog = false
-                                },
-                        ) {
-                            Column(modifier = Modifier.padding(10.dp)) {
-                                Text(cand.fileName, color = TextPrimary, style = MaterialTheme.typography.labelMedium)
-                                Text("${cand.language.uppercase()} • ${cand.release}", color = SilverMuted, style = MaterialTheme.typography.labelSmall)
-                            }
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { showSubtitleDialog = false }) { Text("Fechar", color = SilverMuted) }
-            },
+        SubtitleManagerDialog(
+            initialQuery = item.title,
+            imdbId = failoverState?.content?.imdbId,
+            playerUiState = playerUiState,
+            openSubtitleResults = openSubtitleResults,
+            isSearchingSubtitles = isSearchingSubtitles,
+            onSelectEmbeddedSubtitle = onSelectEmbeddedSubtitle,
+            onSelectEmbeddedAudio = onSelectEmbeddedAudio,
+            onAttachLocalSubtitle = onAttachLocalSubtitle,
+            onAttachSubtitleUrl = onAttachSubtitleUrl,
+            onSearchOnlineSubtitles = onSearchOpenSubtitles,
+            onApplyOnlineSubtitle = onApplyOpenSubtitle,
+            onClearSubtitle = onClearSubtitle,
+            onDismiss = { showSubtitleDialog = false },
+            accentColor = NetflixRed,
         )
     }
 
