@@ -28,8 +28,10 @@ import com.example.domain.MultiLinkExtractor
 import com.example.domain.NetflixCatalogEngine
 import com.example.domain.ParsedVodItem
 import com.example.domain.PlaylistLanguageSection
+import com.example.domain.StremioOnlineResolver
 import com.example.domain.StreamLanguageClassifier
 import com.example.domain.VodLinkKind
+import com.example.domain.VodMediaType
 import com.example.domain.VodRepositoryParser
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
@@ -1705,17 +1707,31 @@ class TvRepository(
                 if (staticSec.level == SecurityLevel.DANGEROUS) {
                     error("URL bloqueada por segurança: ${staticSec.summary}")
                 }
-                val (rawContent, finalUrl) = fetchVodContent(url, customCookie.trim())
-                val parsed = VodRepositoryParser.parse(rawContent, baseUrl = finalUrl)
-                if (!parsed.isValid) {
-                    error(parsed.errorMessage ?: "Não foi possível ler o catálogo VOD desta URL.")
-                }
+                val specialResolved = resolveSpecialVodFeedUrl(url)
+                val (parsedItems, detectedFormat) =
+                    if (specialResolved != null) {
+                        if (specialResolved.second.isEmpty()) {
+                            error("Nenhum filme ou playlist VOD encontrado nesta URL.")
+                        }
+                        specialResolved.second to specialResolved.first
+                    } else {
+                        val fetched = fetchVodContentSafe(url, customCookie.trim())
+                        if (fetched.isDirectMediaStream) {
+                            listOf(VodRepositoryParser.buildDirectVodItem(fetched.finalUrl)) to "Stream Online Direto"
+                        } else {
+                            val parsed = VodRepositoryParser.parse(fetched.body, baseUrl = fetched.finalUrl)
+                            if (!parsed.isValid) {
+                                error(parsed.errorMessage ?: "Não foi possível ler o catálogo VOD desta URL.")
+                            }
+                            parsed.items to parsed.detectedFormat
+                        }
+                    }
 
                 val filtered =
                     if (skipDangerousLinks) {
-                        parsed.items.filter { it.securityReport.level != SecurityLevel.DANGEROUS }
+                        parsedItems.filter { it.securityReport.level != SecurityLevel.DANGEROUS }
                     } else {
-                        parsed.items
+                        parsedItems
                     }
                 if (filtered.isEmpty()) {
                     error("Todos os links encontrados foram bloqueados pela verificação de segurança.")
@@ -1736,7 +1752,7 @@ class TvRepository(
                             name = resolvedName,
                             sourceUrl = url,
                             customCookie = customCookie.trim(),
-                            detectedFormat = parsed.detectedFormat,
+                            detectedFormat = detectedFormat,
                             autoUpdate = autoUpdate,
                             lastUpdatedAt = now,
                             itemCount = enriched.size,
@@ -1749,8 +1765,8 @@ class TvRepository(
                     sourceName = resolvedName,
                     importedCount = entities.size,
                     directStreamCount = entities.count { it.linkKind == VodLinkKind.DIRECT_STREAM },
-                    blockedCount = parsed.items.size - filtered.size,
-                    detectedFormat = parsed.detectedFormat,
+                    blockedCount = parsedItems.size - filtered.size,
+                    detectedFormat = detectedFormat,
                 )
             }
         }
@@ -1839,7 +1855,7 @@ class TvRepository(
                     }
                 }
 
-                // 3. Remote VOD feed / playlist URLs (M3U VOD, JSON, RSS, HTML catalogs, HLS manifests)
+                // 3. Remote VOD feed / playlist URLs (M3U VOD, JSON, RSS, HTML, GitHub repos/gists, Archive.org, direct video headers)
                 extraction.remoteFeedUrls.forEach { feedUrl ->
                     processedLinks++
                     val staticSec = LinkSecurityAnalyzer.analyzeUrl(feedUrl)
@@ -1848,22 +1864,57 @@ class TvRepository(
                         return@forEach
                     }
                     runCatching {
-                        val (rawContent, finalUrl) = fetchVodContent(feedUrl, customCookie.trim())
-                        val parsed = VodRepositoryParser.parse(rawContent, baseUrl = finalUrl)
-                        if (parsed.isValid) {
-                            detectedFormats += parsed.detectedFormat
-                            addItems(parsed.items)
+                        val specialItems = resolveSpecialVodFeedUrl(feedUrl)
+                        if (specialItems != null) {
+                            if (specialItems.second.isNotEmpty()) {
+                                detectedFormats += specialItems.first
+                                addItems(specialItems.second)
+                            } else {
+                                failedLinks++
+                            }
                         } else {
-                            failedLinks++
+                            val fetched = fetchVodContentSafe(feedUrl, customCookie.trim())
+                            if (fetched.isDirectMediaStream) {
+                                detectedFormats += "Stream Online Direto"
+                                addItems(listOf(VodRepositoryParser.buildDirectVodItem(fetched.finalUrl)))
+                            } else {
+                                val parsed = VodRepositoryParser.parse(fetched.body, baseUrl = fetched.finalUrl)
+                                if (parsed.isValid) {
+                                    detectedFormats += parsed.detectedFormat
+                                    addItems(parsed.items)
+                                } else {
+                                    failedLinks++
+                                }
+                            }
                         }
                     }.onFailure {
                         failedLinks++
                     }
                 }
 
+                // 4. Stremio Addons: import catalog titles from catalog-providing addons (e.g. Cinemeta)
+                //    as lightweight online `stremio://` items (streamed on demand, zero download!)
                 val addonUrls = extraction.stremioAddonUrls
+                addonUrls.forEach { manifestUrl ->
+                    runCatching {
+                        val catalogItems =
+                            StremioOnlineResolver.fetchCatalogItems(
+                                baseClient = httpClient,
+                                rawManifestUrl = manifestUrl,
+                                maxCatalogs = 4,
+                                maxItemsPerCatalog = 32,
+                            )
+                        if (catalogItems.isNotEmpty()) {
+                            detectedFormats += "Catálogo Stremio"
+                            addItems(catalogItems)
+                        }
+                    }
+                }
+
                 if (collected.isEmpty() && addonUrls.isEmpty()) {
-                    if (blockedCount > 0) {
+                    if (extraction.serviceHintUrls.isNotEmpty()) {
+                        error("Links de portal detectados (ex: Debrid/TMDB). Configure sua chave API em Curadoria > Debrid ou cole links .m3u/.mp4/manifest.json para assistir online.")
+                    } else if (blockedCount > 0) {
                         error("Todos os links encontrados foram bloqueados pela verificação de segurança.")
                     } else {
                         error("Não foi possível extrair filmes ou séries dos links informados ($failedLinks falha(s)). Verifique se os links estão online.")
@@ -1889,6 +1940,7 @@ class TvRepository(
                     val sourceUrl =
                         extraction.remoteFeedUrls.firstOrNull()
                             ?: extraction.directMediaUrls.firstOrNull()
+                            ?: addonUrls.firstOrNull()
                     val sourceId =
                         dao.insertVodSource(
                             VodSourceEntity(
@@ -2216,7 +2268,179 @@ class TvRepository(
             }
         )
 
-    private suspend fun fetchVodContent(url: String, customCookie: String): Pair<String, String> {
+    private data class FetchedVodPayload(
+        val body: String,
+        val finalUrl: String,
+        val isDirectMediaStream: Boolean = false,
+    )
+
+    private suspend fun resolveSpecialVodFeedUrl(rawUrl: String): Pair<String, List<ParsedVodItem>>? {
+        val uri = runCatching { java.net.URI(rawUrl.trim()) }.getOrNull() ?: return null
+        val host = uri.host?.lowercase()?.removePrefix("www.") ?: return null
+        val pathSegments = uri.path.orEmpty().trim('/').split('/').filter { it.isNotBlank() }
+
+        // 1. Internet Archive movies collection or single movie details page -> streamable MP4/MKV online
+        if (host == "archive.org" && pathSegments.firstOrNull()?.equals("details", true) == true) {
+            val identifier = pathSegments.getOrNull(1).orEmpty()
+            if (identifier.equals("movies", true) || identifier.equals("feature_films", true) || identifier.isBlank()) {
+                val items =
+                    LegalVodCatalog.fetchArchiveCatalogPage(
+                        client = httpClient,
+                        pageIndex = 0,
+                        limit = 28,
+                        existingUrls = emptySet(),
+                    )
+                return "Archive.org Online" to items
+            }
+            val metaRes =
+                runCatching {
+                    val req =
+                        Request.Builder()
+                            .url("https://archive.org/metadata/$identifier")
+                            .header("Accept", "application/json")
+                            .header("User-Agent", "MinhaTV-Android/1.0")
+                            .get()
+                            .build()
+                    httpClient.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) return@use emptyList<ParsedVodItem>()
+                        val json = org.json.JSONObject(resp.body?.string().orEmpty())
+                        val meta = json.optJSONObject("metadata")
+                        val title = meta?.optString("title", identifier)?.ifBlank { identifier } ?: identifier
+                        val desc = meta?.optString("description", "").orEmpty().replace(Regex("<[^>]+>"), " ").take(240).trim()
+                        val year = meta?.optString("year", "").orEmpty().take(4)
+                        val files = json.optJSONArray("files") ?: return@use emptyList<ParsedVodItem>()
+                        val out = mutableListOf<ParsedVodItem>()
+                        for (i in 0 until files.length()) {
+                            val f = files.optJSONObject(i) ?: continue
+                            val name = f.optString("name", "").trim()
+                            val lower = name.lowercase()
+                            if (lower.endsWith(".mp4") || lower.endsWith(".mkv") || lower.endsWith(".ogv") || lower.endsWith(".webm")) {
+                                val encodedName = name.split('/').joinToString("/") { java.net.URLEncoder.encode(it, "UTF-8").replace("+", "%20") }
+                                val streamUrl = "https://archive.org/download/$identifier/$encodedName"
+                                out +=
+                                    ParsedVodItem(
+                                        title = title,
+                                        rawTitle = "$title ($year)".trim(),
+                                        url = streamUrl,
+                                        posterUrl = "https://archive.org/services/img/$identifier",
+                                        category = "Domínio Público",
+                                        synopsis = desc,
+                                        mediaType = VodMediaType.MOVIE,
+                                        linkKind = VodLinkKind.DIRECT_STREAM,
+                                        year = year,
+                                        quality = if (lower.endsWith(".mp4")) "MP4 • Online" else "HD • Online",
+                                        seasonEpisode = "",
+                                        fileSize = "",
+                                        securityReport = LinkSecurityAnalyzer.analyzeUrl(streamUrl),
+                                    )
+                                if (out.size >= 3) break
+                            }
+                        }
+                        out
+                    }
+                }.getOrDefault(emptyList())
+            return "Archive.org Online" to metaRes
+        }
+
+        // 2. GitHub Gist URL -> fetch raw playlist/text files via GitHub Gists API
+        if (host == "gist.github.com" && pathSegments.isNotEmpty()) {
+            val gistId = pathSegments.lastOrNull()?.takeIf { it.length >= 8 } ?: return null
+            val items =
+                runCatching {
+                    val req =
+                        Request.Builder()
+                            .url("https://api.github.com/gists/$gistId")
+                            .header("Accept", "application/vnd.github+json")
+                            .header("User-Agent", "MinhaTV-Android/1.0")
+                            .get()
+                            .build()
+                    httpClient.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) return@use emptyList<ParsedVodItem>()
+                        val filesObj = org.json.JSONObject(resp.body?.string().orEmpty()).optJSONObject("files") ?: return@use emptyList<ParsedVodItem>()
+                        val out = mutableListOf<ParsedVodItem>()
+                        val keys = filesObj.keys()
+                        while (keys.hasNext()) {
+                            val fileObj = filesObj.optJSONObject(keys.next()) ?: continue
+                            val rawFileUrl = fileObj.optString("raw_url", "").trim()
+                            val inlineContent = fileObj.optString("content", "")
+                            val contentToParse =
+                                if (inlineContent.isNotBlank() && !fileObj.optBoolean("truncated", false)) {
+                                    inlineContent
+                                } else if (rawFileUrl.isNotBlank() && StremioOnlineResolver.isSafeExternalHttpUrl(rawFileUrl)) {
+                                    runCatching { fetchVodContentSafe(rawFileUrl, "").body }.getOrDefault("")
+                                } else {
+                                    ""
+                                }
+                            if (contentToParse.isNotBlank()) {
+                                val parsed = VodRepositoryParser.parse(contentToParse, baseUrl = rawFileUrl.ifBlank { rawUrl })
+                                if (parsed.isValid) out += parsed.items
+                            }
+                        }
+                        out
+                    }
+                }.getOrDefault(emptyList())
+            return "GitHub Gist VOD" to items
+        }
+
+        // 3. GitHub Repository URL (https://github.com/owner/repo) -> discover .m3u/.m3u8 files automatically
+        if (host == "github.com" && pathSegments.size == 2) {
+            val owner = pathSegments[0]
+            val repo = pathSegments[1].removeSuffix(".git")
+            val items =
+                runCatching {
+                    val req =
+                        Request.Builder()
+                            .url("https://api.github.com/repos/$owner/$repo/contents")
+                            .header("Accept", "application/vnd.github+json")
+                            .header("User-Agent", "MinhaTV-Android/1.0")
+                            .get()
+                            .build()
+                    httpClient.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) return@use emptyList<ParsedVodItem>()
+                        val arr = org.json.JSONArray(resp.body?.string().orEmpty())
+                        val m3uUrls = mutableListOf<String>()
+                        for (i in 0 until arr.length()) {
+                            val entry = arr.optJSONObject(i) ?: continue
+                            val name = entry.optString("name", "").lowercase()
+                            val dlUrl = entry.optString("download_url", "").trim()
+                            if (dlUrl.startsWith("https://") && (name.endsWith(".m3u") || name.endsWith(".m3u8"))) {
+                                m3uUrls += dlUrl
+                            }
+                        }
+                        // Prioritize VOD/movie/series playlists first, cap to 4 files for speed
+                        val prioritized =
+                            m3uUrls.sortedByDescending { u ->
+                                val l = u.lowercase()
+                                when {
+                                    l.contains("filme") || l.contains("movie") || l.contains("vod") || l.contains("serie") -> 2
+                                    else -> 1
+                                }
+                            }.take(4)
+                        val out = mutableListOf<ParsedVodItem>()
+                        prioritized.forEach { fileUrl ->
+                            runCatching {
+                                val fetched = fetchVodContentSafe(fileUrl, "")
+                                if (!fetched.isDirectMediaStream) {
+                                    val parsed = VodRepositoryParser.parse(fetched.body, baseUrl = fetched.finalUrl)
+                                    if (parsed.isValid) out += parsed.items
+                                }
+                            }
+                        }
+                        out
+                    }
+                }.getOrDefault(emptyList())
+            return "Repositório GitHub VOD" to items
+        }
+
+        return null
+    }
+
+    /**
+     * Fetches text playlists/catalogs safely while NEVER downloading full movie files:
+     * if the server responds with a video/audio stream or huge binary payload, closes the response
+     * immediately and flags `isDirectMediaStream = true` so ExoPlayer streams it online on demand.
+     */
+    private suspend fun fetchVodContentSafe(url: String, customCookie: String): FetchedVodPayload {
         val fetchClient =
             httpClient.newBuilder()
                 .connectTimeout(15, TimeUnit.SECONDS)
@@ -2240,8 +2464,33 @@ class TvRepository(
                 error("Erro HTTP ${response.code} ao ler o link VOD.")
             }
             val finalUrl = response.request.url.toString()
-            val body = response.body?.string().orEmpty()
-            body to finalUrl
+            val contentType = response.header("Content-Type").orEmpty().lowercase()
+            val contentLength = response.body?.contentLength() ?: -1L
+            val isBinaryMedia =
+                contentType.startsWith("video/") ||
+                    contentType.startsWith("audio/") ||
+                    contentType.contains("mp2t") ||
+                    contentType.contains("matroska") ||
+                    (contentType.contains("octet-stream") && contentLength > 2_000_000L)
+            if (isBinaryMedia) {
+                return@use FetchedVodPayload(body = "", finalUrl = finalUrl, isDirectMediaStream = true)
+            }
+            // Cap playlist text read to 10 MB to prevent OOM on giant files
+            val source = response.body?.source() ?: return@use FetchedVodPayload("", finalUrl, false)
+            val maxBytes = 10L * 1024L * 1024L
+            val buffer = okio.Buffer()
+            var totalRead = 0L
+            while (totalRead < maxBytes) {
+                val read = source.read(buffer, minOf(8192L, maxBytes - totalRead))
+                if (read == -1L) break
+                totalRead += read
+            }
+            FetchedVodPayload(body = buffer.readUtf8(), finalUrl = finalUrl, isDirectMediaStream = false)
         }
+    }
+
+    private suspend fun fetchVodContent(url: String, customCookie: String): Pair<String, String> {
+        val safe = fetchVodContentSafe(url, customCookie)
+        return safe.body to safe.finalUrl
     }
 }

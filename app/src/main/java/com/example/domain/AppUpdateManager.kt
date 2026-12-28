@@ -1,8 +1,10 @@
 package com.example.domain
 
 import android.app.UiModeManager
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.net.Uri
@@ -82,12 +84,16 @@ class AppUpdateManager(
     }
 
     fun cleanupStaleApks() {
-        runCatching {
-            val dir = File(context.cacheDir, UPDATES_DIR)
-            if (dir.exists()) {
-                dir.listFiles()?.forEach { file ->
-                    if (file.name.endsWith(".part") || file.name.endsWith(".apk")) {
-                        file.delete()
+        listOf(
+            File(context.filesDir, UPDATES_DIR),
+            File(context.cacheDir, UPDATES_DIR),
+        ).forEach { dir ->
+            runCatching {
+                if (dir.exists()) {
+                    dir.listFiles()?.forEach { file ->
+                        if (file.name.endsWith(".part") || file.name.endsWith(".apk")) {
+                            file.delete()
+                        }
                     }
                 }
             }
@@ -113,6 +119,35 @@ class AppUpdateManager(
         }
     }
 
+    fun validateInstallableApk(apkFile: File): String? {
+        if (!apkFile.exists() || apkFile.length() < MIN_VALID_APK_BYTES) {
+            return "Arquivo APK incompleto ou corrompido. Baixe novamente."
+        }
+        val archiveInfo: PackageInfo =
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    context.packageManager.getPackageArchiveInfo(
+                        apkFile.absolutePath,
+                        PackageManager.PackageInfoFlags.of(0L),
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    context.packageManager.getPackageArchiveInfo(apkFile.absolutePath, 0)
+                }
+            }.getOrNull()
+                ?: return "O pacote APK baixado não pôde ser analisado neste aparelho. Baixe novamente."
+
+        val archivePackage = archiveInfo.packageName
+        if (!archivePackage.isNullOrBlank() && archivePackage != context.packageName) {
+            return "Conflito de pacote ($archivePackage). Desinstale a versão anterior do Minha TV antes de instalar."
+        }
+        val minRequiredSdk = archiveInfo.applicationInfo?.minSdkVersion ?: 0
+        if (minRequiredSdk > 0 && minRequiredSdk > Build.VERSION.SDK_INT) {
+            return "Este APK exige Android API $minRequiredSdk (este aparelho está na API ${Build.VERSION.SDK_INT})."
+        }
+        return null
+    }
+
     fun createInstallApkIntent(apkFile: File): Intent {
         val contentUri =
             FileProvider.getUriForFile(
@@ -121,9 +156,62 @@ class AppUpdateManager(
                 apkFile,
             )
         return Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(contentUri, "application/vnd.android.package-archive")
+            setDataAndType(contentUri, APK_MIME_TYPE)
+            clipData = ClipData.newRawUri("MinhaTV APK", contentUri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }.also { intent ->
+            grantReadPermissionToInstallers(intent, contentUri)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    fun createFallbackInstallApkIntent(apkFile: File): Intent {
+        val contentUri =
+            FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                apkFile,
+            )
+        return Intent(Intent.ACTION_INSTALL_PACKAGE).apply {
+            data = contentUri
+            clipData = ClipData.newRawUri("MinhaTV APK", contentUri)
+            putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
+            putExtra(Intent.EXTRA_RETURN_RESULT, false)
+            putExtra(Intent.EXTRA_INSTALLER_PACKAGE_NAME, context.packageName)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }.also { intent ->
+            grantReadPermissionToInstallers(intent, contentUri)
+        }
+    }
+
+    private fun grantReadPermissionToInstallers(intent: Intent, contentUri: Uri) {
+        runCatching {
+            val resolvedActivities =
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    context.packageManager.queryIntentActivities(
+                        intent,
+                        PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong()),
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    context.packageManager.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY)
+                }
+            resolvedActivities.forEach { resolveInfo ->
+                val targetPackage = resolveInfo.activityInfo?.packageName
+                if (!targetPackage.isNullOrBlank()) {
+                    runCatching {
+                        context.grantUriPermission(
+                            targetPackage,
+                            contentUri,
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -173,7 +261,7 @@ class AppUpdateManager(
                 require(isAllowedGitHubDownloadUrl(update.apkDownloadUrl)) {
                     "URL de download não autorizada."
                 }
-                val updatesDir = File(context.cacheDir, UPDATES_DIR).apply { mkdirs() }
+                val updatesDir = File(context.filesDir, UPDATES_DIR).apply { mkdirs() }
                 val targetFile = File(updatesDir, FIXED_UPDATE_APK_NAME)
                 val tempFile = File(updatesDir, "$FIXED_UPDATE_APK_NAME.part")
                 if (tempFile.exists()) tempFile.delete()
@@ -266,6 +354,7 @@ class AppUpdateManager(
         private const val DEFAULT_REPO = "davicampos1008/-Minha-TV"
         private const val UPDATES_DIR = "updates"
         private const val FIXED_UPDATE_APK_NAME = "MinhaTV-update.apk"
+        private const val APK_MIME_TYPE = "application/vnd.android.package-archive"
         private const val MIN_VALID_APK_BYTES = 100_000L
 
         private val REPO_SEGMENT_REGEX = Regex("^[A-Za-z0-9_.-]+$")

@@ -670,6 +670,7 @@ object VodRepositoryParser {
         val directMediaUrls: List<String> = emptyList(),
         val remoteFeedUrls: List<String> = emptyList(),
         val stremioAddonUrls: List<String> = emptyList(),
+        val serviceHintUrls: List<String> = emptyList(),
     ) {
         val totalActionableLinks: Int
             get() =
@@ -683,14 +684,53 @@ object VodRepositoryParser {
     private val directFileExtensions =
         setOf("mp4", "mkv", "avi", "mov", "webm", "m4v", "mpg", "mpeg", "wmv", "flv", "mpd")
 
+    private val debridOrMetaPortalHosts =
+        setOf(
+            "real-debrid.com",
+            "alldebrid.com",
+            "premiumize.me",
+            "debrid-link.com",
+            "themoviedb.org",
+        )
+
+    private val knownStremioBaseHosts =
+        setOf(
+            "v3-cinemeta.strem.io",
+            "opensubtitles-v3.strem.io",
+            "cinemeta-live.strem.io",
+        )
+
+    private fun isKnownServiceHintHomepage(url: String): Boolean {
+        return runCatching {
+            val uri = URI(url)
+            val host = uri.host?.lowercase(Locale.ROOT)?.removePrefix("www.") ?: return false
+            val path = uri.path.orEmpty().trim('/')
+            if (host in debridOrMetaPortalHosts) return true
+            // Root homepages of tracker/usenet/index portals without a direct feed/file path cannot be played directly
+            if (path.isBlank() &&
+                !host.contains("strem") &&
+                !host.contains("github") &&
+                !host.contains("gist") &&
+                !host.contains("archive.org") &&
+                !host.contains("iptv") &&
+                !host.contains("xtream") &&
+                !host.contains("playlist")
+            ) {
+                return true
+            }
+            false
+        }.getOrDefault(false)
+    }
+
     /**
      * Parses arbitrary pasted VOD text or `.txt`/`.m3u` files containing one or many VOD links
      * (even glued together without line breaks), separating:
      * - raw JSON/XML/HTML catalogs
      * - inline `#EXTINF` movie/series entries
-     * - direct playable video/magnet links (never downloaded in full)
-     * - Stremio addon manifests (`manifest.json`)
-     * - remote M3U/JSON/RSS/HTML VOD feed URLs to fetch and parse.
+     * - direct playable video/magnet links (streamed on demand, never downloaded in full)
+     * - Stremio addon manifests (`manifest.json` or known Stremio addon roots)
+     * - remote M3U/JSON/RSS/HTML/GitHub/Gist/Archive VOD feed URLs to fetch and parse
+     * - informational service portals (Debrid / TMDB / root index homepages).
      */
     fun extractBatchInput(rawText: String): VodBatchExtraction {
         val cleaned = rawText.removePrefix("\uFEFF").trim()
@@ -775,6 +815,7 @@ object VodRepositoryParser {
         val directUrls = linkedSetOf<String>()
         val feedUrls = linkedSetOf<String>()
         val addonUrls = linkedSetOf<String>()
+        val serviceHintUrls = linkedSetOf<String>()
 
         for (line in lines) {
             if (line.startsWith("#")) continue
@@ -783,13 +824,16 @@ object VodRepositoryParser {
                 val lower = u.lowercase()
                 val pathPart = lower.substringBefore('?').substringBefore('#')
                 val ext = extractExtension(lower)
+                val host = runCatching { URI(u).host?.lowercase(Locale.ROOT)?.removePrefix("www.").orEmpty() }.getOrDefault("")
                 when {
                     lower.startsWith("magnet:") -> directUrls += u
                     pathPart.endsWith("/manifest.json") || pathPart.endsWith("manifest.json") -> addonUrls += u
+                    host in knownStremioBaseHosts -> addonUrls += StremioOnlineResolver.normalizeManifestUrl(u)
                     ext in directFileExtensions -> directUrls += u
                     ext == "m3u8" && !lower.contains("playlist") && !lower.contains("iptv") &&
                         (lower.contains("/movie/") || lower.contains("/vod/") || lower.contains("/series/") ||
                             lower.contains("master.m3u8") || lower.contains("index.m3u8")) -> directUrls += u
+                    isKnownServiceHintHomepage(u) -> serviceHintUrls += u
                     else -> feedUrls += u
                 }
             }
@@ -805,6 +849,7 @@ object VodRepositoryParser {
             directMediaUrls = directUrls.toList(),
             remoteFeedUrls = feedUrls.toList(),
             stremioAddonUrls = addonUrls.toList(),
+            serviceHintUrls = serviceHintUrls.toList(),
         )
     }
 

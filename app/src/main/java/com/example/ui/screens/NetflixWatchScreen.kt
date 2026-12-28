@@ -2563,7 +2563,7 @@ private fun AddVodLinksDialog(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text(
-                    text = "Cole 1 ou vários links de filmes e séries de uma vez (playlists .m3u VOD, vídeos diretos .mp4/.mkv/.m3u8, feeds RSS/JSON ou addons Stremio manifest.json). Títulos repetidos viram múltiplos servidores automaticamente.",
+                    text = "Cole 1 ou vários links para assistir online dentro do app (sem baixar o filme): addons Stremio (manifest.json), listas .m3u/.m3u8 VOD, repositórios GitHub/Gist, Archive.org, vídeos diretos (.mp4/.mkv) ou links magnet (com Debrid). Títulos repetidos viram múltiplos servidores.",
                     style = MaterialTheme.typography.bodySmall,
                     color = SilverMuted,
                 )

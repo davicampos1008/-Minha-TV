@@ -63,6 +63,8 @@ data class WatchServerOption(
     val languageLabel: String = "",
     val userAgent: String = "",
     val referrer: String = "",
+    val extraHeaders: Map<String, String> = emptyMap(),
+    val fileIdx: Int? = null,
     val score: Double = 0.0,
     val vodId: Long? = null,
     val channelId: Long? = null,
@@ -425,8 +427,12 @@ object NetflixCatalogEngine {
 
         val playableVods =
             allVodItems.filter { vod ->
-                vod.linkKind == VodLinkKind.DIRECT_STREAM &&
-                    !isLiveIptvUrlMistakenlyInVod(vod.url)
+                val isOnlineResolvable =
+                    StremioOnlineResolver.isStremioVirtualUrl(vod.url) ||
+                        vod.url.startsWith("magnet:", ignoreCase = true)
+                val isDirect = vod.linkKind == VodLinkKind.DIRECT_STREAM
+                (isOnlineResolvable || isDirect) &&
+                    !isLiveIptvUrlMistakenlyInVod(vod.url, vod.sourceId, vod.year, vod.seasonEpisode)
             }
         val unifiedRawCount = allChannels.size + playableVods.size + curatedContents.size
         if (unifiedRawCount > 0 || importedSources.isNotEmpty()) {
@@ -1088,12 +1094,23 @@ object NetflixCatalogEngine {
         val year: Int?,
     )
 
-    private fun isLiveIptvUrlMistakenlyInVod(url: String): Boolean {
+    private fun isLiveIptvUrlMistakenlyInVod(
+        url: String,
+        sourceId: Long = 0L,
+        year: String = "",
+        seasonEpisode: String = "",
+    ): Boolean {
         val lower = url.lowercase()
+        if (lower.startsWith("stremio://") || lower.startsWith("magnet:")) return false
         val ext = extractExtensionFast(lower)
-        if (lower.contains("/movie/") || lower.contains("/series/") || lower.contains("/vod/")) return false
+        if (lower.contains("/movie/") || lower.contains("/series/") || lower.contains("/vod/") || lower.contains("/hls/")) return false
         if (ext in VOD_FILE_EXTENSIONS) return false
-        return ext == "m3u8" || ext == "ts" || lower.contains("iptv-org")
+        if (lower.contains("iptv-org") || lower.contains("free-tv/iptv")) return true
+        // User-imported VOD entries (sourceId > 0) with explicit movie year or S01E01 tag are genuine HLS VOD streams
+        if (sourceId > 0L && (year.isNotBlank() || seasonEpisode.isNotBlank() || lower.contains("master.m3u8"))) {
+            return false
+        }
+        return ext == "m3u8" || ext == "ts"
     }
 
     private fun classifyMedia(

@@ -126,8 +126,38 @@ jobs:
           fi
           mkdir -p release-tv
           "$GRADLE_CMD" :app:assembleRelease --no-daemon
-          cp app/build/outputs/apk/release/app-release.apk release-tv/MinhaTV-AndroidTV-Projetor.apk
-          cp app/build/outputs/apk/release/app-release.apk release-tv/MinhaTV-AndroidTV-Projetor-v1.0.${{ github.run_number }}.apk
+
+          RAW_APK="app/build/outputs/apk/release/app-release.apk"
+          ALIGNED_APK="release-tv/app-aligned.apk"
+          FINAL_APK="release-tv/app-signed.apk"
+
+          ZIPALIGN=$(find "${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}/build-tools" -name zipalign -type f 2>/dev/null | sort -V | tail -n 1 || true)
+          APKSIGNER=$(find "${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}/build-tools" -name apksigner -type f 2>/dev/null | sort -V | tail -n 1 || true)
+
+          if [ -n "$ZIPALIGN" ] && [ -n "$APKSIGNER" ]; then
+            if ! "$ZIPALIGN" -P 16 -f 4 "$RAW_APK" "$ALIGNED_APK" 2>/dev/null; then
+              "$ZIPALIGN" -f -p 4 "$RAW_APK" "$ALIGNED_APK"
+            fi
+            "$APKSIGNER" sign \
+              --ks "$KEYSTORE_PATH" \
+              --ks-key-alias upload \
+              --ks-pass "env:STORE_PASSWORD" \
+              --key-pass "env:KEY_PASSWORD" \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              --min-sdk-version 24 \
+              --out "$FINAL_APK" \
+              "$ALIGNED_APK"
+            "$APKSIGNER" verify --verbose --print-certs "$FINAL_APK"
+            rm -f "$ALIGNED_APK"
+          else
+            cp "$RAW_APK" "$FINAL_APK"
+          fi
+
+          cp "$FINAL_APK" release-tv/MinhaTV-AndroidTV-Projetor.apk
+          cp "$FINAL_APK" release-tv/MinhaTV-AndroidTV-Projetor-v1.0.${{ github.run_number }}.apk
+          rm -f "$FINAL_APK" release-tv/*.idsig
           SHA256=$(sha256sum release-tv/MinhaTV-AndroidTV-Projetor.apk | awk '{print $1}')
           echo "TV_APK_SHA256=$SHA256" >> "$GITHUB_ENV"
           echo "$SHA256  MinhaTV-AndroidTV-Projetor.apk" > release-tv/SHA256SUMS.txt

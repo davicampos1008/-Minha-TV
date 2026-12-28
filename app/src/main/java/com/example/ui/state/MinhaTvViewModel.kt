@@ -65,6 +65,7 @@ import com.example.ui.screens.ServerFormSubmission
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -167,6 +168,8 @@ class MinhaTvViewModel(
     private val failoverController = container.playbackFailoverController
     private val openSubtitlesClient = container.openSubtitlesClient
     private val nearbyTvDiscoveryManager = container.nearbyTvDiscoveryManager
+    private val httpClient = container.httpClient
+    private var onlineVodResolveJob: kotlinx.coroutines.Job? = null
 
     val tvMirroringState: StateFlow<TvMirroringUiState> = nearbyTvDiscoveryManager.state
 
@@ -947,6 +950,7 @@ class MinhaTvViewModel(
     }
 
     fun playWatchItem(item: com.example.domain.WatchMediaItem) {
+        onlineVodResolveJob?.cancel()
         _activeWatchItem.value = item
         _isCinemaPlayerOpen.value = true
         lastSavedHistoryPosMs = -1L
@@ -974,76 +978,365 @@ class MinhaTvViewModel(
 
         if (item.contentId != null) {
             playCuratedContent(item.contentId)
-        } else {
-            _failoverState.value = null
-            val ch =
-                ChannelEntity(
-                    id = item.channelId ?: -(item.vodId ?: item.itemKey.hashCode().toLong()),
-                    sourceId = 0L,
-                    name = item.title,
-                    url = item.streamUrl,
-                    logoUrl = item.posterUrl,
-                    groupTitle = item.groupTitle,
-                    tvgId = "",
-                    userAgent = item.userAgent,
-                    referrer = item.referrer,
-                    rawExtinf = "",
-                    isFavorite = item.isFavorite,
-                )
-            _activeCuratedChannel.value = ch
-            _activeChannelId.value = ch.id
-            localServer.setNowPlayingForTv(title = item.title, streamUrl = item.streamUrl, groupTitle = item.groupTitle)
-            playerEngine.playChannel(ch, resumePositionMs = if (item.isLive) 0L else item.resumePositionMs)
-            // Silently prefetch multi-language online subtitles for on-demand VOD movies/series
-            if (!item.isLive && Build.FINGERPRINT != "robolectric") {
-                prefetchVodSubtitles(item.title)
-            }
+            return
         }
+
+        _failoverState.value = null
+        val resumeMs = if (item.isLive) 0L else item.resumePositionMs
+        val url = item.streamUrl.trim()
+
+        // 1. Stremio virtual catalog item (`stremio://movie/tt...` or `stremio://series/tt...:1:1`) -> resolve online stream on demand
+        if (com.example.domain.StremioOnlineResolver.isStremioVirtualUrl(url)) {
+            playerEngine.showResolvingOnlineStream()
+            emitToast("Buscando servidores online para ${item.title}...")
+            onlineVodResolveJob =
+                viewModelScope.launch(Dispatchers.IO) {
+                    val ref = com.example.domain.StremioOnlineResolver.parseVirtualUrl(url)
+                    if (ref == null) {
+                        withContext(Dispatchers.Main) {
+                            playerEngine.showCustomPlaybackError(
+                                "Link Stremio inválido",
+                                "Não foi possível identificar o ID deste título.",
+                            )
+                        }
+                        return@launch
+                    }
+                    val enabledAddons =
+                        curationServers.value
+                            .filter { it.kind == ServerKind.ADDON && it.enabled }
+                            .map { it.baseUrl }
+                    val resolvedStreams =
+                        com.example.domain.StremioOnlineResolver.resolveStreamsFromAddons(
+                            baseClient = httpClient,
+                            addonManifestUrls = enabledAddons,
+                            mediaType = ref.mediaType,
+                            imdbId = ref.imdbId,
+                            season = ref.season ?: item.season,
+                            episode = ref.episode ?: item.episode,
+                        )
+                    if (resolvedStreams.isEmpty()) {
+                        withContext(Dispatchers.Main) {
+                            playerEngine.showCustomPlaybackError(
+                                "Nenhum servidor de stream encontrado",
+                                "Cadastre um addon de stream Stremio (ex: manifest.json HTTP ou com Debrid) em '+ Links VOD' ou Curadoria > Servidores para assistir online.",
+                            )
+                        }
+                        return@launch
+                    }
+                    val serverOptions =
+                        resolvedStreams.map { s ->
+                            com.example.domain.WatchServerOption(
+                                id = s.id,
+                                label = s.label,
+                                streamUrl = s.streamUrl,
+                                qualityBadge = s.qualityBadge,
+                                languageLabel = s.languageLabel,
+                                userAgent = s.extraHeaders["User-Agent"].orEmpty(),
+                                referrer = s.extraHeaders["Referer"].orEmpty(),
+                                extraHeaders = s.extraHeaders,
+                                fileIdx = s.fileIdx,
+                                score = s.score,
+                            )
+                        }
+                    val hasDebrid = debridManager.hasActiveDebridConfig()
+                    val bestDirect = serverOptions.firstOrNull { !it.streamUrl.startsWith("magnet:", ignoreCase = true) }
+                    val chosen = bestDirect ?: serverOptions.first()
+
+                    val playbackUrl: String
+                    if (chosen.streamUrl.startsWith("magnet:", ignoreCase = true)) {
+                        if (!hasDebrid) {
+                            withContext(Dispatchers.Main) {
+                                _activeWatchItem.value =
+                                    item.copy(
+                                        serverCount = serverOptions.size,
+                                        alternateServers = serverOptions,
+                                    )
+                                playerEngine.showCustomPlaybackError(
+                                    "Stream requer Debrid ou Addon HTTP",
+                                    "Os ${serverOptions.size} servidor(es) encontrados são torrent/magnet. Cadastre sua chave Real-Debrid/AllDebrid/Premiumize em Curadoria > Debrid ou adicione um addon HTTP puro para assistir online sem baixar.",
+                                )
+                            }
+                            return@launch
+                        }
+                        val unlocked = debridManager.resolveDirectOnlineStream(chosen.streamUrl, chosen.fileIdx)
+                        if (unlocked.isFailure) {
+                            withContext(Dispatchers.Main) {
+                                _activeWatchItem.value =
+                                    item.copy(
+                                        serverCount = serverOptions.size,
+                                        alternateServers = serverOptions,
+                                    )
+                                playerEngine.showCustomPlaybackError(
+                                    "Não foi possível desbloquear via Debrid",
+                                    unlocked.exceptionOrNull()?.message ?: "Escolha outro servidor no botão Servidor.",
+                                )
+                            }
+                            return@launch
+                        }
+                        playbackUrl = unlocked.getOrThrow()
+                    } else {
+                        playbackUrl = chosen.streamUrl
+                    }
+
+                    val updatedItem =
+                        item.withServer(chosen.copy(streamUrl = playbackUrl)).copy(
+                            serverCount = serverOptions.size,
+                            alternateServers = serverOptions,
+                        )
+                    withContext(Dispatchers.Main) {
+                        _activeWatchItem.value = updatedItem
+                        startDirectOnlinePlayback(updatedItem, resumeMs, chosen.extraHeaders)
+                    }
+                    prefetchVodSubtitles(
+                        title = item.title,
+                        explicitImdbId = ref.imdbId,
+                        isSeries = ref.mediaType == "series",
+                        season = ref.season ?: item.season,
+                        episode = ref.episode ?: item.episode,
+                    )
+                }
+            return
+        }
+
+        // 2. Magnet / InfoHash link -> unlock instant HTTPS stream via configured Debrid account (zero full download)
+        if (url.startsWith("magnet:", ignoreCase = true)) {
+            playerEngine.showResolvingOnlineStream()
+            emitToast("Preparando streaming online via Debrid...")
+            onlineVodResolveJob =
+                viewModelScope.launch(Dispatchers.IO) {
+                    val unlocked = debridManager.resolveDirectOnlineStream(url)
+                    if (unlocked.isFailure) {
+                        withContext(Dispatchers.Main) {
+                            playerEngine.showCustomPlaybackError(
+                                "Streaming via Debrid necessário",
+                                unlocked.exceptionOrNull()?.message
+                                    ?: "Configure Real-Debrid, AllDebrid ou Premiumize em Curadoria > Debrid para assistir links magnet online sem baixar.",
+                            )
+                        }
+                        return@launch
+                    }
+                    val directUrl = unlocked.getOrThrow()
+                    val updatedItem = item.copy(streamUrl = directUrl, activeServerLabel = "Debrid • Online")
+                    withContext(Dispatchers.Main) {
+                        _activeWatchItem.value = updatedItem
+                        startDirectOnlinePlayback(updatedItem, resumeMs, emptyMap())
+                    }
+                    prefetchVodSubtitles(title = item.title, isSeries = item.category == com.example.domain.WatchMediaCategory.SERIES)
+                }
+            return
+        }
+
+        // 3. Direct HTTP/HTTPS/HLS/MP4/MKV online stream -> start playing immediately!
+        startDirectOnlinePlayback(item, resumeMs, emptyMap())
+        if (!item.isLive && Build.FINGERPRINT != "robolectric") {
+            prefetchVodSubtitles(
+                title = item.title,
+                explicitImdbId = com.example.domain.StremioOnlineResolver.extractImdbId("${item.title} ${item.synopsis}"),
+                isSeries = item.category == com.example.domain.WatchMediaCategory.SERIES,
+                season = item.season,
+                episode = item.episode,
+            )
+            enrichActiveVodWithStremioAddonServers(item)
+        }
+    }
+
+    private fun startDirectOnlinePlayback(
+        item: com.example.domain.WatchMediaItem,
+        resumeMs: Long,
+        extraHeaders: Map<String, String>,
+    ) {
+        val ch =
+            ChannelEntity(
+                id = item.channelId ?: -(item.vodId ?: item.itemKey.hashCode().toLong()),
+                sourceId = 0L,
+                name = item.title,
+                url = item.streamUrl,
+                logoUrl = item.posterUrl,
+                groupTitle = item.groupTitle,
+                tvgId = "",
+                userAgent = item.userAgent,
+                referrer = item.referrer,
+                rawExtinf = "",
+                isFavorite = item.isFavorite,
+            )
+        _activeCuratedChannel.value = ch
+        _activeChannelId.value = ch.id
+        localServer.setNowPlayingForTv(title = item.title, streamUrl = item.streamUrl, groupTitle = item.groupTitle)
+        playerEngine.playChannel(ch, resumePositionMs = resumeMs, extraHeaders = extraHeaders)
+    }
+
+    private fun enrichActiveVodWithStremioAddonServers(item: com.example.domain.WatchMediaItem) {
+        val streamAddons =
+            curationServers.value
+                .filter { it.kind == ServerKind.ADDON && it.enabled }
+                .map { it.baseUrl }
+                .filter { !it.contains("v3-cinemeta.strem.io", true) && !it.contains("opensubtitles", true) }
+        if (streamAddons.isEmpty()) return
+        onlineVodResolveJob =
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching {
+                    val isSeries = item.category == com.example.domain.WatchMediaCategory.SERIES
+                    val imdbId =
+                        com.example.domain.StremioOnlineResolver.extractImdbId("${item.title} ${item.synopsis}")
+                            ?: com.example.domain.StremioOnlineResolver.resolveImdbId(
+                                baseClient = httpClient,
+                                title = item.seriesTitle ?: item.title,
+                                year = item.year,
+                                isSeries = isSeries,
+                            ) ?: return@launch
+                    val extraStreams =
+                        com.example.domain.StremioOnlineResolver.resolveStreamsFromAddons(
+                            baseClient = httpClient,
+                            addonManifestUrls = streamAddons,
+                            mediaType = if (isSeries) "series" else "movie",
+                            imdbId = imdbId,
+                            season = item.season,
+                            episode = item.episode,
+                        )
+                    if (extraStreams.isEmpty()) return@launch
+                    val extraOptions =
+                        extraStreams.map { s ->
+                            com.example.domain.WatchServerOption(
+                                id = s.id,
+                                label = s.label,
+                                streamUrl = s.streamUrl,
+                                qualityBadge = s.qualityBadge,
+                                languageLabel = s.languageLabel,
+                                userAgent = s.extraHeaders["User-Agent"].orEmpty(),
+                                referrer = s.extraHeaders["Referer"].orEmpty(),
+                                extraHeaders = s.extraHeaders,
+                                fileIdx = s.fileIdx,
+                                score = s.score,
+                            )
+                        }
+                    withContext(Dispatchers.Main) {
+                        val cur = _activeWatchItem.value ?: return@withContext
+                        if (cur.itemKey != item.itemKey) return@withContext
+                        val existingUrls = cur.alternateServers.map { it.streamUrl.lowercase() }.toHashSet()
+                        val merged =
+                            (cur.alternateServers.ifEmpty {
+                                listOf(
+                                    com.example.domain.WatchServerOption(
+                                        id = "primary_${cur.itemKey}",
+                                        label = cur.activeServerLabel.ifBlank { "Servidor Principal" },
+                                        streamUrl = cur.streamUrl,
+                                        qualityBadge = cur.qualityBadge,
+                                        languageLabel = cur.languageBadge,
+                                        userAgent = cur.userAgent,
+                                        referrer = cur.referrer,
+                                    )
+                                )
+                            } + extraOptions.filter { it.streamUrl.lowercase() !in existingUrls })
+                                .distinctBy { it.streamUrl.lowercase() }
+                        _activeWatchItem.value =
+                            cur.copy(
+                                serverCount = merged.size,
+                                alternateServers = merged,
+                            )
+                    }
+                }
+            }
     }
 
     fun switchWatchServer(server: com.example.domain.WatchServerOption) {
         val current = _activeWatchItem.value ?: return
+        onlineVodResolveJob?.cancel()
         val resumePos =
             if (current.isLive) 0L
             else playerEngine.uiState.value.currentPositionMs.coerceAtLeast(current.resumePositionMs)
+
+        if (server.streamUrl.startsWith("magnet:", ignoreCase = true)) {
+            playerEngine.showResolvingOnlineStream()
+            emitToast("Desbloqueando servidor via Debrid para assistir online...")
+            onlineVodResolveJob =
+                viewModelScope.launch(Dispatchers.IO) {
+                    val unlocked = debridManager.resolveDirectOnlineStream(server.streamUrl, server.fileIdx)
+                    if (unlocked.isFailure) {
+                        withContext(Dispatchers.Main) {
+                            playerEngine.showCustomPlaybackError(
+                                "Servidor requer Debrid ativo",
+                                unlocked.exceptionOrNull()?.message
+                                    ?: "Configure Real-Debrid, AllDebrid ou Premiumize em Curadoria > Debrid ou escolha um servidor HTTP.",
+                            )
+                        }
+                        return@launch
+                    }
+                    val directUrl = unlocked.getOrThrow()
+                    val updated = current.withServer(server.copy(streamUrl = directUrl)).copy(resumePositionMs = resumePos)
+                    withContext(Dispatchers.Main) {
+                        _activeWatchItem.value = updated
+                        startDirectOnlinePlayback(updated, resumePos, server.extraHeaders)
+                        emitToast("Servidor Debrid online: ${server.label}")
+                    }
+                }
+            return
+        }
+
         val updated = current.withServer(server).copy(resumePositionMs = resumePos)
         _activeWatchItem.value = updated
-        val ch =
-            ChannelEntity(
-                id = updated.channelId ?: -(updated.vodId ?: updated.itemKey.hashCode().toLong()),
-                sourceId = 0L,
-                name = updated.title,
-                url = updated.streamUrl,
-                logoUrl = updated.posterUrl,
-                groupTitle = updated.groupTitle,
-                tvgId = "",
-                userAgent = updated.userAgent,
-                referrer = updated.referrer,
-                rawExtinf = "",
-                isFavorite = updated.isFavorite,
-            )
-        _activeCuratedChannel.value = ch
-        _activeChannelId.value = ch.id
-        localServer.setNowPlayingForTv(title = updated.title, streamUrl = updated.streamUrl, groupTitle = updated.groupTitle)
-        playerEngine.playChannel(ch, resumePositionMs = resumePos)
+        startDirectOnlinePlayback(updated, resumePos, server.extraHeaders)
         val extra = listOf(server.qualityBadge, server.languageLabel).filter { it.isNotBlank() }.joinToString(" • ")
         emitToast("Servidor alterado: ${server.label}${if (extra.isNotBlank()) " ($extra)" else ""}")
     }
 
-    private fun prefetchVodSubtitles(title: String) {
+    private fun prefetchVodSubtitles(
+        title: String,
+        explicitImdbId: String? = null,
+        isSeries: Boolean = false,
+        season: Int? = null,
+        episode: Int? = null,
+    ) {
         val clean = title.trim()
         if (clean.length < 2) return
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
+                val combined = mutableListOf<OpenSubtitleCandidate>()
                 openSubtitlesClient.searchSubtitles(
                     query = clean,
-                    imdbId = null,
+                    imdbId = explicitImdbId,
                     apiKey = curationRepository.getOpenSubtitlesApiKey(),
                     languages = "pt-br,pt,en,es",
                 ).onSuccess { list ->
-                    if (list.isNotEmpty()) {
-                        _openSubtitleResults.value = list
+                    combined += list
+                }
+                val imdbId =
+                    explicitImdbId
+                        ?: com.example.domain.StremioOnlineResolver.resolveImdbId(
+                            baseClient = httpClient,
+                            title = clean,
+                            isSeries = isSeries,
+                        )
+                if (!imdbId.isNullOrBlank()) {
+                    val subAddons =
+                        curationServers.value
+                            .filter { it.kind == ServerKind.ADDON && it.enabled && it.baseUrl.contains("subtitle", ignoreCase = true) }
+                            .map { it.baseUrl }
+                    val stremioSubs =
+                        com.example.domain.StremioOnlineResolver.resolveSubtitlesFromAddons(
+                            baseClient = httpClient,
+                            subtitleAddonUrls = subAddons,
+                            mediaType = if (isSeries) "series" else "movie",
+                            imdbId = imdbId,
+                            season = season,
+                            episode = episode,
+                        )
+                    stremioSubs.forEachIndexed { idx, sub ->
+                        if (combined.none { it.directUrl == sub.url }) {
+                            combined +=
+                                OpenSubtitleCandidate(
+                                    fileId = -(idx + 1000L),
+                                    fileName = "$clean (${sub.label}).srt",
+                                    language = sub.languageCode,
+                                    release = sub.label,
+                                    downloadCount = 100 - idx,
+                                    directUrl = sub.url,
+                                    sourceProvider = sub.addonName,
+                                )
+                        }
                     }
+                }
+                if (combined.isNotEmpty()) {
+                    _openSubtitleResults.value = combined.take(30)
                 }
             }
         }
@@ -2219,6 +2512,33 @@ class MinhaTvViewModel(
     }
 
     fun playVodItem(vod: VodItemEntity, expandOnPhone: Boolean = true) {
+        if (com.example.domain.StremioOnlineResolver.isStremioVirtualUrl(vod.url) ||
+            vod.url.startsWith("magnet:", ignoreCase = true)
+        ) {
+            val watchItem =
+                com.example.domain.WatchMediaItem(
+                    itemKey = "vod:${vod.id}:${vod.url.hashCode()}",
+                    category =
+                        if (vod.mediaType == com.example.domain.VodMediaType.SERIES) {
+                            com.example.domain.WatchMediaCategory.SERIES
+                        } else {
+                            com.example.domain.WatchMediaCategory.MOVIE
+                        },
+                    title = vod.title,
+                    year = vod.year.toIntOrNull(),
+                    groupTitle = vod.category.ifBlank { vod.mediaType.label },
+                    posterUrl = vod.posterUrl,
+                    synopsis = vod.synopsis,
+                    streamUrl = vod.url,
+                    userAgent = vod.userAgent,
+                    referrer = vod.referrer,
+                    qualityBadge = vod.quality,
+                    vodId = vod.id,
+                    isLive = false,
+                )
+            playWatchItem(watchItem)
+            return
+        }
         viewModelScope.launch {
             val ch = repository.ensureChannelForVod(vod)
             playChannel(ch, expandOnPhone = expandOnPhone)
@@ -2427,20 +2747,31 @@ class MinhaTvViewModel(
             }
             return
         }
+        val validationError = appUpdateManager.validateInstallableApk(apkFile)
+        if (validationError != null) {
+            _updateUiState.update { it.copy(errorMessage = validationError) }
+            emitToast(validationError)
+            return
+        }
         if (!appUpdateManager.canInstallPackages()) {
             _updateUiState.update { it.copy(needsInstallPermission = true) }
             openInstallPermissionSettings()
             return
         }
         _updateUiState.update { it.copy(needsInstallPermission = false, errorMessage = null) }
-        runCatching {
-            val intent = appUpdateManager.createInstallApkIntent(apkFile)
-            getApplication<Application>().startActivity(intent)
+        val appContext = getApplication<Application>()
+        val launchResult =
+            runCatching {
+                appContext.startActivity(appUpdateManager.createInstallApkIntent(apkFile))
+            }.recoverCatching {
+                appContext.startActivity(appUpdateManager.createFallbackInstallApkIntent(apkFile))
+            }
+        launchResult.onSuccess {
             emitToast("Abrindo instalador do Android para atualizar por cima...")
         }.onFailure { err ->
-            _updateUiState.update {
-                it.copy(errorMessage = err.message ?: "Não foi possível abrir o instalador do APK.")
-            }
+            val msg = err.message ?: "Não foi possível abrir o instalador do APK."
+            _updateUiState.update { it.copy(errorMessage = msg) }
+            emitToast(msg)
         }
     }
 

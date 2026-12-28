@@ -1,6 +1,11 @@
 package com.example
 
+import android.content.Context
+import android.content.Intent
+import androidx.test.core.app.ApplicationProvider
 import com.example.domain.AppUpdateManager
+import java.io.File
+import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -180,5 +185,34 @@ class AppUpdateManagerTest {
         assertEquals("MinhaTV-latest.apk", mobileUpdate!!.apkFileName)
         assertEquals(mobileSha, mobileUpdate.expectedSha256)
         assertTrue(mobileUpdate.apkDownloadUrl.endsWith("MinhaTV-latest.apk"))
+    }
+
+    @Test
+    fun `createInstallApkIntent and fallback attach ClipData and read permission flags for filesDir APK`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val manager = AppUpdateManager(context, OkHttpClient())
+        val updatesDir = File(context.filesDir, "updates").apply { mkdirs() }
+        val apkFile = File(updatesDir, "MinhaTV-update.apk").apply { writeBytes(ByteArray(128)) }
+
+        val primaryIntent = manager.createInstallApkIntent(apkFile)
+        assertEquals(Intent.ACTION_VIEW, primaryIntent.action)
+        assertEquals("application/vnd.android.package-archive", primaryIntent.type)
+        assertNotNull(primaryIntent.data)
+        assertNotNull(primaryIntent.clipData)
+        assertEquals(primaryIntent.data, primaryIntent.clipData!!.getItemAt(0).uri)
+        assertTrue((primaryIntent.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION) != 0)
+        assertTrue((primaryIntent.flags and Intent.FLAG_ACTIVITY_NEW_TASK) != 0)
+
+        val fallbackIntent = manager.createFallbackInstallApkIntent(apkFile)
+        @Suppress("DEPRECATION")
+        assertEquals(Intent.ACTION_INSTALL_PACKAGE, fallbackIntent.action)
+        assertNotNull(fallbackIntent.data)
+        assertNotNull(fallbackIntent.clipData)
+        assertTrue((fallbackIntent.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION) != 0)
+
+        // Small / corrupt file must be rejected cleanly before launching system installer
+        val validationError = manager.validateInstallableApk(apkFile)
+        assertNotNull(validationError)
+        apkFile.delete()
     }
 }

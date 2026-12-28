@@ -8,6 +8,7 @@ import com.example.data.model.DebridValidationResult
 import com.example.data.model.ServerKind
 import com.example.data.model.ServerOrigin
 import com.example.data.repository.CurationRepository
+import com.example.domain.StremioOnlineResolver
 import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -15,6 +16,7 @@ import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
@@ -371,6 +373,253 @@ class DebridManager(
             )
             count
         }
+
+    suspend fun hasActiveDebridConfig(): Boolean =
+        withContext(Dispatchers.IO) {
+            val now = System.currentTimeMillis()
+            dao.getAllDebridConfigsSync().any { cfg ->
+                !cfg.lastStatus.startsWith("REVOKED", ignoreCase = true) &&
+                    (cfg.expiresAtMs == null || cfg.expiresAtMs > now)
+            }
+        }
+
+    /**
+     * Resolves a `magnet:` link, BitTorrent `infoHash`, or DDL hoster URL into an instant direct
+     * HTTPS streaming URL using the user's configured Debrid account (Real-Debrid, AllDebrid, or
+     * Premiumize) so ExoPlayer can stream it immediately via HTTP Range without downloading the whole movie.
+     */
+    suspend fun resolveDirectOnlineStream(
+        rawUrlOrMagnet: String,
+        preferredFileIdx: Int? = null,
+    ): Result<String> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val input = rawUrlOrMagnet.trim()
+                require(input.isNotBlank()) { "Link vazio para desbloqueio Debrid." }
+                val now = System.currentTimeMillis()
+                val configs =
+                    dao.getAllDebridConfigsSync().filter { cfg ->
+                        !cfg.lastStatus.startsWith("REVOKED", ignoreCase = true) &&
+                            (cfg.expiresAtMs == null || cfg.expiresAtMs > now)
+                    }
+                if (configs.isEmpty()) {
+                    error("Nenhuma conta Debrid ativa configurada. Cadastre sua chave Real-Debrid, AllDebrid ou Premiumize em Curadoria > Debrid.")
+                }
+
+                val isMagnet = input.startsWith("magnet:", ignoreCase = true)
+                val normalizedSource =
+                    when {
+                        isMagnet -> input
+                        input.length in 32..64 && input.all { it.isLetterOrDigit() } -> "magnet:?xt=urn:btih:$input"
+                        else -> input
+                    }
+
+                var lastError: String? = null
+                for (cfg in configs) {
+                    val apiKey = repository.credentialStore.decrypt(cfg.apiKeyEnc).trim()
+                    if (apiKey.length < 6) continue
+                    val resolved =
+                        runCatching {
+                            when (cfg.provider) {
+                                DebridProvider.REAL_DEBRID ->
+                                    resolveViaRealDebrid(apiKey, normalizedSource, preferredFileIdx)
+                                DebridProvider.ALL_DEBRID ->
+                                    resolveViaAllDebrid(apiKey, normalizedSource, preferredFileIdx)
+                                DebridProvider.PREMIUMIZE ->
+                                    resolveViaPremiumize(apiKey, normalizedSource, preferredFileIdx)
+                                else -> null
+                            }
+                        }.onFailure { err ->
+                            lastError = err.message
+                        }.getOrNull()
+
+                    if (!resolved.isNullOrBlank() && StremioOnlineResolver.isSafeExternalHttpUrl(resolved)) {
+                        return@runCatching resolved
+                    }
+                }
+                error(lastError ?: "Não foi possível obter link direto de streaming online via Debrid para este título.")
+            }
+        }
+
+    private fun resolveViaRealDebrid(
+        apiKey: String,
+        source: String,
+        preferredFileIdx: Int?,
+    ): String? {
+        if (!source.startsWith("magnet:", ignoreCase = true)) {
+            return unrestrictRealDebridLink(apiKey, source)
+        }
+        val addBody = FormBody.Builder().add("magnet", source).build()
+        val addReq =
+            Request.Builder()
+                .url("https://api.real-debrid.com/rest/1.0/torrents/addMagnet")
+                .header("Authorization", "Bearer $apiKey")
+                .header("User-Agent", "MinhaTV/1.0")
+                .post(addBody)
+                .build()
+        val torrentId =
+            client.newCall(addReq).execute().use { resp ->
+                if (!resp.isSuccessful) error("Real-Debrid addMagnet falhou (HTTP ${resp.code}).")
+                JSONObject(resp.body?.string().orEmpty()).optString("id", "")
+            }
+        if (torrentId.isBlank()) return null
+
+        val selectReq =
+            Request.Builder()
+                .url("https://api.real-debrid.com/rest/1.0/torrents/selectFiles/$torrentId")
+                .header("Authorization", "Bearer $apiKey")
+                .header("User-Agent", "MinhaTV/1.0")
+                .post(FormBody.Builder().add("files", "all").build())
+                .build()
+        client.newCall(selectReq).execute().close()
+
+        val infoReq =
+            Request.Builder()
+                .url("https://api.real-debrid.com/rest/1.0/torrents/info/$torrentId")
+                .header("Authorization", "Bearer $apiKey")
+                .header("User-Agent", "MinhaTV/1.0")
+                .get()
+                .build()
+        val infoJson =
+            client.newCall(infoReq).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                JSONObject(resp.body?.string().orEmpty())
+            }
+        val linksArr = infoJson.optJSONArray("links")
+        if (linksArr == null || linksArr.length() == 0) {
+            error("Este título ainda não está em cache instantâneo no Real-Debrid. Escolha outro servidor.")
+        }
+        val targetIdx = preferredFileIdx?.takeIf { it in 0 until linksArr.length() } ?: 0
+        val hostLink = linksArr.optString(targetIdx, "").ifBlank { linksArr.optString(0, "") }
+        if (hostLink.isBlank()) return null
+        return unrestrictRealDebridLink(apiKey, hostLink)
+    }
+
+    private fun unrestrictRealDebridLink(apiKey: String, link: String): String? {
+        val req =
+            Request.Builder()
+                .url("https://api.real-debrid.com/rest/1.0/unrestrict/link")
+                .header("Authorization", "Bearer $apiKey")
+                .header("User-Agent", "MinhaTV/1.0")
+                .post(FormBody.Builder().add("link", link).build())
+                .build()
+        return client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return null
+            val obj = JSONObject(resp.body?.string().orEmpty())
+            obj.optString("download", "").ifBlank { null }
+        }
+    }
+
+    private fun resolveViaAllDebrid(
+        apiKey: String,
+        source: String,
+        preferredFileIdx: Int?,
+    ): String? {
+        if (!source.startsWith("magnet:", ignoreCase = true)) {
+            return unlockAllDebridLink(apiKey, source)
+        }
+        val uploadReq =
+            Request.Builder()
+                .url("https://api.alldebrid.com/v4/magnet/upload?agent=MinhaTV")
+                .header("Authorization", "Bearer $apiKey")
+                .header("User-Agent", "MinhaTV/1.0")
+                .post(FormBody.Builder().add("magnets[]", source).build())
+                .build()
+        val magnetId =
+            client.newCall(uploadReq).execute().use { resp ->
+                if (!resp.isSuccessful) error("AllDebrid upload falhou (HTTP ${resp.code}).")
+                val obj = JSONObject(resp.body?.string().orEmpty())
+                obj.optJSONObject("data")?.optJSONArray("magnets")?.optJSONObject(0)?.optLong("id", 0L) ?: 0L
+            }
+        if (magnetId <= 0L) return null
+
+        val statusReq =
+            Request.Builder()
+                .url("https://api.alldebrid.com/v4/magnet/status?agent=MinhaTV&id=$magnetId")
+                .header("Authorization", "Bearer $apiKey")
+                .header("User-Agent", "MinhaTV/1.0")
+                .get()
+                .build()
+        val statusObj =
+            client.newCall(statusReq).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                JSONObject(resp.body?.string().orEmpty())
+            }
+        val links = statusObj.optJSONObject("data")?.optJSONObject("magnets")?.optJSONArray("links")
+        if (links == null || links.length() == 0) {
+            error("Este título não está pronto em cache no AllDebrid. Tente outro servidor.")
+        }
+        val bestLink = pickBestVideoEntryFromJsonArray(links, preferredFileIdx) ?: return null
+        return unlockAllDebridLink(apiKey, bestLink)
+    }
+
+    private fun unlockAllDebridLink(apiKey: String, link: String): String? {
+        val url = "https://api.alldebrid.com/v4/link/unlock?agent=MinhaTV&link=${URLEncoder.encode(link, "UTF-8")}"
+        val req =
+            Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer $apiKey")
+                .header("User-Agent", "MinhaTV/1.0")
+                .get()
+                .build()
+        return client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return null
+            val obj = JSONObject(resp.body?.string().orEmpty())
+            obj.optJSONObject("data")?.optString("link", "")?.ifBlank { null }
+        }
+    }
+
+    private fun resolveViaPremiumize(
+        apiKey: String,
+        source: String,
+        preferredFileIdx: Int?,
+    ): String? {
+        val req =
+            Request.Builder()
+                .url("https://www.premiumize.me/api/transfer/directdl")
+                .header("User-Agent", "MinhaTV/1.0")
+                .post(
+                    FormBody.Builder()
+                        .add("apikey", apiKey)
+                        .add("src", source)
+                        .build()
+                )
+                .build()
+        return client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return null
+            val obj = JSONObject(resp.body?.string().orEmpty())
+            if (!obj.optString("status").equals("success", ignoreCase = true)) return null
+            val directLoc = obj.optString("location", "").trim()
+            if (directLoc.startsWith("http", ignoreCase = true)) return directLoc
+            val contentArr = obj.optJSONArray("content") ?: return null
+            pickBestVideoEntryFromJsonArray(contentArr, preferredFileIdx)
+        }
+    }
+
+    private fun pickBestVideoEntryFromJsonArray(arr: org.json.JSONArray, preferredFileIdx: Int?): String? {
+        if (preferredFileIdx != null && preferredFileIdx in 0 until arr.length()) {
+            val prefObj = arr.optJSONObject(preferredFileIdx)
+            val prefUrl = prefObj?.optString("stream_link", "").orEmpty().ifBlank { prefObj?.optString("link", "").orEmpty() }
+            if (prefUrl.startsWith("http", ignoreCase = true)) return prefUrl
+        }
+        var bestUrl: String? = null
+        var bestSize = -1L
+        val videoExts = listOf(".mp4", ".mkv", ".webm", ".m4v", ".mov", ".avi")
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val name = item.optString("filename", item.optString("path", item.optString("link", ""))).lowercase(Locale.ROOT)
+            val candidateUrl = item.optString("stream_link", "").ifBlank { item.optString("link", "") }
+            if (!candidateUrl.startsWith("http", ignoreCase = true)) continue
+            val size = item.optLong("size", 0L)
+            val isVideo = videoExts.any { name.endsWith(it) || candidateUrl.lowercase(Locale.ROOT).contains(it) }
+            val weighted = if (isVideo) size + 10_000_000_000L else size
+            if (weighted > bestSize) {
+                bestSize = weighted
+                bestUrl = candidateUrl
+            }
+        }
+        return bestUrl
+    }
 
     private fun parseIsoTimestampMs(raw: String): Long? {
         if (raw.isBlank()) return null

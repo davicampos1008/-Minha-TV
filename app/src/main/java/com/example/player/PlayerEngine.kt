@@ -13,6 +13,7 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import com.example.data.local.ChannelEntity
@@ -206,8 +207,20 @@ class MinhaTvPlayerEngine(
 
     fun getOrCreatePlayer(): ExoPlayer {
         exoPlayer?.let { return it }
+        // Stream movies & series online via HTTP Range buffering (15s–45s window) without downloading full files
+        val loadControl =
+            DefaultLoadControl.Builder()
+                .setBufferDurationsMs(
+                    15_000,
+                    45_000,
+                    1_500,
+                    3_000,
+                )
+                .setPrioritizeTimeOverSizeThresholds(true)
+                .build()
         val player =
             ExoPlayer.Builder(context)
+                .setLoadControl(loadControl)
                 .setVideoScalingMode(C.VIDEO_SCALING_MODE_SCALE_TO_FIT)
                 .build()
                 .apply {
@@ -225,7 +238,42 @@ class MinhaTvPlayerEngine(
         return player
     }
 
-    fun playChannel(channel: ChannelEntity, resumePositionMs: Long = 0L) {
+    fun showResolvingOnlineStream() {
+        firstFrameWatchdogJob?.cancel()
+        stallWatchdogJob?.cancel()
+        exoPlayer?.stop()
+        _uiState.update {
+            it.copy(
+                isPlaying = false,
+                isBuffering = true,
+                error = null,
+            )
+        }
+    }
+
+    fun showCustomPlaybackError(title: String, detail: String) {
+        firstFrameWatchdogJob?.cancel()
+        stallWatchdogJob?.cancel()
+        exoPlayer?.stop()
+        _uiState.update {
+            it.copy(
+                isPlaying = false,
+                isBuffering = false,
+                error =
+                    PlayerDiagnostics(
+                        title = title,
+                        detail = detail,
+                        suggestedStatus = ChannelStatus.UNVERIFIABLE,
+                    ),
+            )
+        }
+    }
+
+    fun playChannel(
+        channel: ChannelEntity,
+        resumePositionMs: Long = 0L,
+        extraHeaders: Map<String, String> = emptyMap(),
+    ) {
         activeContentId = null
         pendingResumePositionMs = resumePositionMs
         activeSubtitles = emptyList()
@@ -234,8 +282,11 @@ class MinhaTvPlayerEngine(
         currentChannel = channel
 
         val headers = HashMap<String, String>()
-        if (channel.referrer.isNotBlank()) headers["Referer"] = channel.referrer
-        if (channel.userAgent.isNotBlank()) headers["User-Agent"] = channel.userAgent
+        extraHeaders.forEach { (k, v) ->
+            if (k.isNotBlank() && v.isNotBlank()) headers[k] = v
+        }
+        if (channel.referrer.isNotBlank() && !headers.containsKey("Referer")) headers["Referer"] = channel.referrer
+        if (channel.userAgent.isNotBlank() && !headers.containsKey("User-Agent")) headers["User-Agent"] = channel.userAgent
         playUrlInternal(channel.url, headers, resumeMs = resumePositionMs)
     }
 
