@@ -398,75 +398,105 @@ fun IptvChannelGuideRow(
                 .clickable(onClick = onPlay)
                 .testTag("iptv_channel_row_${item.itemKey}"),
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(start = 10.dp, end = 6.dp, top = 8.dp, bottom = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            // Channel Number (Classic TV Guide style: 001, 002, 003...)
-            Surface(
-                color = CinemaSurface,
-                shape = RoundedCornerShape(8.dp),
-                border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.28f)),
-                modifier = Modifier.width(44.dp),
+            // Top Row: Channel Number + Logo + Full-Width Title/Category + Play Action
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Box(
-                    modifier = Modifier.padding(vertical = 8.dp),
-                    contentAlignment = Alignment.Center,
+                Surface(
+                    color = CinemaSurface,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.28f)),
+                    modifier = Modifier.width(42.dp),
+                ) {
+                    Box(
+                        modifier = Modifier.padding(vertical = 8.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = numText,
+                            style = MonoTextStyle,
+                            color = ElectricCyan,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                }
+
+                ChannelLogo(
+                    logoUrl = item.posterUrl,
+                    name = item.title,
+                    size = 44.dp,
+                )
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
                     Text(
-                        text = numText,
-                        style = MonoTextStyle,
-                        color = ElectricCyan,
-                        fontWeight = FontWeight.ExtraBold,
-                        fontSize = 13.sp,
+                        text = item.title,
+                        color = TextPrimary,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier.size(6.dp).clip(CircleShape).background(NetflixRed),
+                        )
+                        Text(
+                            text = "AO VIVO",
+                            color = NetflixRed,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                        Text(
+                            text = "• ${item.effectiveSubdivision}",
+                            color = SilverMuted,
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                    }
+                }
+
+                // Instant Zap / Play Button (48dp touch target)
+                IconButton(
+                    onClick = onPlay,
+                    modifier = Modifier.tvFocusRing(),
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.PlayArrow,
+                        contentDescription = "Assistir canal ${item.title}",
+                        tint = Color.White,
                     )
                 }
             }
 
-            // Channel Logo Badge
-            ChannelLogo(
-                logoUrl = item.posterUrl,
-                name = item.title,
-                size = 44.dp,
-            )
-
-            // Channel Name + Category/Subdivision + Live Status Bar
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(3.dp),
+            // Bottom Row: Crisp Non-Clipping Status Badges + Secondary 48dp Actions
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = item.title,
-                    color = TextPrimary,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
                 Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Box(
-                        modifier = Modifier.size(7.dp).clip(CircleShape).background(NetflixRed),
-                    )
-                    Text(
-                        text = "AO VIVO",
-                        color = NetflixRed,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                    )
-                    Text(
-                        text = "• ${item.effectiveSubdivision}",
-                        color = SilverMuted,
-                        style = MaterialTheme.typography.labelSmall,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
-                    )
-                }
-                Row(
+                    modifier =
+                        Modifier
+                            .weight(1f)
+                            .horizontalScroll(rememberScrollState()),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
@@ -478,23 +508,27 @@ fun IptvChannelGuideRow(
                             Text(
                                 text = "ONLINE",
                                 color = StatusOnline,
-                                fontSize = 9.sp,
+                                fontSize = 10.sp,
                                 fontWeight = FontWeight.ExtraBold,
-                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                             )
                         }
                     }
                     if (item.isPortuguese || item.isSubtitled) {
                         Surface(
-                            color = ElectricCyan.copy(alpha = 0.14f),
+                            color = ElectricCyan.copy(alpha = 0.16f),
                             shape = RoundedCornerShape(4.dp),
                         ) {
                             Text(
-                                text = if (item.isPortuguese && item.isSubtitled) "PT • LEG" else if (item.isPortuguese) "PT" else "LEG",
+                                text = if (item.isPortuguese && item.isSubtitled) "PT-BR • LEG" else if (item.isPortuguese) "PT-BR" else "LEG PT",
                                 color = ElectricCyan,
-                                fontSize = 9.sp,
+                                fontSize = 10.sp,
                                 fontWeight = FontWeight.ExtraBold,
-                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                             )
                         }
                     }
@@ -506,9 +540,11 @@ fun IptvChannelGuideRow(
                             Text(
                                 text = item.qualityBadge,
                                 color = TextPrimary,
-                                fontSize = 9.sp,
+                                fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                             )
                         }
                     }
@@ -518,6 +554,8 @@ fun IptvChannelGuideRow(
                             color = StatusOnline,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false,
                         )
                     }
                     if (item.serverCount > 1) {
@@ -525,45 +563,35 @@ fun IptvChannelGuideRow(
                             text = "${item.serverCount} servidores",
                             color = SilverMuted,
                             fontSize = 10.sp,
+                            maxLines = 1,
+                            softWrap = false,
                         )
                     }
                 }
-            }
 
-            // Quick My List Toggle (48dp touch target)
-            IconButton(
-                onClick = onToggleMyList,
-                modifier = Modifier.tvFocusRing(),
-            ) {
-                Icon(
-                    imageVector = if (item.isInMyList) Icons.Filled.Check else AppIcons.Add,
-                    contentDescription = if (item.isInMyList) "Remover da Minha Lista" else "Adicionar à Minha Lista",
-                    tint = if (item.isInMyList) ElectricCyan else SilverMuted,
-                )
-            }
+                // Quick My List Toggle (48dp touch target)
+                IconButton(
+                    onClick = onToggleMyList,
+                    modifier = Modifier.tvFocusRing(),
+                ) {
+                    Icon(
+                        imageVector = if (item.isInMyList) Icons.Filled.Check else AppIcons.Add,
+                        contentDescription = if (item.isInMyList) "Remover da Minha Lista" else "Adicionar à Minha Lista",
+                        tint = if (item.isInMyList) ElectricCyan else SilverMuted,
+                    )
+                }
 
-            // Instant Zap / Play Button (48dp touch target)
-            IconButton(
-                onClick = onPlay,
-                modifier = Modifier.tvFocusRing(),
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.PlayArrow,
-                    contentDescription = "Assistir canal ${item.title}",
-                    tint = Color.White,
-                )
-            }
-
-            // Info action (48dp touch target)
-            IconButton(
-                onClick = onOpenInfo,
-                modifier = Modifier.tvFocusRing(),
-            ) {
-                Icon(
-                    imageVector = AppIcons.Info,
-                    contentDescription = "Detalhes do canal",
-                    tint = SilverMuted,
-                )
+                // Info action (48dp touch target)
+                IconButton(
+                    onClick = onOpenInfo,
+                    modifier = Modifier.tvFocusRing(),
+                ) {
+                    Icon(
+                        imageVector = AppIcons.Info,
+                        contentDescription = "Detalhes do canal",
+                        tint = SilverMuted,
+                    )
+                }
             }
         }
     }

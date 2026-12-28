@@ -143,12 +143,37 @@ class AppContainer(application: Application) {
     }
 }
 
-class MinhaTvApplication : Application() {
+class MinhaTvApplication : Application(), coil.ImageLoaderFactory {
     lateinit var container: AppContainer
         private set
 
     override fun onCreate() {
         super.onCreate()
         container = AppContainer(this)
+    }
+
+    override fun newImageLoader(): coil.ImageLoader {
+        val imageClient =
+            OkHttpClient.Builder()
+                .followRedirects(true)
+                .followSslRedirects(true)
+                .addInterceptor { chain ->
+                    val req =
+                        chain.request()
+                            .newBuilder()
+                            .header(
+                                "User-Agent",
+                                "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
+                            )
+                            .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+                            .build()
+                    chain.proceed(req)
+                }
+                .build()
+        return coil.ImageLoader.Builder(this)
+            .okHttpClient(imageClient)
+            .crossfade(true)
+            .respectCacheHeaders(false)
+            .build()
     }
 }

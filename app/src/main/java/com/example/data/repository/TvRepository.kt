@@ -26,6 +26,7 @@ import com.example.domain.M3uDoctorAnalyzer
 import com.example.domain.M3uParser
 import com.example.domain.MultiLinkExtractor
 import com.example.domain.NetflixCatalogEngine
+import com.example.domain.ParsedVodItem
 import com.example.domain.PlaylistLanguageSection
 import com.example.domain.StreamLanguageClassifier
 import com.example.domain.VodLinkKind
@@ -707,9 +708,9 @@ class TvRepository(
                 val effectiveLangFilter = catalogEntry?.languageFilter ?: LanguageFilterOption.ALL
                 val sourceHint = "${source.name} $url"
                 val isPtSource =
-                    catalogEntry?.section == PlaylistLanguageSection.PORTUGUESE &&
-                        effectiveLangFilter == LanguageFilterOption.ALL ||
-                        StreamLanguageClassifier.isPortugueseSourceHint(sourceHint)
+                    (catalogEntry?.section == PlaylistLanguageSection.PORTUGUESE &&
+                        effectiveLangFilter == LanguageFilterOption.ALL) ||
+                        StreamLanguageClassifier.isPortugueseSourceHint(url)
 
                 val validParsed =
                     parsed.channels.filter { ch ->
@@ -954,20 +955,32 @@ class TvRepository(
     suspend fun cleanAndSyncPtIptvAndLegalVodCatalog(force: Boolean = false): Boolean =
         withContext(Dispatchers.IO) {
             val prefs = context.getSharedPreferences("minhatv_catalog_prefs", Context.MODE_PRIVATE)
-            if (!force && prefs.getBoolean("clean_pt_iptv_vod_v3", false)) {
+            if (!force && prefs.getBoolean("clean_pt_iptv_vod_v4", false)) {
                 return@withContext false
             }
 
-            // 1. Purge live-IPTV sources mistakenly added to VOD repository (e.g. iptv-org.github.io)
+            // 1. Purge live-IPTV sources mistakenly added to VOD AND refresh built-in VOD sources
+            //    so every movie/series gets official IMDb/Metahub vertical posters (no Archive temple icons!)
+            val managedVodUrls =
+                setOf(
+                    LegalVodCatalog.SOURCE_PRIMARY_URL.lowercase(),
+                    LegalVodCatalog.SOURCE_MIRROR_URL.lowercase(),
+                    LegalVodCatalog.SOURCE_OPEN_CINEMA_URL.lowercase(),
+                    LegalVodCatalog.SOURCE_ARCHIVE_LIVE_URL.lowercase(),
+                )
             val existingVodSources = dao.getAllVodSourcesSync()
             existingVodSources.forEach { vs ->
-                if (LegalVodCatalog.isLiveIptvSourceMistakenlyInVod(vs.sourceUrl.orEmpty(), vs.name, vs.detectedFormat)) {
+                val urlLower = vs.sourceUrl.orEmpty().lowercase()
+                val shouldPurgeOrUpgrade =
+                    LegalVodCatalog.isLiveIptvSourceMistakenlyInVod(vs.sourceUrl.orEmpty(), vs.name, vs.detectedFormat) ||
+                        urlLower in managedVodUrls
+                if (shouldPurgeOrUpgrade) {
                     dao.deleteVodItemsBySource(vs.id)
                     dao.deleteVodSourceById(vs.id)
                 }
             }
 
-            // 2. Seed real multi-server legal on-demand VOD catalog (Open Cinema HD + Public Domain Classics & Series)
+            // 2. Seed rich multi-server legal VOD catalog (50+ movies + 10 complete classic series with real posters)
             val remainingVodSources = dao.getAllVodSourcesSync()
             val remainingUrls = remainingVodSources.mapNotNull { it.sourceUrl?.lowercase() }.toMutableSet()
             val now = System.currentTimeMillis()
@@ -1023,7 +1036,7 @@ class TvRepository(
                 }
             }
 
-            // 4. Clean memory in `channels`: preserve user's custom playlist channels, remove broken/Russian/non-PT clutter
+            // 4. Clean memory in `channels`: preserve user's custom playlist channels, remove broken/Russian/foreign clutter
             val protectedChannelIds = dao.getAllCustomPlaylistEntriesSync().map { it.channelId }.toHashSet()
             val allStoredChannels = dao.getAllChannelsSync()
             val idsToDelete =
@@ -1057,7 +1070,7 @@ class TvRepository(
                 dao.deleteChannelsChunked(idsToDelete)
             }
 
-            // 5. Sync core Portuguese IPTV sources cleanly (organized in commercial IPTV categories)
+            // 5. Sync core Portuguese-BR IPTV sources cleanly (organized in well-defined Brazilian IPTV subcategories)
             seedCategorizedPublicPlaylistsIfNeeded(force = false)
             runCatching {
                 loadCategorizedSectionSources(
@@ -1066,11 +1079,11 @@ class TvRepository(
                 )
             }
 
-            // 6. Best-effort live fetch of additional Internet Archive public-domain movies
+            // 6. Best-effort live fetch of additional Internet Archive public-domain movies WITH Cinemeta IMDb posters only
             runCatching {
-                val archiveUrl = "https://archive.org/advancedsearch.php?q=collection%3A(feature_films)"
+                val archiveUrl = LegalVodCatalog.SOURCE_ARCHIVE_LIVE_URL
                 if (archiveUrl.lowercase() !in remainingUrls) {
-                    val fetched = LegalVodCatalog.fetchArchivePublicDomainMovies(httpClient, limit = 18)
+                    val fetched = LegalVodCatalog.fetchArchivePublicDomainMovies(httpClient, limit = 14)
                     if (fetched.isNotEmpty()) {
                         val srcId =
                             dao.insertVodSource(
@@ -1108,7 +1121,7 @@ class TvRepository(
                 }
             }
 
-            prefs.edit().putBoolean("clean_pt_iptv_vod_v3", true).apply()
+            prefs.edit().putBoolean("clean_pt_iptv_vod_v4", true).apply()
             true
         }
 
@@ -1656,6 +1669,9 @@ class TvRepository(
         val directStreamCount: Int,
         val blockedCount: Int,
         val detectedFormat: String,
+        val linksProcessedCount: Int = 1,
+        val failedLinksCount: Int = 0,
+        val detectedStremioAddonUrls: List<String> = emptyList(),
     )
 
     suspend fun importVodFromUrl(
@@ -1667,7 +1683,24 @@ class TvRepository(
     ): Result<VodImportSummary> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val url = rawUrl.trim()
+                val trimmed = rawUrl.trim()
+                val batchPreview = VodRepositoryParser.extractBatchInput(trimmed)
+                // If the user pasted multiple links, inline #EXTINF, direct .mp4/.mkv, or Stremio manifests into the URL box, handle automatically!
+                if (!batchPreview.isRawDocument &&
+                    (batchPreview.totalActionableLinks > 1 ||
+                        batchPreview.directMediaUrls.isNotEmpty() ||
+                        batchPreview.stremioAddonUrls.isNotEmpty() ||
+                        batchPreview.inlineExtinfText.isNotBlank())
+                ) {
+                    return@runCatching importMultipleVodLinksFromText(
+                        rawText = trimmed,
+                        sourceName = sourceName,
+                        skipDangerousLinks = skipDangerousLinks,
+                        customCookie = customCookie,
+                    ).getOrThrow()
+                }
+
+                val url = MultiLinkExtractor.normalizeGithubAndCleanUrl(trimmed)
                 val staticSec = LinkSecurityAnalyzer.analyzeUrl(url)
                 if (staticSec.level == SecurityLevel.DANGEROUS) {
                     error("URL bloqueada por segurança: ${staticSec.summary}")
@@ -1688,6 +1721,8 @@ class TvRepository(
                     error("Todos os links encontrados foram bloqueados pela verificação de segurança.")
                 }
 
+                val enriched = enrichMissingVodPosters(filtered, maxLookups = 14)
+
                 val resolvedName =
                     sourceName.trim().ifBlank {
                         runCatching { java.net.URI(url).host.orEmpty().removePrefix("www.") }
@@ -1704,32 +1739,10 @@ class TvRepository(
                             detectedFormat = parsed.detectedFormat,
                             autoUpdate = autoUpdate,
                             lastUpdatedAt = now,
-                            itemCount = filtered.size,
+                            itemCount = enriched.size,
                         )
                     )
-                val entities =
-                    filtered.map { item ->
-                        VodItemEntity(
-                            sourceId = sourceId,
-                            title = item.title,
-                            rawTitle = item.rawTitle,
-                            url = item.url,
-                            posterUrl = item.posterUrl,
-                            category = item.category,
-                            synopsis = item.synopsis,
-                            mediaType = item.mediaType,
-                            linkKind = item.linkKind,
-                            year = item.year,
-                            quality = item.quality,
-                            seasonEpisode = item.seasonEpisode,
-                            fileSize = item.fileSize,
-                            userAgent = item.userAgent,
-                            referrer = item.referrer,
-                            securityLevel = item.securityReport.level,
-                            securitySummary = item.securityReport.summary,
-                            createdAt = now,
-                        )
-                    }
+                val entities = toVodEntities(sourceId, enriched, now)
                 dao.insertVodItemsChunked(entities)
 
                 VodImportSummary(
@@ -1740,6 +1753,272 @@ class TvRepository(
                     detectedFormat = parsed.detectedFormat,
                 )
             }
+        }
+
+    suspend fun importMultipleVodLinksFromUri(
+        uri: Uri,
+        sourceName: String,
+        skipDangerousLinks: Boolean = true,
+    ): Result<VodImportSummary> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val rawText =
+                    context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                        ?: error("Não foi possível ler o arquivo de links VOD.")
+                val fallbackName =
+                    sourceName.trim().ifBlank {
+                        uri.lastPathSegment?.substringAfterLast('/')?.substringBeforeLast('.')
+                            ?.takeIf { it.isNotBlank() } ?: "Arquivo VOD"
+                    }
+                importMultipleVodLinksFromText(
+                    rawText = rawText,
+                    sourceName = fallbackName,
+                    skipDangerousLinks = skipDangerousLinks,
+                ).getOrThrow()
+            }
+        }
+
+    suspend fun importMultipleVodLinksFromText(
+        rawText: String,
+        sourceName: String,
+        skipDangerousLinks: Boolean = true,
+        customCookie: String = "",
+    ): Result<VodImportSummary> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val extraction = VodRepositoryParser.extractBatchInput(rawText)
+                if (extraction.isRawDocument) {
+                    return@runCatching importVodFromText(
+                        rawContent = rawText,
+                        sourceName = sourceName,
+                        baseUrl = "",
+                        skipDangerousLinks = skipDangerousLinks,
+                    ).getOrThrow()
+                }
+
+                if (extraction.totalActionableLinks == 0) {
+                    error("Nenhum link VOD válido encontrado. Cole links de playlists M3U VOD, JSON, RSS, Stremio manifest.json ou vídeos diretos (.mp4/.mkv/.m3u8).")
+                }
+
+                val collected = mutableListOf<ParsedVodItem>()
+                val seenUrls = HashSet<String>()
+                var blockedCount = 0
+                var failedLinks = 0
+                var processedLinks = 0
+                val detectedFormats = linkedSetOf<String>()
+
+                fun addItems(items: List<ParsedVodItem>) {
+                    items.forEach { item ->
+                        if (skipDangerousLinks && item.securityReport.level == SecurityLevel.DANGEROUS) {
+                            blockedCount++
+                            return@forEach
+                        }
+                        val key = item.url.trim().lowercase()
+                        if (key.isNotBlank() && seenUrls.add(key)) {
+                            collected += item
+                        }
+                    }
+                }
+
+                // 1. Inline #EXTINF movie/series entries
+                if (extraction.inlineExtinfText.isNotBlank()) {
+                    processedLinks++
+                    val parsedInline = VodRepositoryParser.parse(extraction.inlineExtinfText)
+                    if (parsedInline.isValid) {
+                        detectedFormats += parsedInline.detectedFormat
+                        addItems(parsedInline.items)
+                    }
+                }
+
+                // 2. Direct video stream / magnet URLs (added immediately without downloading huge video files)
+                if (extraction.directMediaUrls.isNotEmpty()) {
+                    detectedFormats += "Links VOD Diretos"
+                    extraction.directMediaUrls.forEach { directUrl ->
+                        processedLinks++
+                        addItems(listOf(VodRepositoryParser.buildDirectVodItem(directUrl)))
+                    }
+                }
+
+                // 3. Remote VOD feed / playlist URLs (M3U VOD, JSON, RSS, HTML catalogs, HLS manifests)
+                extraction.remoteFeedUrls.forEach { feedUrl ->
+                    processedLinks++
+                    val staticSec = LinkSecurityAnalyzer.analyzeUrl(feedUrl)
+                    if (skipDangerousLinks && staticSec.level == SecurityLevel.DANGEROUS) {
+                        blockedCount++
+                        return@forEach
+                    }
+                    runCatching {
+                        val (rawContent, finalUrl) = fetchVodContent(feedUrl, customCookie.trim())
+                        val parsed = VodRepositoryParser.parse(rawContent, baseUrl = finalUrl)
+                        if (parsed.isValid) {
+                            detectedFormats += parsed.detectedFormat
+                            addItems(parsed.items)
+                        } else {
+                            failedLinks++
+                        }
+                    }.onFailure {
+                        failedLinks++
+                    }
+                }
+
+                val addonUrls = extraction.stremioAddonUrls
+                if (collected.isEmpty() && addonUrls.isEmpty()) {
+                    if (blockedCount > 0) {
+                        error("Todos os links encontrados foram bloqueados pela verificação de segurança.")
+                    } else {
+                        error("Não foi possível extrair filmes ou séries dos links informados ($failedLinks falha(s)). Verifique se os links estão online.")
+                    }
+                }
+
+                val resolvedName =
+                    sourceName.trim().ifBlank {
+                        when {
+                            extraction.remoteFeedUrls.size == 1 ->
+                                runCatching { java.net.URI(extraction.remoteFeedUrls.first()).host.orEmpty().removePrefix("www.") }
+                                    .getOrDefault("Meus VODs")
+                                    .ifBlank { "Meus VODs" }
+                            else -> "Meus VODs (${processedLinks.coerceAtLeast(addonUrls.size)} links)"
+                        }
+                    }
+
+                var insertedEntities = emptyList<VodItemEntity>()
+                if (collected.isNotEmpty()) {
+                    val enriched = enrichMissingVodPosters(collected, maxLookups = 16)
+                    val now = System.currentTimeMillis()
+                    val formatLabel = detectedFormats.joinToString(" + ").ifBlank { "Lote VOD" }
+                    val sourceUrl =
+                        extraction.remoteFeedUrls.firstOrNull()
+                            ?: extraction.directMediaUrls.firstOrNull()
+                    val sourceId =
+                        dao.insertVodSource(
+                            VodSourceEntity(
+                                name = resolvedName,
+                                sourceUrl = sourceUrl,
+                                customCookie = customCookie.trim(),
+                                detectedFormat = formatLabel,
+                                autoUpdate = extraction.remoteFeedUrls.size == 1 && extraction.directMediaUrls.isEmpty(),
+                                lastUpdatedAt = now,
+                                itemCount = enriched.size,
+                            )
+                        )
+                    insertedEntities = toVodEntities(sourceId, enriched, now)
+                    dao.insertVodItemsChunked(insertedEntities)
+                }
+
+                VodImportSummary(
+                    sourceName = resolvedName,
+                    importedCount = insertedEntities.size,
+                    directStreamCount = insertedEntities.count { it.linkKind == VodLinkKind.DIRECT_STREAM },
+                    blockedCount = blockedCount,
+                    detectedFormat = detectedFormats.joinToString(" + ").ifBlank {
+                        if (addonUrls.isNotEmpty()) "Stremio Addon" else "Lote VOD"
+                    },
+                    linksProcessedCount = processedLinks + addonUrls.size,
+                    failedLinksCount = failedLinks,
+                    detectedStremioAddonUrls = addonUrls,
+                )
+            }
+        }
+
+    /**
+     * Loads the next page of 100% legal public-domain feature films & classic series
+     * from Internet Archive + official IMDb/Cinemeta posters, appending without duplicates.
+     */
+    suspend fun loadMoreLegalVodCatalogPage(pageIndex: Int): Result<Int> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val existingItems = dao.getAllVodItemsSync()
+                val existingUrls = existingItems.map { it.url.trim().lowercase() }.toHashSet()
+                val fetched =
+                    LegalVodCatalog.fetchArchiveCatalogPage(
+                        client = httpClient,
+                        pageIndex = pageIndex,
+                        limit = 24,
+                        existingUrls = existingUrls,
+                    )
+                if (fetched.isEmpty()) {
+                    return@runCatching 0
+                }
+                val now = System.currentTimeMillis()
+                val existingSource =
+                    dao.getAllVodSourcesSync().firstOrNull {
+                        it.sourceUrl.equals(LegalVodCatalog.SOURCE_ARCHIVE_EXTRA_URL, ignoreCase = true)
+                    }
+                val sourceId =
+                    if (existingSource != null) {
+                        dao.updateVodSource(
+                            existingSource.copy(
+                                lastUpdatedAt = now,
+                                itemCount = existingSource.itemCount + fetched.size,
+                            )
+                        )
+                        existingSource.id
+                    } else {
+                        dao.insertVodSource(
+                            VodSourceEntity(
+                                name = "Acervo Domínio Público • Extra",
+                                sourceUrl = LegalVodCatalog.SOURCE_ARCHIVE_EXTRA_URL,
+                                detectedFormat = "Catálogo VOD (Archive.org)",
+                                autoUpdate = false,
+                                lastUpdatedAt = now,
+                                itemCount = fetched.size,
+                            )
+                        )
+                    }
+                val entities = toVodEntities(sourceId, fetched, now)
+                dao.insertVodItemsChunked(entities)
+                entities.size
+            }
+        }
+
+    private fun enrichMissingVodPosters(items: List<ParsedVodItem>, maxLookups: Int): List<ParsedVodItem> {
+        if (maxLookups <= 0 || items.none { it.posterUrl.isBlank() }) return items
+        val fastClient =
+            httpClient.newBuilder()
+                .connectTimeout(4, TimeUnit.SECONDS)
+                .readTimeout(4, TimeUnit.SECONDS)
+                .build()
+        var lookupsDone = 0
+        return items.map { item ->
+            if (item.posterUrl.isBlank() && lookupsDone < maxLookups && item.title.length >= 2) {
+                lookupsDone++
+                val match = LegalVodCatalog.lookupCinemetaPoster(fastClient, item.title, item.mediaType)
+                if (match != null) {
+                    item.copy(
+                        posterUrl = match.posterUrl,
+                        synopsis = item.synopsis.ifBlank { match.description },
+                    )
+                } else {
+                    item
+                }
+            } else {
+                item
+            }
+        }
+    }
+
+    private fun toVodEntities(sourceId: Long, items: List<ParsedVodItem>, now: Long): List<VodItemEntity> =
+        items.map { item ->
+            VodItemEntity(
+                sourceId = sourceId,
+                title = item.title,
+                rawTitle = item.rawTitle,
+                url = item.url,
+                posterUrl = item.posterUrl,
+                category = item.category,
+                synopsis = item.synopsis,
+                mediaType = item.mediaType,
+                linkKind = item.linkKind,
+                year = item.year,
+                quality = item.quality,
+                seasonEpisode = item.seasonEpisode,
+                fileSize = item.fileSize,
+                userAgent = item.userAgent,
+                referrer = item.referrer,
+                securityLevel = item.securityReport.level,
+                securitySummary = item.securityReport.summary,
+                createdAt = now,
+            )
         }
 
     suspend fun importVodFromText(

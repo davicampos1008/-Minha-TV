@@ -94,7 +94,7 @@ import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 
 private enum class VodInputTab(val label: String) {
-    LINK("Ler Link VOD"),
+    LINK("Links VOD (1 ou vários)"),
     PASTE("Colar HTML / RSS / JSON"),
 }
 
@@ -113,6 +113,12 @@ fun VodScreen(
     playlistCounts: Map<Long, Int>,
     onImportVodUrl: (url: String, name: String, cookie: String, autoUpdate: Boolean, skipDangerous: Boolean) -> Unit,
     onImportVodText: (raw: String, name: String, baseUrl: String, skipDangerous: Boolean) -> Unit,
+    onImportMultipleVodLinks: (rawText: String, name: String, skipDangerous: Boolean) -> Unit = { raw, name, skip ->
+        onImportVodUrl(raw, name, "", false, skip)
+    },
+    onImportVodLinksFile: (uri: Uri, name: String, skipDangerous: Boolean) -> Unit = { _, _, _ -> },
+    isLoadingMoreVod: Boolean = false,
+    onLoadMoreVodCatalog: () -> Unit = {},
     onRefreshVodSource: (Long) -> Unit,
     onDeleteVodSource: (Long) -> Unit,
     onSearchChange: (String) -> Unit,
@@ -152,6 +158,11 @@ fun VodScreen(
     val exportM3uLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/x-mpegurl")) { uri ->
             if (uri != null) onExportSelectedM3u(uri)
+        }
+
+    val pickVodFileLauncher =
+        rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) onImportVodLinksFile(uri, vodName, skipDangerous)
         }
 
     detailVod?.let { item ->
@@ -321,11 +332,37 @@ fun VodScreen(
                             OutlinedTextField(
                                 value = vodUrl,
                                 onValueChange = { vodUrl = it },
-                                label = { Text("Link do catálogo / RSS / JSON / HTML / M3U") },
-                                placeholder = { Text("https://exemplo.com/rss ou /filmes.json ou /vod.m3u") },
-                                singleLine = true,
+                                label = { Text("Cole 1 ou vários links VOD (M3U, JSON, RSS, Stremio ou .mp4/.mkv)") },
+                                placeholder = { Text("https://exemplo.com/filmes.m3u\nhttps://exemplo.com/filme.mp4\nhttps://addon.exemplo/manifest.json") },
+                                minLines = 3,
+                                maxLines = 7,
                                 modifier = Modifier.fillMaxWidth().testTag("vod_url_input"),
                             )
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                OutlinedButton(
+                                    onClick = { pickVodFileLauncher.launch(arrayOf("text/*", "audio/x-mpegurl", "application/json", "*/*")) },
+                                    enabled = !isImporting,
+                                    modifier = Modifier.weight(1f).height(48.dp).testTag("vod_pick_file_button"),
+                                ) {
+                                    Text("Carregar .txt / .m3u", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                OutlinedButton(
+                                    onClick = onLoadMoreVodCatalog,
+                                    enabled = !isLoadingMoreVod,
+                                    modifier = Modifier.weight(1f).height(48.dp).testTag("vod_load_more_free_button"),
+                                ) {
+                                    Text(
+                                        if (isLoadingMoreVod) "Carregando..." else "+ Filmes grátis",
+                                        color = ElectricCyan,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
 
                             TextButton(
                                 onClick = { showAdvancedAuth = !showAdvancedAuth },
@@ -403,7 +440,12 @@ fun VodScreen(
                 Button(
                     onClick = {
                         if (inputTab == VodInputTab.LINK) {
-                            onImportVodUrl(vodUrl, vodName, vodCookie, autoUpdate, skipDangerous)
+                            val trimmed = vodUrl.trim()
+                            if (trimmed.contains('\n') || trimmed.split("http").size > 2) {
+                                onImportMultipleVodLinks(trimmed, vodName, skipDangerous)
+                            } else {
+                                onImportVodUrl(trimmed, vodName, vodCookie, autoUpdate, skipDangerous)
+                            }
                         } else {
                             onImportVodText(pastedContent, vodName, pastedBaseUrl, skipDangerous)
                         }
@@ -418,7 +460,7 @@ fun VodScreen(
                     } else {
                         Icon(AppIcons.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("Ler filmes e séries")
+                        Text("Importar filmes e séries VOD")
                     }
                 }
             }

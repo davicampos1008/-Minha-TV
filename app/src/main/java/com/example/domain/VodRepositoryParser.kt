@@ -79,6 +79,29 @@ object VodRepositoryParser {
 
         val head = cleaned.take(1024).lowercase()
 
+        // 0. HLS master/media playlist (.m3u8 direct video stream, NOT an IPTV/VOD catalog)
+        if ((head.contains("#ext-x-stream-inf") || head.contains("#ext-x-targetduration")) && !baseUrl.isNullOrBlank()) {
+            val rawTitle = inferNameFromUrl(baseUrl)
+            val meta = extractMetadata(rawTitle, "", baseUrl)
+            val item =
+                ParsedVodItem(
+                    title = meta.cleanTitle,
+                    rawTitle = rawTitle,
+                    url = baseUrl,
+                    posterUrl = "",
+                    category = if (meta.mediaType == VodMediaType.SERIES) "Séries" else "Filmes",
+                    synopsis = "",
+                    mediaType = if (meta.mediaType == VodMediaType.OTHER) VodMediaType.MOVIE else meta.mediaType,
+                    linkKind = VodLinkKind.DIRECT_STREAM,
+                    year = meta.year,
+                    quality = meta.quality.ifBlank { "HLS • HD" },
+                    seasonEpisode = meta.seasonEpisode,
+                    fileSize = "",
+                    securityReport = analyzeVodUrlSecurity(baseUrl),
+                )
+            return VodParseResult(listOf(item), "Stream HLS Direto")
+        }
+
         // 1. M3U / M3U8 playlist
         if (head.startsWith("#extm3u") || head.contains("#extinf:")) {
             val m3u = M3uParser.parse(cleaned)
@@ -639,5 +662,170 @@ object VodRepositoryParser {
         if (gb >= 1.0) return String.format(Locale.US, "%.2f GB", gb)
         val mb = bytes / (1024.0 * 1024.0)
         return String.format(Locale.US, "%.0f MB", mb)
+    }
+
+    data class VodBatchExtraction(
+        val isRawDocument: Boolean = false,
+        val inlineExtinfText: String = "",
+        val directMediaUrls: List<String> = emptyList(),
+        val remoteFeedUrls: List<String> = emptyList(),
+        val stremioAddonUrls: List<String> = emptyList(),
+    ) {
+        val totalActionableLinks: Int
+            get() =
+                directMediaUrls.size +
+                    remoteFeedUrls.size +
+                    stremioAddonUrls.size +
+                    (if (inlineExtinfText.isNotBlank()) 1 else 0) +
+                    (if (isRawDocument) 1 else 0)
+    }
+
+    private val directFileExtensions =
+        setOf("mp4", "mkv", "avi", "mov", "webm", "m4v", "mpg", "mpeg", "wmv", "flv", "mpd")
+
+    /**
+     * Parses arbitrary pasted VOD text or `.txt`/`.m3u` files containing one or many VOD links
+     * (even glued together without line breaks), separating:
+     * - raw JSON/XML/HTML catalogs
+     * - inline `#EXTINF` movie/series entries
+     * - direct playable video/magnet links (never downloaded in full)
+     * - Stremio addon manifests (`manifest.json`)
+     * - remote M3U/JSON/RSS/HTML VOD feed URLs to fetch and parse.
+     */
+    fun extractBatchInput(rawText: String): VodBatchExtraction {
+        val cleaned = rawText.removePrefix("\uFEFF").trim()
+        if (cleaned.isBlank()) return VodBatchExtraction()
+
+        val head = cleaned.take(1024).lowercase()
+        if (head.startsWith("{") ||
+            head.startsWith("[") ||
+            head.contains("<rss") ||
+            head.contains("<feed") ||
+            head.startsWith("<?xml") ||
+            head.contains("<html") ||
+            head.contains("<!doctype") ||
+            head.contains("<a ")
+        ) {
+            return VodBatchExtraction(isRawDocument = true)
+        }
+
+        // Normalize glued #EXTINF directives while preserving tvg-logo="https://..." inside #EXTINF lines
+        val rawLines =
+            cleaned
+                .replace("\r\n", "\n")
+                .replace(Regex("(?<!\n)#EXTINF:"), "\n#EXTINF:")
+                .lines()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+
+        val lines =
+            rawLines.flatMap { line ->
+                if (line.startsWith("#")) {
+                    listOf(line)
+                } else {
+                    line
+                        .replace(Regex("(https?://)"), "\n$1")
+                        .replace(Regex("(magnet:\\?)"), "\n$1")
+                        .lines()
+                        .map { it.trim() }
+                        .filter { it.isNotEmpty() }
+                }
+            }
+
+        val inlineExtinfLines = mutableListOf<String>()
+        val consumedUrls = mutableSetOf<String>()
+        var pendingExtinf: String? = null
+
+        val urlRegex = Regex("""(?:https?://|magnet:\?)[^\s"'<>]+""")
+
+        fun extractCleanedUrls(line: String): List<String> {
+            val out = mutableListOf<String>()
+            urlRegex.findAll(line).forEach { m ->
+                val chunk = m.value
+                val parts =
+                    chunk.split(Regex("(?=https?://|magnet:\\?)"))
+                        .filter { it.startsWith("http", ignoreCase = true) || it.startsWith("magnet:", ignoreCase = true) }
+                parts.forEach { part ->
+                    val finalUrl =
+                        if (part.startsWith("magnet:", ignoreCase = true)) {
+                            part.trim().trimEnd(',', ';', ')', ']', '}')
+                        } else {
+                            MultiLinkExtractor.normalizeGithubAndCleanUrl(part)
+                        }
+                    if (finalUrl.length > 8) out += finalUrl
+                }
+            }
+            return out
+        }
+
+        for (line in lines) {
+            if (line.startsWith("#EXTINF:", ignoreCase = true)) {
+                pendingExtinf = line
+            } else if (pendingExtinf != null && !line.startsWith("#")) {
+                val firstUrl = extractCleanedUrls(line).firstOrNull()
+                if (firstUrl != null) {
+                    inlineExtinfLines += pendingExtinf
+                    inlineExtinfLines += firstUrl
+                    consumedUrls += firstUrl
+                }
+                pendingExtinf = null
+            }
+        }
+
+        val directUrls = linkedSetOf<String>()
+        val feedUrls = linkedSetOf<String>()
+        val addonUrls = linkedSetOf<String>()
+
+        for (line in lines) {
+            if (line.startsWith("#")) continue
+            for (u in extractCleanedUrls(line)) {
+                if (u in consumedUrls) continue
+                val lower = u.lowercase()
+                val pathPart = lower.substringBefore('?').substringBefore('#')
+                val ext = extractExtension(lower)
+                when {
+                    lower.startsWith("magnet:") -> directUrls += u
+                    pathPart.endsWith("/manifest.json") || pathPart.endsWith("manifest.json") -> addonUrls += u
+                    ext in directFileExtensions -> directUrls += u
+                    ext == "m3u8" && !lower.contains("playlist") && !lower.contains("iptv") &&
+                        (lower.contains("/movie/") || lower.contains("/vod/") || lower.contains("/series/") ||
+                            lower.contains("master.m3u8") || lower.contains("index.m3u8")) -> directUrls += u
+                    else -> feedUrls += u
+                }
+            }
+        }
+
+        val inlineText =
+            if (inlineExtinfLines.isNotEmpty()) "#EXTM3U\n" + inlineExtinfLines.joinToString("\n")
+            else ""
+
+        return VodBatchExtraction(
+            isRawDocument = false,
+            inlineExtinfText = inlineText,
+            directMediaUrls = directUrls.toList(),
+            remoteFeedUrls = feedUrls.toList(),
+            stremioAddonUrls = addonUrls.toList(),
+        )
+    }
+
+    fun buildDirectVodItem(url: String): ParsedVodItem {
+        val rawTitle = inferNameFromUrl(url)
+        val meta = extractMetadata(rawTitle, "", url)
+        val resolvedType = if (meta.mediaType == VodMediaType.OTHER) VodMediaType.MOVIE else meta.mediaType
+        return ParsedVodItem(
+            title = meta.cleanTitle,
+            rawTitle = rawTitle,
+            url = url,
+            posterUrl = "",
+            category = if (resolvedType == VodMediaType.SERIES) "Séries" else "Filmes",
+            synopsis = "",
+            mediaType = resolvedType,
+            linkKind = classifyLinkKind(url),
+            year = meta.year,
+            quality = meta.quality.ifBlank { "HD" },
+            seasonEpisode = meta.seasonEpisode,
+            fileSize = "",
+            securityReport = analyzeVodUrlSecurity(url),
+        )
     }
 }

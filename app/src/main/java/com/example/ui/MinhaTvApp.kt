@@ -145,6 +145,7 @@ fun MinhaTvApp(
     val vodFilterState by viewModel.vodFilterState.collectAsStateWithLifecycle()
     val selectedVodIds by viewModel.selectedVodIds.collectAsStateWithLifecycle()
     val isImportingVod by viewModel.isImportingVod.collectAsStateWithLifecycle()
+    val isLoadingMoreVod by viewModel.isLoadingMoreVod.collectAsStateWithLifecycle()
     val refreshingVodSourceId by viewModel.refreshingVodSourceId.collectAsStateWithLifecycle()
     val lastVodImportSummary by viewModel.lastVodImportSummary.collectAsStateWithLifecycle()
     val updateUiState by viewModel.updateUiState.collectAsStateWithLifecycle()
@@ -570,6 +571,12 @@ fun MinhaTvApp(
                         onOpenTvMirroring = { showTvMirrorDialog = true },
                         isBatchTesting = batchProgress.isRunning,
                         onQuickTestFunctional = viewModel::quickTestFunctionalForWatch,
+                        isImportingVod = isImportingVod,
+                        isLoadingMoreVod = isLoadingMoreVod,
+                        onImportMultipleVodLinks = viewModel::importMultipleVodLinksFromText,
+                        onImportVodLinksFile = viewModel::importMultipleVodLinksFromUri,
+                        onLoadMoreVodCatalog = viewModel::loadMoreLegalVodCatalog,
+                        onOpenAdmVod = { requestAdminTab(AppTab.VOD) },
                         modifier = Modifier.weight(1f),
                     )
                 }
@@ -623,6 +630,7 @@ fun MinhaTvApp(
                                         vodFilterState = vodFilterState,
                                         selectedVodIds = selectedVodIds,
                                         isImportingVod = isImportingVod,
+                                        isLoadingMoreVod = isLoadingMoreVod,
                                         refreshingVodSourceId = refreshingVodSourceId,
                                         lastVodImportSummary = lastVodImportSummary,
                                         expandPlayerOnPhone = false,
@@ -758,6 +766,7 @@ fun MinhaTvApp(
                                     vodFilterState = vodFilterState,
                                     selectedVodIds = selectedVodIds,
                                     isImportingVod = isImportingVod,
+                                    isLoadingMoreVod = isLoadingMoreVod,
                                     refreshingVodSourceId = refreshingVodSourceId,
                                     lastVodImportSummary = lastVodImportSummary,
                                     expandPlayerOnPhone = true,
@@ -802,6 +811,7 @@ private fun AdminTabContent(
     vodFilterState: com.example.ui.state.VodFilterState,
     selectedVodIds: Set<Long>,
     isImportingVod: Boolean,
+    isLoadingMoreVod: Boolean,
     refreshingVodSourceId: Long?,
     lastVodImportSummary: com.example.data.repository.TvRepository.VodImportSummary?,
     expandPlayerOnPhone: Boolean,
@@ -880,6 +890,10 @@ private fun AdminTabContent(
                 playlistCounts = playlistCounts,
                 onImportVodUrl = viewModel::importVodFromUrl,
                 onImportVodText = viewModel::importVodFromText,
+                onImportMultipleVodLinks = viewModel::importMultipleVodLinksFromText,
+                onImportVodLinksFile = viewModel::importMultipleVodLinksFromUri,
+                isLoadingMoreVod = isLoadingMoreVod,
+                onLoadMoreVodCatalog = viewModel::loadMoreLegalVodCatalog,
                 onRefreshVodSource = viewModel::refreshVodSource,
                 onDeleteVodSource = viewModel::deleteVodSource,
                 onSearchChange = viewModel::updateVodSearchQuery,

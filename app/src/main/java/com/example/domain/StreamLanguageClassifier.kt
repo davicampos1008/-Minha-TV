@@ -78,6 +78,20 @@ object StreamLanguageClassifier {
             "tv senado", "tv câmara", "tv camara", "tv justiça", "tv justica",
         )
 
+    private val foreignNetworkHints =
+        listOf(
+            "deluxe music", "deluxe lounge", "deluxe dance", "ard ", "zdf", "prosieben", "sat.1",
+            "kabel eins", "servustv", "3sat", "kika", "n-tv", "welt ", "rtl ", "vox ", "super rtl",
+            "adn tv", "adn noticias", "adn 40", "telemundo", "univision", "caracol", "rcn ",
+            "azteca", "telefe", "el trece", "chilevision", "telesur", "antena 3", "la sexta",
+            "telecinco", "cuatro", "canal sur", "tv3 cat", "rtve", "la 1 ", "la 2 ",
+            "tf1", "france 2", "france 3", "france 5", "bfm", "cnews", "lci ", "w9 ",
+            "rai 1", "rai 2", "rai 3", "canale 5", "italia 1", "rete 4", "la7",
+            "bbc ", "sky news", "fox news", "msnbc", "cnbc", "al jazeera", "trt ", "zee ",
+            "ndtv", "aaj tak", "dd news", "nhk ", "arirang", "cgtn", "cctv", "mtv germany",
+            "mtv deutschland", "mtv france", "mtv italia", "mtv uk", "mtv usa", "mtv spain",
+        )
+
     private val portugueseSourceHints =
         listOf(
             "/countries/br.m3u",
@@ -85,9 +99,6 @@ object StreamLanguageClassifier {
             "/languages/por.m3u",
             "/subdivisions/br-",
             "iptv-brasil",
-            "pt •",
-            "brasil",
-            "portugu",
         )
 
     fun isPortugueseSourceHint(sourceHint: String): Boolean {
@@ -188,14 +199,32 @@ object StreamLanguageClassifier {
             )
         }
 
+        val hasExplicitBrMarker =
+            lowerName.contains("brasil") ||
+                lowerName.contains("brazil") ||
+                lowerName.contains("pt-br") ||
+                lowerName.contains("pt_br") ||
+                lowerTvg.endsWith(".br") ||
+                lowerTvg.contains(".br@") ||
+                lowerUrl.contains(".br/")
+
+        val matchesForeignNetwork =
+            !explicitlyDubbedPt &&
+                !hasExplicitBrMarker &&
+                foreignNetworkHints.any { lowerName.contains(it) }
+
         val explicitlyForeign =
-            lowerGroup.contains("outras línguas") ||
+            matchesForeignNetwork ||
+                lowerGroup.contains("outras línguas") ||
                 lowerGroup.contains("outras linguas") ||
                 hasForeignCountrySuffix(lowerTvg)
 
         val hasPtAttr =
-            hasAttrToken(lowerExtinf, "tvg-language=", setOf("por", "pt", "pt-br", "pt-pt", "portuguese", "português", "portugues")) ||
-                hasAttrToken(lowerExtinf, "tvg-country=", setOf("br", "pt", "ao", "mz", "cv"))
+            !matchesForeignNetwork &&
+                (
+                    hasAttrToken(lowerExtinf, "tvg-language=", setOf("por", "pt", "pt-br", "pt-pt", "portuguese", "português", "portugues")) ||
+                        hasAttrToken(lowerExtinf, "tvg-country=", setOf("br", "pt", "ao", "mz", "cv"))
+                    )
 
         var isPt =
             explicitlyDubbedPt ||
@@ -213,8 +242,7 @@ object StreamLanguageClassifier {
                 lowerName.startsWith("pt |") ||
                 lowerName.startsWith("br -") ||
                 lowerName.startsWith("pt -") ||
-                lowerGroup.startsWith("pt •") ||
-                hasAnyWordToken(lowerName, portugueseWordTokens) ||
+                (!explicitlyForeign && hasAnyWordToken(lowerName, portugueseWordTokens)) ||
                 (!explicitlyForeign && hasAnyWordToken(lowerGroup, portugueseWordTokens)) ||
                 (!explicitlyForeign && portugueseChannelKeywords.any { lowerName.contains(it) || lowerGroup.contains(it) })
 

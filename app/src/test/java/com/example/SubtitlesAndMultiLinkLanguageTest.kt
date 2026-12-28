@@ -543,5 +543,105 @@ class SubtitlesAndMultiLinkLanguageTest {
             )
         assertEquals("https://raw.githubusercontent.com/Free-TV/IPTV/master/playlist.m3u8", rawGithub)
     }
+
+    @Test
+    fun legalVodCatalog_hasRichNetflixMoviesAndSeriesWithValidMetahubPosters_andStrictPtBrFilterRejectsForeignNetworks() {
+        val sources = LegalVodCatalog.buildDefaultLegalVodSources()
+        val primary = sources.first()
+        val movies = primary.items.filter { it.mediaType == VodMediaType.MOVIE }
+        val seriesEpisodes = primary.items.filter { it.mediaType == VodMediaType.SERIES }
+        val uniqueSeriesTitles = seriesEpisodes.map { it.title.substringBefore(" S0") }.toSet()
+
+        assertTrue("Expected rich movie catalog (>= 45), got ${movies.size}", movies.size >= 45)
+        assertTrue("Expected rich series catalog (>= 8), got ${uniqueSeriesTitles.size}", uniqueSeriesTitles.size >= 8)
+        // Every single movie & series must have a real vertical poster URL (no Archive temple placeholders!)
+        assertTrue(primary.items.all { it.posterUrl.startsWith("https://images.metahub.space/poster/") })
+        assertTrue(primary.items.none { it.posterUrl.contains("archive.org/services/img/") })
+
+        // Foreign channels from Free-TV / mixed lists MUST NOT slip into PT-BR even with "PT •" group prefix
+        val deluxeGerman =
+            StreamLanguageClassifier.classify(
+                name = "DELUXE MUSIC",
+                groupTitle = "PT • Música",
+                sourceHint = "PT • Free-TV Curada (PT / LEG)",
+            )
+        assertFalse(deluxeGerman.isPortuguese)
+        assertFalse(StreamLanguageClassifier.matches(deluxeGerman, LanguageFilterOption.PT_AND_SUBTITLED))
+
+        val adnSpanish =
+            StreamLanguageClassifier.classify(
+                name = "ADN TV",
+                groupTitle = "PT • Notícias",
+                sourceHint = "PT • Free-TV Curada (PT / LEG)",
+            )
+        assertFalse(adnSpanish.isPortuguese)
+        assertFalse(StreamLanguageClassifier.matches(adnSpanish, LanguageFilterOption.PT_AND_SUBTITLED))
+
+        // Genuine Brazilian channels still match PT-BR cleanly
+        val tvCultura = StreamLanguageClassifier.classify(name = "TV Cultura HD", groupTitle = "Educação", tvgId = "TVCultura.br")
+        assertTrue(tvCultura.isPortuguese)
+    }
+
+    @Test
+    fun vodBatchExtraction_andRepositoryMultiLinkVodImport_workForDirectMp4InlineExtinfAndStremioAddons() = runBlocking {
+        // 1. Verify glued/mixed multi-link VOD batch extraction
+        val rawLinks =
+            """
+            #EXTINF:-1 group-title="Ação" tvg-logo="https://img.example.com/hero.jpg",O Grande Resgate (2024) 1080p Dublado
+            https://cdn.example.com/movies/resgate_2024.mp4
+            https://cdn2.example.com/movies/matrix_1999_1080p.mkvhttps://addon.example.com/manifest.json
+            https://feeds.example.com/vod/top_movies.m3u
+            """.trimIndent()
+
+        val extracted = com.example.domain.VodRepositoryParser.extractBatchInput(rawLinks)
+        assertFalse(extracted.isRawDocument)
+        assertTrue(extracted.inlineExtinfText.contains("O Grande Resgate"))
+        assertEquals(listOf("https://cdn2.example.com/movies/matrix_1999_1080p.mkv"), extracted.directMediaUrls)
+        assertEquals(listOf("https://addon.example.com/manifest.json"), extracted.stremioAddonUrls)
+        assertEquals(listOf("https://feeds.example.com/vod/top_movies.m3u"), extracted.remoteFeedUrls)
+
+        // 2. Verify HLS master manifest (.m3u8) is parsed as a direct playable VOD movie
+        val hlsManifest =
+            """
+            #EXTM3U
+            #EXT-X-STREAM-INF:BANDWIDTH=3500000,RESOLUTION=1920x1080
+            1080p.m3u8
+            """.trimIndent()
+        val parsedHls = com.example.domain.VodRepositoryParser.parse(hlsManifest, baseUrl = "https://cdn.example.com/movie/Interestelar_2014.m3u8")
+        assertTrue(parsedHls.isValid)
+        assertEquals(1, parsedHls.items.size)
+        assertEquals(com.example.domain.VodLinkKind.DIRECT_STREAM, parsedHls.items.first().linkKind)
+        assertEquals(VodMediaType.MOVIE, parsedHls.items.first().mediaType)
+
+        // 3. Verify TvRepository.importMultipleVodLinksFromText persists inline + direct movies & returns Stremio addons
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, MinhaTvDatabase::class.java).allowMainThreadQueries().build()
+        val repo = TvRepository(context = context, database = db, dao = db.minhaTvDao(), httpClient = OkHttpClient())
+
+        val offlineFriendlyBatch =
+            """
+            #EXTINF:-1 group-title="Ação" tvg-logo="https://images.metahub.space/poster/medium/tt1727587/img",Filme Teste Um (2023) HD
+            https://cdn.example.com/movies/filme_teste_1.mp4
+            https://cdn.example.com/movies/filme_teste_2_1080p.mp4
+            https://stremio.example.com/manifest.json
+            """.trimIndent()
+
+        val result =
+            repo.importMultipleVodLinksFromText(
+                rawText = offlineFriendlyBatch,
+                sourceName = "Minha Lista VOD",
+                skipDangerousLinks = true,
+            )
+        assertTrue(result.isSuccess)
+        val summary = result.getOrThrow()
+        assertEquals(2, summary.importedCount)
+        assertEquals(2, summary.directStreamCount)
+        assertEquals(listOf("https://stremio.example.com/manifest.json"), summary.detectedStremioAddonUrls)
+        assertEquals(2, db.minhaTvDao().getAllVodItemsSync().size)
+        assertTrue(LegalVodCatalog.ARCHIVE_CATALOG_COLLECTIONS.size >= 6)
+
+        db.close()
+    }
 }
+
 

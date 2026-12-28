@@ -291,6 +291,9 @@ class MinhaTvViewModel(
     private val _isImportingVod = MutableStateFlow(false)
     val isImportingVod: StateFlow<Boolean> = _isImportingVod.asStateFlow()
 
+    private val _isLoadingMoreVod = MutableStateFlow(false)
+    val isLoadingMoreVod: StateFlow<Boolean> = _isLoadingMoreVod.asStateFlow()
+
     private val _refreshingVodSourceId = MutableStateFlow<Long?>(null)
     val refreshingVodSourceId: StateFlow<Long?> = _refreshingVodSourceId.asStateFlow()
 
@@ -700,34 +703,37 @@ class MinhaTvViewModel(
                 // Clean old live-IPTV entries from VOD, seed legal multi-server VOD catalog,
                 // keep only working PT/LEG IPTV channels (no non-dubbed Russian TV), and fix 404 sources
                 runCatching { repository.cleanAndSyncPtIptvAndLegalVodCatalog(force = false) }
-                // Run a fast background functional probe on unchecked PT/subtitled IPTV channels
+                // Run a fast multi-category background probe on unchecked PT-BR/LEG IPTV channels
+                // whenever fewer than 40 live channels are currently verified online
                 runCatching {
                     val snapshot = repository.allChannels.first()
-                    val alreadyVerified = snapshot.any { it.status == ChannelStatus.ONLINE || it.curationStatus == CurationStatus.ADDED }
-                    if (!alreadyVerified && snapshot.isNotEmpty() && !batchTester.progress.value.isRunning) {
+                    val onlineLiveCount = snapshot.count { it.status == ChannelStatus.ONLINE }
+                    if (onlineLiveCount < 40 && snapshot.isNotEmpty() && !batchTester.progress.value.isRunning) {
                         val ptUnchecked =
-                            snapshot
-                                .filter { it.status == ChannelStatus.UNCHECKED && it.curationStatus != CurationStatus.NOT_WORKING }
-                                .filter { ch ->
-                                    !StreamLanguageClassifier.isRussianWithoutPortugueseDub(
-                                        name = ch.name,
-                                        groupTitle = ch.groupTitle,
-                                        tvgId = ch.tvgId,
-                                        rawExtinf = ch.rawExtinf,
-                                        url = ch.url,
-                                    ) &&
-                                        StreamLanguageClassifier.matches(
+                            prioritizeBrazilianSubcategories(
+                                snapshot
+                                    .filter { it.status == ChannelStatus.UNCHECKED && it.curationStatus != CurationStatus.NOT_WORKING }
+                                    .filter { ch ->
+                                        !StreamLanguageClassifier.isRussianWithoutPortugueseDub(
                                             name = ch.name,
                                             groupTitle = ch.groupTitle,
                                             tvgId = ch.tvgId,
                                             rawExtinf = ch.rawExtinf,
                                             url = ch.url,
-                                            filter = LanguageFilterOption.PT_AND_SUBTITLED,
-                                        )
-                                }
-                                .take(120)
+                                        ) &&
+                                            StreamLanguageClassifier.matches(
+                                                name = ch.name,
+                                                groupTitle = ch.groupTitle,
+                                                tvgId = ch.tvgId,
+                                                rawExtinf = ch.rawExtinf,
+                                                url = ch.url,
+                                                filter = LanguageFilterOption.PT_AND_SUBTITLED,
+                                            )
+                                    },
+                                limit = 360,
+                            )
                         if (ptUnchecked.isNotEmpty()) {
-                            batchTester.start(ptUnchecked, concurrency = 12, timeoutSeconds = 5)
+                            batchTester.start(ptUnchecked, concurrency = 16, timeoutSeconds = 4)
                         }
                     }
                 }
@@ -1134,6 +1140,45 @@ class MinhaTvViewModel(
         _filterState.update { it.copy(onlyFunctional = !it.onlyFunctional) }
     }
 
+    private fun prioritizeBrazilianSubcategories(
+        channels: List<ChannelEntity>,
+        limit: Int,
+    ): List<ChannelEntity> {
+        if (channels.size <= limit) return channels
+        // Prioritize genuine Brazilian (.br / Brazil) channels first, then interleave round-robin
+        // across every IPTV subcategory so Abertos, Notícias, Esportes, Infantil, Documentários, etc. all get tested!
+        val buckets =
+            channels
+                .sortedByDescending { ch ->
+                    var weight = 0
+                    val tvg = ch.tvgId.lowercase()
+                    val url = ch.url.lowercase()
+                    if (tvg.endsWith(".br") || tvg.contains(".br@") || url.contains(".br/")) weight += 30
+                    if (ch.logoUrl.isNotBlank()) weight += 10
+                    if (url.startsWith("https://")) weight += 5
+                    weight
+                }
+                .groupBy { ch ->
+                    com.example.domain.NetflixCatalogEngine.normalizeIptvBoxCategory(ch.name, ch.groupTitle)
+                }
+                .values
+                .map { it.iterator() }
+
+        val out = ArrayList<ChannelEntity>(limit)
+        while (out.size < limit) {
+            var addedInRound = false
+            for (it in buckets) {
+                if (out.size >= limit) break
+                if (it.hasNext()) {
+                    out += it.next()
+                    addedInRound = true
+                }
+            }
+            if (!addedInRound) break
+        }
+        return out
+    }
+
     fun quickTestFunctionalForWatch() {
         if (batchTester.progress.value.isRunning) {
             emitToast("Teste de canais já está em andamento (${batchTester.progress.value.completed}/${batchTester.progress.value.total}).")
@@ -1144,6 +1189,15 @@ class MinhaTvViewModel(
             val candidates =
                 all
                     .filter { it.curationStatus != CurationStatus.NOT_WORKING && it.status != ChannelStatus.OFFLINE }
+                    .filter { ch ->
+                        !StreamLanguageClassifier.isRussianWithoutPortugueseDub(
+                            name = ch.name,
+                            groupTitle = ch.groupTitle,
+                            tvgId = ch.tvgId,
+                            rawExtinf = ch.rawExtinf,
+                            url = ch.url,
+                        )
+                    }
                     .let { nonBroken ->
                         val ptFirst =
                             nonBroken.filter { ch ->
@@ -1158,17 +1212,16 @@ class MinhaTvViewModel(
                             }
                         val uncheckedPt = ptFirst.filter { it.status == ChannelStatus.UNCHECKED }
                         when {
-                            uncheckedPt.isNotEmpty() -> uncheckedPt
-                            ptFirst.isNotEmpty() -> ptFirst
-                            else -> nonBroken
+                            uncheckedPt.isNotEmpty() -> prioritizeBrazilianSubcategories(uncheckedPt, limit = 360)
+                            ptFirst.isNotEmpty() -> prioritizeBrazilianSubcategories(ptFirst, limit = 300)
+                            else -> nonBroken.take(250)
                         }
                     }
-                    .take(250)
             if (candidates.isEmpty()) {
                 emitToast("Nenhum canal disponível para testar. Importe uma lista primeiro.")
             } else {
-                batchTester.start(candidates, concurrency = 16, timeoutSeconds = 5)
-                emitToast("Testando ${candidates.size} canais PT/LEG para filtrar somente os funcionais...")
+                batchTester.start(candidates, concurrency = 16, timeoutSeconds = 4)
+                emitToast("Testando ${candidates.size} canais PT-BR/LEG em todas as categorias...")
             }
         }
     }
@@ -1970,13 +2023,143 @@ class MinhaTvViewModel(
             repository.importVodFromUrl(url, sourceName, customCookie, autoUpdate, skipDangerous)
                 .onSuccess { summary ->
                     _lastVodImportSummary.value = summary
-                    emitToast("${summary.importedCount} itens VOD lidos (${summary.detectedFormat}).")
+                    val registeredAddons = registerDetectedStremioAddons(summary.detectedStremioAddonUrls)
+                    val addonNote = if (registeredAddons > 0) " • $registeredAddons addon(s) Stremio ativado(s)" else ""
+                    emitToast("${summary.importedCount} itens VOD adicionados (${summary.detectedFormat})$addonNote.")
                 }
                 .onFailure { err ->
                     emitToast(err.message ?: "Não foi possível ler o link VOD.")
                 }
             _isImportingVod.value = false
         }
+    }
+
+    fun importMultipleVodLinksFromText(
+        rawText: String,
+        sourceName: String = "",
+        skipDangerous: Boolean = true,
+    ) {
+        if (rawText.isBlank()) {
+            emitToast("Cole um ou mais links de filmes/séries VOD primeiro.")
+            return
+        }
+        viewModelScope.launch {
+            _isImportingVod.value = true
+            repository.importMultipleVodLinksFromText(
+                rawText = rawText,
+                sourceName = sourceName,
+                skipDangerousLinks = skipDangerous,
+            )
+                .onSuccess { summary ->
+                    _lastVodImportSummary.value = summary
+                    val registeredAddons = registerDetectedStremioAddons(summary.detectedStremioAddonUrls)
+                    val addonNote =
+                        if (registeredAddons > 0) " + $registeredAddons addon(s) Stremio conectado(s)"
+                        else ""
+                    val failNote =
+                        if (summary.failedLinksCount > 0) " (${summary.failedLinksCount} offline/inválido)"
+                        else ""
+                    emitToast(
+                        if (summary.importedCount > 0) {
+                            "${summary.importedCount} filme(s)/série(s) VOD adicionado(s)!$addonNote$failNote"
+                        } else if (registeredAddons > 0) {
+                            "$registeredAddons addon(s) Stremio conectado(s) e sincronizando catálogo!"
+                        } else {
+                            "Links processados (${summary.detectedFormat})."
+                        }
+                    )
+                }
+                .onFailure { err ->
+                    emitToast(err.message ?: "Não foi possível importar os links VOD.")
+                }
+            _isImportingVod.value = false
+        }
+    }
+
+    fun importMultipleVodLinksFromUri(
+        uri: Uri,
+        sourceName: String = "",
+        skipDangerous: Boolean = true,
+    ) {
+        viewModelScope.launch {
+            _isImportingVod.value = true
+            repository.importMultipleVodLinksFromUri(
+                uri = uri,
+                sourceName = sourceName,
+                skipDangerousLinks = skipDangerous,
+            )
+                .onSuccess { summary ->
+                    _lastVodImportSummary.value = summary
+                    val registeredAddons = registerDetectedStremioAddons(summary.detectedStremioAddonUrls)
+                    val addonNote =
+                        if (registeredAddons > 0) " + $registeredAddons addon(s) Stremio"
+                        else ""
+                    emitToast("${summary.importedCount} filme(s)/série(s) VOD importado(s) do arquivo!$addonNote")
+                }
+                .onFailure { err ->
+                    emitToast(err.message ?: "Não foi possível ler o arquivo de links VOD.")
+                }
+            _isImportingVod.value = false
+        }
+    }
+
+    fun loadMoreLegalVodCatalog() {
+        if (_isLoadingMoreVod.value) return
+        viewModelScope.launch {
+            _isLoadingMoreVod.value = true
+            val prefs =
+                getApplication<Application>().getSharedPreferences(
+                    "minhatv_catalog_prefs",
+                    android.content.Context.MODE_PRIVATE,
+                )
+            var nextPage = prefs.getInt("archive_vod_next_page", 1)
+            var totalAdded = 0
+            // Try up to 2 consecutive collections/pages if the first page was already mostly present
+            for (attempt in 0 until 2) {
+                val res = repository.loadMoreLegalVodCatalogPage(nextPage)
+                nextPage++
+                val added = res.getOrDefault(0)
+                totalAdded += added
+                if (totalAdded >= 12) break
+            }
+            prefs.edit().putInt("archive_vod_next_page", nextPage).apply()
+            _isLoadingMoreVod.value = false
+            if (totalAdded > 0) {
+                emitToast("+$totalAdded novos filmes/séries adicionados ao catálogo com capas oficiais!")
+            } else {
+                emitToast("Nenhum título inédito encontrado nesta página. Toque novamente para buscar a próxima coleção.")
+            }
+        }
+    }
+
+    private suspend fun registerDetectedStremioAddons(addonUrls: List<String>): Int {
+        if (addonUrls.isEmpty()) return 0
+        val existingUrls = curationServers.value.map { it.baseUrl.trim().lowercase() }.toHashSet()
+        var registered = 0
+        addonUrls.forEach { rawAddonUrl ->
+            val clean = rawAddonUrl.trim()
+            if (clean.lowercase() in existingUrls) return@forEach
+            val label =
+                runCatching { java.net.URI(clean).host.orEmpty().removePrefix("www.") }
+                    .getOrDefault("Addon VOD")
+                    .ifBlank { "Addon VOD" }
+            runCatching {
+                val serverId =
+                    curationRepository.saveServer(
+                        label = "Addon • $label",
+                        kind = ServerKind.ADDON,
+                        baseUrl = clean,
+                        enabled = true,
+                        priority = 65,
+                        lastCheckSummary = "Adicionado via importador VOD",
+                        lastCheckAt = System.currentTimeMillis(),
+                    )
+                existingUrls += clean.lowercase()
+                curationJobManager.enqueueIngestJob(serverId, allowTmdbLookup = false)
+                registered++
+            }
+        }
+        return registered
     }
 
     fun importVodFromText(

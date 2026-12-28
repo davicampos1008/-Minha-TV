@@ -1,5 +1,8 @@
 package com.example.ui.screens
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -29,12 +32,14 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
@@ -47,6 +52,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -114,10 +120,17 @@ fun NetflixWatchScreen(
     onOpenTvMirroring: () -> Unit = {},
     isBatchTesting: Boolean = false,
     onQuickTestFunctional: () -> Unit = {},
+    isImportingVod: Boolean = false,
+    isLoadingMoreVod: Boolean = false,
+    onImportMultipleVodLinks: (rawText: String, sourceName: String, skipDangerous: Boolean) -> Unit = { _, _, _ -> },
+    onImportVodLinksFile: (uri: Uri, sourceName: String, skipDangerous: Boolean) -> Unit = { _, _, _ -> },
+    onLoadMoreVodCatalog: () -> Unit = {},
+    onOpenAdmVod: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var showSearchBar by remember { mutableStateOf(false) }
     var showPlaylistDropdown by remember { mutableStateOf(false) }
+    var showAddVodLinksDialog by remember { mutableStateOf(false) }
     var onlyFunctional by remember { mutableStateOf(true) }
     var selectedLanguageFilter by remember { mutableStateOf(LanguageFilterOption.PT_AND_SUBTITLED) }
     var userPickedLanguage by remember { mutableStateOf(false) }
@@ -247,6 +260,25 @@ fun NetflixWatchScreen(
                     (it.seriesTitle?.lowercase()?.contains(q) == true)
             }
         }
+
+    if (showAddVodLinksDialog) {
+        AddVodLinksDialog(
+            isImportingVod = isImportingVod,
+            isLoadingMoreVod = isLoadingMoreVod,
+            onImportText = { raw, name, skipDanger ->
+                onImportMultipleVodLinks(raw, name, skipDanger)
+            },
+            onImportFile = { uri, name, skipDanger ->
+                onImportVodLinksFile(uri, name, skipDanger)
+            },
+            onLoadMoreFreeCatalog = onLoadMoreVodCatalog,
+            onOpenAdmVod = {
+                showAddVodLinksDialog = false
+                onOpenAdmVod()
+            },
+            onDismiss = { showAddVodLinksDialog = false },
+        )
+    }
 
     if (detailSeries != null) {
         SeriesDetailDialog(
@@ -634,14 +666,58 @@ fun NetflixWatchScreen(
                                 modifier = Modifier.testTag("watch_only_functional_chip"),
                             )
 
-                            if (catalog.verifiedFunctionalCount == 0) {
+                            if (selectedSection == WatchSection.MOVIES ||
+                                selectedSection == WatchSection.SERIES ||
+                                selectedSection == WatchSection.HOME
+                            ) {
+                                FilterChip(
+                                    selected = isImportingVod,
+                                    onClick = { showAddVodLinksDialog = true },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Filled.Add,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    },
+                                    label = {
+                                        Text(
+                                            text = if (isImportingVod) "Importando VOD..." else "Links VOD",
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
+                                    },
+                                    colors =
+                                        FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = NetflixRed,
+                                            selectedLabelColor = Color.White,
+                                            selectedLeadingIconColor = Color.White,
+                                            containerColor = NetflixRedMuted,
+                                            labelColor = Color.White,
+                                            iconColor = Color.White,
+                                        ),
+                                    border =
+                                        FilterChipDefaults.filterChipBorder(
+                                            enabled = true,
+                                            selected = isImportingVod,
+                                            borderColor = NetflixRed,
+                                            selectedBorderColor = NetflixRed,
+                                        ),
+                                    modifier = Modifier.testTag("watch_add_vod_links_button"),
+                                )
+                            }
+
+                            if (isBatchTesting || catalog.verifiedFunctionalCount == 0 || displayCatalog.liveChannels.size < 15) {
                                 FilterChip(
                                     selected = isBatchTesting,
                                     onClick = onQuickTestFunctional,
                                     label = {
                                         Text(
-                                            text = if (isBatchTesting) "Testando..." else "Testar agora",
+                                            text = if (isBatchTesting) "Testando canais..." else "Testar canais",
                                             fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            softWrap = false,
                                         )
                                     },
                                     colors =
@@ -922,7 +998,19 @@ fun NetflixWatchScreen(
                     WatchSection.MOVIES -> {
                         if (displayCatalog.movies.isEmpty()) {
                             item(key = "empty_movies") {
-                                SectionEmptyMessage("Nenhum filme encontrado em \"${displayCatalog.sourceLabel}\".")
+                                Column(
+                                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    SectionEmptyMessage("Nenhum filme encontrado em \"${displayCatalog.sourceLabel}\".")
+                                    WatchVodExpansionCard(
+                                        totalCount = displayCatalog.movies.size,
+                                        isImportingVod = isImportingVod,
+                                        isLoadingMoreVod = isLoadingMoreVod,
+                                        onAddVodLinks = { showAddVodLinksDialog = true },
+                                        onLoadMoreFree = onLoadMoreVodCatalog,
+                                    )
+                                }
                             }
                         } else {
                             val visibleMovies =
@@ -1002,13 +1090,35 @@ fun NetflixWatchScreen(
                                     )
                                 }
                             }
+
+                            item(key = "movies_expand_vod_card") {
+                                WatchVodExpansionCard(
+                                    totalCount = displayCatalog.movies.size,
+                                    isImportingVod = isImportingVod,
+                                    isLoadingMoreVod = isLoadingMoreVod,
+                                    onAddVodLinks = { showAddVodLinksDialog = true },
+                                    onLoadMoreFree = onLoadMoreVodCatalog,
+                                )
+                            }
                         }
                     }
 
                     WatchSection.SERIES -> {
                         if (displayCatalog.seriesGroups.isEmpty()) {
                             item(key = "empty_series") {
-                                SectionEmptyMessage("Nenhuma série encontrada em \"${displayCatalog.sourceLabel}\".")
+                                Column(
+                                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    SectionEmptyMessage("Nenhuma série encontrada em \"${displayCatalog.sourceLabel}\".")
+                                    WatchVodExpansionCard(
+                                        totalCount = displayCatalog.seriesGroups.size,
+                                        isImportingVod = isImportingVod,
+                                        isLoadingMoreVod = isLoadingMoreVod,
+                                        onAddVodLinks = { showAddVodLinksDialog = true },
+                                        onLoadMoreFree = onLoadMoreVodCatalog,
+                                    )
+                                }
                             }
                         } else {
                             val visibleSeries =
@@ -1041,6 +1151,15 @@ fun NetflixWatchScreen(
                                     series = series,
                                     onClick = { detailSeries = series },
                                     onPlayFirst = { onPlayItem(series.representativeItem) },
+                                )
+                            }
+                            item(key = "series_expand_vod_card") {
+                                WatchVodExpansionCard(
+                                    totalCount = displayCatalog.seriesGroups.size,
+                                    isImportingVod = isImportingVod,
+                                    isLoadingMoreVod = isLoadingMoreVod,
+                                    onAddVodLinks = { showAddVodLinksDialog = true },
+                                    onLoadMoreFree = onLoadMoreVodCatalog,
                                 )
                             }
                         }
@@ -1138,7 +1257,8 @@ private fun NetflixHeroBillboard(
     onToggleMyList: () -> Unit,
     onOpenInfo: () -> Unit,
 ) {
-    val previewBackdrop = if (LocalInspectionMode.current) painterResource(R.drawable.img_netflix_hero_backdrop_1798290075703) else null
+    val fallbackBackdrop = painterResource(R.drawable.img_netflix_hero_backdrop_1798290075703)
+    var heroImageFailed by remember(item.posterUrl) { mutableStateOf(false) }
     Box(
         modifier =
             Modifier
@@ -1146,14 +1266,26 @@ private fun NetflixHeroBillboard(
                 .height(370.dp)
                 .testTag("netflix_hero_billboard"),
     ) {
-        AsyncImage(
-            model = item.posterUrl.ifBlank { R.drawable.img_netflix_hero_backdrop_1798290075703 },
-            contentDescription = item.title,
-            placeholder = previewBackdrop,
-            error = previewBackdrop,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier.fillMaxSize(),
-        )
+        if (item.posterUrl.isNotBlank() && !heroImageFailed) {
+            AsyncImage(
+                model = item.posterUrl,
+                contentDescription = item.title,
+                placeholder = fallbackBackdrop,
+                error = fallbackBackdrop,
+                onError = { heroImageFailed = true },
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            AsyncImage(
+                model = R.drawable.img_netflix_hero_backdrop_1798290075703,
+                contentDescription = item.title,
+                placeholder = fallbackBackdrop,
+                error = fallbackBackdrop,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
         // Dramatic Netflix cinema gradient vignette
         Box(
             modifier =
@@ -1266,26 +1398,40 @@ private fun NetflixHeroBillboard(
                     onClick = onPlay,
                     colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color.Black),
                     shape = RoundedCornerShape(8.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                     modifier = Modifier.weight(1f).height(48.dp).testTag("hero_play_button"),
                 ) {
-                    Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(22.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Assistir", fontWeight = FontWeight.ExtraBold)
+                    Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        text = "Assistir",
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
 
                 Button(
                     onClick = onToggleMyList,
                     colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.18f), contentColor = Color.White),
                     shape = RoundedCornerShape(8.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                     modifier = Modifier.weight(1f).height(48.dp).testTag("hero_mylist_button"),
                 ) {
                     Icon(
                         imageVector = if (item.isInMyList) Icons.Filled.Check else AppIcons.Add,
                         contentDescription = null,
-                        modifier = Modifier.size(20.dp),
+                        modifier = Modifier.size(18.dp),
                     )
-                    Spacer(Modifier.width(6.dp))
-                    Text(if (item.isInMyList) "Na Lista" else "Minha Lista", fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        text = if (item.isInMyList) "Na Lista" else "Minha Lista",
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
 
                 Surface(
@@ -1811,24 +1957,33 @@ private fun PosterArtwork(
     item: WatchMediaItem,
     modifier: Modifier = Modifier,
 ) {
-    if (item.posterUrl.isNotBlank()) {
-        AsyncImage(
-            model = item.posterUrl,
-            contentDescription = item.title,
-            contentScale = ContentScale.Crop,
-            modifier = modifier,
-        )
-    } else {
-        val gradient =
-            when (item.category) {
-                WatchMediaCategory.LIVE -> listOf(Color(0xFF2B111C), Color(0xFF141B2D), Color(0xFF0E0F16))
-                WatchMediaCategory.MOVIE -> listOf(Color(0xFF450E16), Color(0xFF1A121C), Color(0xFF0E0E14))
-                WatchMediaCategory.SERIES -> listOf(Color(0xFF12233E), Color(0xFF161624), Color(0xFF0D0E14))
-            }
-        Box(
-            modifier = modifier.background(Brush.linearGradient(gradient)),
-        ) {
-            // Subtle top cinema accent bar
+    var loadFailed by remember(item.posterUrl) { mutableStateOf(false) }
+    var loadSucceeded by remember(item.posterUrl) { mutableStateOf(false) }
+
+    val paletteIndex = remember(item.title) { kotlin.math.abs(item.title.hashCode()) % 6 }
+    val gradient =
+        when (item.category) {
+            WatchMediaCategory.LIVE -> listOf(Color(0xFF2B111C), Color(0xFF141B2D), Color(0xFF0E0F16))
+            WatchMediaCategory.MOVIE ->
+                when (paletteIndex) {
+                    0 -> listOf(Color(0xFF6B0F1A), Color(0xFF2B0E1E), Color(0xFF0F0E15))
+                    1 -> listOf(Color(0xFF133B5C), Color(0xFF1E2022), Color(0xFF0D0E14))
+                    2 -> listOf(Color(0xFF4A2511), Color(0xFF241612), Color(0xFF0E0E14))
+                    3 -> listOf(Color(0xFF1B4332), Color(0xFF122620), Color(0xFF0C1012))
+                    4 -> listOf(Color(0xFF3C1642), Color(0xFF1D1128), Color(0xFF0E0E14))
+                    else -> listOf(Color(0xFF5A1818), Color(0xFF1C1722), Color(0xFF0D0E14))
+                }
+            WatchMediaCategory.SERIES ->
+                when (paletteIndex % 3) {
+                    0 -> listOf(Color(0xFF0B3954), Color(0xFF161D2F), Color(0xFF0C0E15))
+                    1 -> listOf(Color(0xFF2D1E5F), Color(0xFF15162A), Color(0xFF0C0E15))
+                    else -> listOf(Color(0xFF16425B), Color(0xFF15202B), Color(0xFF0C0E15))
+                }
+        }
+
+    Box(modifier = modifier.background(Brush.linearGradient(gradient))) {
+        // Stylized cinema poster fallback underneath (visible while loading or if remote image fails)
+        if (!loadSucceeded) {
             Box(
                 modifier =
                     Modifier
@@ -1838,19 +1993,45 @@ private fun PosterArtwork(
                         .background(
                             if (item.category == WatchMediaCategory.MOVIE) NetflixRed
                             else if (item.category == WatchMediaCategory.SERIES) ElectricCyan
-                            else NetflixRed.copy(alpha = 0.65f)
+                            else NetflixRed.copy(alpha = 0.7f)
                         ),
             )
-            Icon(
-                imageVector =
-                    when (item.category) {
-                        WatchMediaCategory.LIVE -> AppIcons.LiveTv
-                        WatchMediaCategory.MOVIE -> AppIcons.Movie
-                        WatchMediaCategory.SERIES -> AppIcons.VideoLibrary
-                    },
-                contentDescription = null,
-                tint = Color.White.copy(alpha = 0.22f),
-                modifier = Modifier.align(Alignment.Center).size(38.dp),
+            Column(
+                modifier = Modifier.align(Alignment.Center).padding(horizontal = 8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Icon(
+                    imageVector =
+                        when (item.category) {
+                            WatchMediaCategory.LIVE -> AppIcons.LiveTv
+                            WatchMediaCategory.MOVIE -> AppIcons.Movie
+                            WatchMediaCategory.SERIES -> AppIcons.VideoLibrary
+                        },
+                    contentDescription = null,
+                    tint = Color.White.copy(alpha = 0.32f),
+                    modifier = Modifier.size(34.dp),
+                )
+                if (item.year != null) {
+                    Text(
+                        text = item.year.toString(),
+                        color = Color.White.copy(alpha = 0.45f),
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+
+        if (item.posterUrl.isNotBlank() && !loadFailed) {
+            AsyncImage(
+                model = item.posterUrl,
+                contentDescription = item.title,
+                contentScale = ContentScale.Crop,
+                onSuccess = { loadSucceeded = true },
+                onError = { loadFailed = true },
+                modifier = Modifier.fillMaxSize(),
             )
         }
     }
@@ -2255,6 +2436,260 @@ private fun SeriesDetailDialog(
         },
         confirmButton = {
             TextButton(onClick = onDismiss) { Text("Fechar", color = SilverMuted) }
+        },
+    )
+}
+
+@Composable
+private fun WatchVodExpansionCard(
+    totalCount: Int,
+    isImportingVod: Boolean,
+    isLoadingMoreVod: Boolean,
+    onAddVodLinks: () -> Unit,
+    onLoadMoreFree: () -> Unit,
+) {
+    Surface(
+        color = CinemaCard,
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, CinemaBorder),
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 4.dp)
+                .testTag("watch_expand_vod_card"),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = "Adicionar mais filmes e séries ($totalCount no catálogo)",
+                style = MaterialTheme.typography.titleSmall,
+                color = TextPrimary,
+                fontWeight = FontWeight.Bold,
+            )
+            Text(
+                text = "Cole quantos links VOD quiser (M3U VOD, JSON, RSS, Stremio manifest.json ou links .mp4/.mkv/.m3u8) ou carregue mais títulos gratuitos.",
+                style = MaterialTheme.typography.bodySmall,
+                color = SilverMuted,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Button(
+                    onClick = onAddVodLinks,
+                    enabled = !isImportingVod,
+                    colors = ButtonDefaults.buttonColors(containerColor = NetflixRed, contentColor = Color.White),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    modifier = Modifier.weight(1f).height(48.dp).testTag("watch_open_vod_dialog_btn"),
+                ) {
+                    if (isImportingVod) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = Color.White)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Lendo...", maxLines = 1, softWrap = false, fontWeight = FontWeight.Bold)
+                    } else {
+                        Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Colar links VOD", maxLines = 1, softWrap = false, fontWeight = FontWeight.Bold)
+                    }
+                }
+                OutlinedButton(
+                    onClick = onLoadMoreFree,
+                    enabled = !isLoadingMoreVod,
+                    border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.6f)),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    modifier = Modifier.weight(1f).height(48.dp).testTag("watch_load_more_vod_btn"),
+                ) {
+                    if (isLoadingMoreVod) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = ElectricCyan)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Buscando...", color = ElectricCyan, maxLines = 1, softWrap = false, fontWeight = FontWeight.SemiBold)
+                    } else {
+                        Text("+ Filmes grátis", color = ElectricCyan, maxLines = 1, softWrap = false, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AddVodLinksDialog(
+    isImportingVod: Boolean,
+    isLoadingMoreVod: Boolean,
+    onImportText: (rawText: String, sourceName: String, skipDangerous: Boolean) -> Unit,
+    onImportFile: (uri: Uri, sourceName: String, skipDangerous: Boolean) -> Unit,
+    onLoadMoreFreeCatalog: () -> Unit,
+    onOpenAdmVod: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var sourceName by remember { mutableStateOf("") }
+    var linksInput by remember { mutableStateOf("") }
+    var skipDangerous by remember { mutableStateOf(true) }
+
+    val pickVodFileLauncher =
+        rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) {
+                onImportFile(uri, sourceName, skipDangerous)
+            }
+        }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = CinemaSurface,
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Adicionar links VOD",
+                    color = TextPrimary,
+                    fontWeight = FontWeight.Bold,
+                    style = MaterialTheme.typography.titleLarge,
+                )
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Filled.Close, contentDescription = "Fechar", tint = SilverMuted)
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    text = "Cole 1 ou vários links de filmes e séries de uma vez (playlists .m3u VOD, vídeos diretos .mp4/.mkv/.m3u8, feeds RSS/JSON ou addons Stremio manifest.json). Títulos repetidos viram múltiplos servidores automaticamente.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = SilverMuted,
+                )
+
+                OutlinedTextField(
+                    value = sourceName,
+                    onValueChange = { sourceName = it },
+                    label = { Text("Nome da fonte VOD (opcional)", color = SilverMuted) },
+                    placeholder = { Text("Ex: Meus Filmes HD", color = SilverMuted.copy(alpha = 0.7f)) },
+                    singleLine = true,
+                    colors =
+                        OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = NetflixRed,
+                            unfocusedBorderColor = CinemaBorder,
+                            focusedContainerColor = CinemaCard,
+                            unfocusedContainerColor = CinemaCard,
+                            focusedTextColor = TextPrimary,
+                            unfocusedTextColor = TextPrimary,
+                        ),
+                    modifier = Modifier.fillMaxWidth().testTag("watch_vod_name_input"),
+                )
+
+                OutlinedTextField(
+                    value = linksInput,
+                    onValueChange = { linksInput = it },
+                    label = { Text("Cole seus links VOD aqui (1 ou vários)", color = SilverMuted) },
+                    placeholder = {
+                        Text(
+                            "https://exemplo.com/filmes.m3u\nhttps://exemplo.com/filme.mp4\nhttps://addon.exemplo/manifest.json",
+                            color = SilverMuted.copy(alpha = 0.65f),
+                        )
+                    },
+                    minLines = 4,
+                    maxLines = 8,
+                    colors =
+                        OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = NetflixRed,
+                            unfocusedBorderColor = CinemaBorder,
+                            focusedContainerColor = CinemaCard,
+                            unfocusedContainerColor = CinemaCard,
+                            focusedTextColor = TextPrimary,
+                            unfocusedTextColor = TextPrimary,
+                        ),
+                    modifier = Modifier.fillMaxWidth().testTag("watch_vod_links_input"),
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = { pickVodFileLauncher.launch(arrayOf("text/*", "audio/x-mpegurl", "application/json", "*/*")) },
+                        enabled = !isImportingVod,
+                        border = BorderStroke(1.dp, CinemaBorder),
+                        modifier = Modifier.weight(1f).height(48.dp).testTag("watch_vod_pick_file_button"),
+                    ) {
+                        Text("Arquivo .txt/.m3u", color = TextPrimary, maxLines = 1, softWrap = false, fontSize = 12.sp)
+                    }
+                    OutlinedButton(
+                        onClick = onLoadMoreFreeCatalog,
+                        enabled = !isLoadingMoreVod,
+                        border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.6f)),
+                        modifier = Modifier.weight(1f).height(48.dp).testTag("watch_vod_load_more_dialog_button"),
+                    ) {
+                        Text(
+                            text = if (isLoadingMoreVod) "Carregando..." else "+ Filmes grátis",
+                            color = ElectricCyan,
+                            maxLines = 1,
+                            softWrap = false,
+                            fontSize = 12.sp,
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Bloquear links de risco (.apk/.exe)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SilverMuted,
+                    )
+                    Switch(checked = skipDangerous, onCheckedChange = { skipDangerous = it })
+                }
+
+                if (isImportingVod || isLoadingMoreVod) {
+                    LinearProgressIndicator(
+                        color = NetflixRed,
+                        trackColor = CinemaBorder,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+
+                TextButton(
+                    onClick = onOpenAdmVod,
+                    modifier = Modifier.align(Alignment.End),
+                ) {
+                    Text("Gerenciar fontes VOD no ADM", color = ElectricCyan)
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    if (linksInput.isNotBlank()) {
+                        onImportText(linksInput, sourceName, skipDangerous)
+                        linksInput = ""
+                        sourceName = ""
+                    }
+                },
+                enabled = !isImportingVod && linksInput.isNotBlank(),
+                colors = ButtonDefaults.buttonColors(containerColor = NetflixRed, contentColor = Color.White),
+                modifier = Modifier.height(48.dp).testTag("watch_vod_submit_button"),
+            ) {
+                Text(if (isImportingVod) "Importando..." else "Importar VODs", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.height(48.dp),
+            ) {
+                Text("Fechar", color = SilverMuted)
+            }
         },
     )
 }
