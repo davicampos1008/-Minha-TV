@@ -2493,4 +2493,66 @@ class TvRepository(
         val safe = fetchVodContentSafe(url, customCookie)
         return safe.body to safe.finalUrl
     }
+
+    /**
+     * One-time clean wipe that removes all previously bundled/preloaded links, channels,
+     * VODs, playlist entries, and curation servers so the user starts with a clean slate
+     * containing only links they manually import and approve into their own playlists.
+     */
+    suspend fun purgeAllPreloadedLinksOnce(curationRepository: CurationRepository): Boolean =
+        withContext(Dispatchers.IO) {
+            val prefs = context.getSharedPreferences("minhatv_catalog_prefs", Context.MODE_PRIVATE)
+            if (prefs.getBoolean("manual_only_clean_wipe_v1", false)) {
+                return@withContext false
+            }
+            dao.deleteAllCustomPlaylistEntries()
+            dao.deleteAllChannels()
+            dao.deleteAllSources()
+            dao.deleteAllVodItems()
+            dao.deleteAllVodSources()
+            curationRepository.purgeAllServersAndContents()
+            prefs.edit().putBoolean("manual_only_clean_wipe_v1", true).apply()
+            true
+        }
+
+    suspend fun deleteChannel(channelId: Long) =
+        withContext(Dispatchers.IO) {
+            val all = dao.getAllChannelsSync()
+            val target = all.firstOrNull { it.id == channelId } ?: return@withContext
+            dao.deleteChannelsChunked(listOf(channelId))
+            val source = dao.getSourceById(target.sourceId)
+            if (source != null) {
+                val remaining = dao.getChannelsBySource(source.id).size
+                dao.updateSource(source.copy(channelCount = remaining))
+            }
+        }
+
+    suspend fun deleteOfflineChannels(sourceId: Long? = null): Int =
+        withContext(Dispatchers.IO) {
+            val channels =
+                if (sourceId != null) {
+                    dao.getChannelsBySource(sourceId)
+                } else {
+                    dao.getAllChannelsSync()
+                }
+            val offlineIds =
+                channels
+                    .filter { it.status == ChannelStatus.OFFLINE || it.curationStatus == CurationStatus.NOT_WORKING }
+                    .map { it.id }
+            if (offlineIds.isEmpty()) return@withContext 0
+            dao.deleteChannelsChunked(offlineIds)
+            val affectedSourceIds =
+                channels
+                    .filter { it.id in offlineIds.toSet() }
+                    .map { it.sourceId }
+                    .distinct()
+            affectedSourceIds.forEach { sid ->
+                val src = dao.getSourceById(sid)
+                if (src != null) {
+                    val remaining = dao.getChannelsBySource(sid).size
+                    dao.updateSource(src.copy(channelCount = remaining))
+                }
+            }
+            offlineIds.size
+        }
 }

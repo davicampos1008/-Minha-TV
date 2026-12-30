@@ -339,29 +339,12 @@ fun VodScreen(
                                 modifier = Modifier.fillMaxWidth().testTag("vod_url_input"),
                             )
 
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            OutlinedButton(
+                                onClick = { pickVodFileLauncher.launch(arrayOf("text/*", "audio/x-mpegurl", "application/json", "*/*")) },
+                                enabled = !isImporting,
+                                modifier = Modifier.fillMaxWidth().height(48.dp).testTag("vod_pick_file_button"),
                             ) {
-                                OutlinedButton(
-                                    onClick = { pickVodFileLauncher.launch(arrayOf("text/*", "audio/x-mpegurl", "application/json", "*/*")) },
-                                    enabled = !isImporting,
-                                    modifier = Modifier.weight(1f).height(48.dp).testTag("vod_pick_file_button"),
-                                ) {
-                                    Text("Carregar .txt / .m3u", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                }
-                                OutlinedButton(
-                                    onClick = onLoadMoreVodCatalog,
-                                    enabled = !isLoadingMoreVod,
-                                    modifier = Modifier.weight(1f).height(48.dp).testTag("vod_load_more_free_button"),
-                                ) {
-                                    Text(
-                                        if (isLoadingMoreVod) "Carregando..." else "+ Filmes grátis",
-                                        color = ElectricCyan,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
+                                Text("Carregar arquivo .txt / .m3u", maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
 
                             TextButton(

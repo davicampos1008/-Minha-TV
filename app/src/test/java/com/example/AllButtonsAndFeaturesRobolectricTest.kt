@@ -145,9 +145,15 @@ class AllButtonsAndFeaturesRobolectricTest {
         dismissActiveSnackbarIfAny()
         composeRule.onNodeWithTag("import_text_button").assertIsEnabled().assertIsDisplayed().performClick()
 
-        // Should automatically navigate to Channels tab and list 3 channels
+        // Imported channels appear immediately on ImportScreen for testing/approval; then open Channels tab
         composeRule.waitUntil(timeoutMillis = 10000) {
-            composeRule.onAllNodesWithText("Canal Esporte HD").fetchSemanticsNodes().isNotEmpty()
+            composeRule.onAllNodesWithTag("import_triage_section").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("import_screen_list").performScrollToNode(hasText("Canal Esporte HD"))
+        composeRule.onNodeWithText("Canal Esporte HD").assertIsDisplayed()
+        openAdmTab("adm_nav_channels")
+        composeRule.waitUntil(timeoutMillis = 10000) {
+            composeRule.onAllNodesWithTag("channels_lazy_list").fetchSemanticsNodes().isNotEmpty()
         }
         composeRule.onNodeWithTag("channels_lazy_list").performScrollToNode(hasText("Cinema Brasil 4K"))
         composeRule.onNodeWithText("Cinema Brasil 4K").assertIsDisplayed()

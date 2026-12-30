@@ -187,6 +187,11 @@ class CurationRepository(
     suspend fun markAllStreamsDeadForServer(serverId: Long, note: String): Int =
         dao.markAllStreamsDeadForServer(serverId, note)
 
+    suspend fun purgeAllServersAndContents() {
+        dao.deleteAllServers()
+        dao.deleteAllContents()
+    }
+
     fun decryptDebridKey(encryptedKey: String): String =
         credentialStore.decrypt(encryptedKey)
 

@@ -44,6 +44,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -92,6 +93,7 @@ import com.example.ui.theme.CinemaBlack
 import com.example.ui.theme.CinemaBorder
 import com.example.ui.theme.CinemaCard
 import com.example.ui.theme.CinemaSurface
+import com.example.ui.components.QuickCreatePlaylistDialog
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.NetflixRed
 import com.example.ui.theme.NetflixRedMuted
@@ -126,11 +128,13 @@ fun NetflixWatchScreen(
     onImportVodLinksFile: (uri: Uri, sourceName: String, skipDangerous: Boolean) -> Unit = { _, _, _ -> },
     onLoadMoreVodCatalog: () -> Unit = {},
     onOpenAdmVod: () -> Unit = {},
+    onCreatePlaylist: (name: String, divisions: List<String>) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier,
 ) {
     var showSearchBar by remember { mutableStateOf(false) }
     var showPlaylistDropdown by remember { mutableStateOf(false) }
     var showAddVodLinksDialog by remember { mutableStateOf(false) }
+    var showQuickCreatePlaylistDialog by remember { mutableStateOf(false) }
     var onlyFunctional by remember { mutableStateOf(true) }
     var selectedLanguageFilter by remember { mutableStateOf(LanguageFilterOption.PT_AND_SUBTITLED) }
     var userPickedLanguage by remember { mutableStateOf(false) }
@@ -260,6 +264,16 @@ fun NetflixWatchScreen(
                     (it.seriesTitle?.lowercase()?.contains(q) == true)
             }
         }
+
+    if (showQuickCreatePlaylistDialog) {
+        QuickCreatePlaylistDialog(
+            onConfirm = { name, divisions ->
+                onCreatePlaylist(name, divisions)
+                showQuickCreatePlaylistDialog = false
+            },
+            onDismiss = { showQuickCreatePlaylistDialog = false },
+        )
+    }
 
     if (showAddVodLinksDialog) {
         AddVodLinksDialog(
@@ -463,6 +477,32 @@ fun NetflixWatchScreen(
                                         modifier = Modifier.testTag("playlist_option_${option.key}"),
                                     )
                                 }
+                                HorizontalDivider(color = CinemaBorder)
+                                DropdownMenuItem(
+                                    text = {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = AppIcons.Add,
+                                                contentDescription = null,
+                                                tint = ElectricCyan,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                            Text(
+                                                text = "Nova Playlist",
+                                                color = ElectricCyan,
+                                                fontWeight = FontWeight.Bold,
+                                            )
+                                        }
+                                    },
+                                    onClick = {
+                                        showPlaylistDropdown = false
+                                        showQuickCreatePlaylistDialog = true
+                                    },
+                                    modifier = Modifier.testTag("watch_dropdown_new_playlist"),
+                                )
                             }
                         }
                     }
@@ -562,12 +602,13 @@ fun NetflixWatchScreen(
                     )
                 }
 
-                // Dedicated Single-Playlist Strip (when multiple playlists exist, lets user tap 1 at a time!)
-                if (catalog.availablePlaylists.size > 1 && !showSearchBar) {
+                // Dedicated Approved Playlists Strip + quick 1-tap "+ Nova" creator
+                if (catalog.availablePlaylists.isNotEmpty() && !showSearchBar) {
                     SinglePlaylistIsolationBar(
                         playlists = catalog.availablePlaylists,
                         activeKey = catalog.activePlaylist?.key,
                         onSelect = onSelectSinglePlaylist,
+                        onCreateNew = { showQuickCreatePlaylistDialog = true },
                     )
                 }
 
@@ -666,48 +707,6 @@ fun NetflixWatchScreen(
                                 modifier = Modifier.testTag("watch_only_functional_chip"),
                             )
 
-                            if (selectedSection == WatchSection.MOVIES ||
-                                selectedSection == WatchSection.SERIES ||
-                                selectedSection == WatchSection.HOME
-                            ) {
-                                FilterChip(
-                                    selected = isImportingVod,
-                                    onClick = { showAddVodLinksDialog = true },
-                                    leadingIcon = {
-                                        Icon(
-                                            imageVector = Icons.Filled.Add,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(16.dp),
-                                        )
-                                    },
-                                    label = {
-                                        Text(
-                                            text = if (isImportingVod) "Importando VOD..." else "Links VOD",
-                                            fontWeight = FontWeight.Bold,
-                                            maxLines = 1,
-                                            softWrap = false,
-                                        )
-                                    },
-                                    colors =
-                                        FilterChipDefaults.filterChipColors(
-                                            selectedContainerColor = NetflixRed,
-                                            selectedLabelColor = Color.White,
-                                            selectedLeadingIconColor = Color.White,
-                                            containerColor = NetflixRedMuted,
-                                            labelColor = Color.White,
-                                            iconColor = Color.White,
-                                        ),
-                                    border =
-                                        FilterChipDefaults.filterChipBorder(
-                                            enabled = true,
-                                            selected = isImportingVod,
-                                            borderColor = NetflixRed,
-                                            selectedBorderColor = NetflixRed,
-                                        ),
-                                    modifier = Modifier.testTag("watch_add_vod_links_button"),
-                                )
-                            }
-
                             if (isBatchTesting || catalog.verifiedFunctionalCount == 0 || displayCatalog.liveChannels.size < 15) {
                                 FilterChip(
                                     selected = isBatchTesting,
@@ -797,6 +796,7 @@ fun NetflixWatchScreen(
                 activePlaylist = catalog.activePlaylist,
                 availableCount = catalog.availablePlaylists.size,
                 filteredOutCount = catalog.filteredOutByRulesCount,
+                onCreatePlaylist = { showQuickCreatePlaylistDialog = true },
                 onOpenAdmImport = onGoToAdmImport,
                 onOpenAdmPlaylists = onGoToAdmPlaylists,
                 onOpenAdmDrawer = onOpenAdmDrawer,
@@ -998,19 +998,7 @@ fun NetflixWatchScreen(
                     WatchSection.MOVIES -> {
                         if (displayCatalog.movies.isEmpty()) {
                             item(key = "empty_movies") {
-                                Column(
-                                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    SectionEmptyMessage("Nenhum filme encontrado em \"${displayCatalog.sourceLabel}\".")
-                                    WatchVodExpansionCard(
-                                        totalCount = displayCatalog.movies.size,
-                                        isImportingVod = isImportingVod,
-                                        isLoadingMoreVod = isLoadingMoreVod,
-                                        onAddVodLinks = { showAddVodLinksDialog = true },
-                                        onLoadMoreFree = onLoadMoreVodCatalog,
-                                    )
-                                }
+                                SectionEmptyMessage("Nenhum filme aprovado em \"${displayCatalog.sourceLabel}\". Importe seus links na aba Importar e adicione à playlist.")
                             }
                         } else {
                             val visibleMovies =
@@ -1090,35 +1078,13 @@ fun NetflixWatchScreen(
                                     )
                                 }
                             }
-
-                            item(key = "movies_expand_vod_card") {
-                                WatchVodExpansionCard(
-                                    totalCount = displayCatalog.movies.size,
-                                    isImportingVod = isImportingVod,
-                                    isLoadingMoreVod = isLoadingMoreVod,
-                                    onAddVodLinks = { showAddVodLinksDialog = true },
-                                    onLoadMoreFree = onLoadMoreVodCatalog,
-                                )
-                            }
                         }
                     }
 
                     WatchSection.SERIES -> {
                         if (displayCatalog.seriesGroups.isEmpty()) {
                             item(key = "empty_series") {
-                                Column(
-                                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    SectionEmptyMessage("Nenhuma série encontrada em \"${displayCatalog.sourceLabel}\".")
-                                    WatchVodExpansionCard(
-                                        totalCount = displayCatalog.seriesGroups.size,
-                                        isImportingVod = isImportingVod,
-                                        isLoadingMoreVod = isLoadingMoreVod,
-                                        onAddVodLinks = { showAddVodLinksDialog = true },
-                                        onLoadMoreFree = onLoadMoreVodCatalog,
-                                    )
-                                }
+                                SectionEmptyMessage("Nenhuma série aprovada em \"${displayCatalog.sourceLabel}\". Importe seus links na aba Importar e adicione à playlist.")
                             }
                         } else {
                             val visibleSeries =
@@ -1153,15 +1119,6 @@ fun NetflixWatchScreen(
                                     onPlayFirst = { onPlayItem(series.representativeItem) },
                                 )
                             }
-                            item(key = "series_expand_vod_card") {
-                                WatchVodExpansionCard(
-                                    totalCount = displayCatalog.seriesGroups.size,
-                                    isImportingVod = isImportingVod,
-                                    isLoadingMoreVod = isLoadingMoreVod,
-                                    onAddVodLinks = { showAddVodLinksDialog = true },
-                                    onLoadMoreFree = onLoadMoreVodCatalog,
-                                )
-                            }
                         }
                     }
 
@@ -1192,6 +1149,7 @@ private fun SinglePlaylistIsolationBar(
     playlists: List<WatchPlaylistOption>,
     activeKey: String?,
     onSelect: (String) -> Unit,
+    onCreateNew: () -> Unit,
 ) {
     Column(
         modifier = Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 4.dp),
@@ -1207,7 +1165,7 @@ private fun SinglePlaylistIsolationBar(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = "PLAYLIST:",
+                text = "PLAYLISTS:",
                 color = SilverMuted,
                 style = MaterialTheme.typography.labelSmall,
                 fontWeight = FontWeight.Bold,
@@ -1243,6 +1201,34 @@ private fun SinglePlaylistIsolationBar(
                             fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
                         )
                     }
+                }
+            }
+            Surface(
+                color = ElectricCyan.copy(alpha = 0.14f),
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.6f)),
+                modifier =
+                    Modifier
+                        .clickable(onClick = onCreateNew)
+                        .testTag("watch_quick_new_playlist_chip"),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(
+                        imageVector = AppIcons.Add,
+                        contentDescription = "Criar nova playlist",
+                        tint = ElectricCyan,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = "Nova",
+                        color = ElectricCyan,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                    )
                 }
             }
         }
@@ -2161,6 +2147,7 @@ private fun WatchEmptyPlaylistState(
     activePlaylist: WatchPlaylistOption?,
     availableCount: Int,
     filteredOutCount: Int,
+    onCreatePlaylist: () -> Unit,
     onOpenAdmImport: () -> Unit,
     onOpenAdmPlaylists: () -> Unit,
     onOpenAdmDrawer: () -> Unit,
@@ -2176,7 +2163,7 @@ private fun WatchEmptyPlaylistState(
             contentScale = ContentScale.Crop,
             modifier = Modifier.fillMaxSize(),
         )
-        Box(modifier = Modifier.fillMaxSize().background(CinemaBlack.copy(alpha = 0.78f)))
+        Box(modifier = Modifier.fillMaxSize().background(CinemaBlack.copy(alpha = 0.82f)))
         Column(
             modifier = Modifier.padding(28.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -2184,16 +2171,21 @@ private fun WatchEmptyPlaylistState(
         ) {
             Text(
                 text =
-                    if (activePlaylist != null) "\"${activePlaylist.name}\" está sem itens ativos"
-                    else "Sua sala de cinema IPTV está pronta",
+                    if (activePlaylist != null) "\"${activePlaylist.name}\" ainda está vazia"
+                    else "Apenas suas playlists aprovadas",
                 style = MaterialTheme.typography.headlineSmall,
                 color = Color.White,
                 fontWeight = FontWeight.Bold,
             )
             Text(
                 text =
-                    if (filteredOutCount > 0) "$filteredOutCount item(ns) foram filtrados pelas regras de curadoria/segurança ou modo Kids."
-                    else "Abra o Menu ADM lateral para importar uma lista M3U, configurar servidores ou montar sua playlist personalizada.",
+                    if (filteredOutCount > 0) {
+                        "$filteredOutCount item(ns) foram filtrados por estarem offline ou pelas regras de segurança/Kids."
+                    } else if (activePlaylist != null) {
+                        "Vá em Importar, cole seus links, teste os canais e toque em + Playlist para adicioná-los em \"${activePlaylist.name}\"."
+                    } else {
+                        "Todos os links pré-carregados foram removidos. Crie uma playlist e importe seus próprios links para testar e aprovar."
+                    },
                 style = MaterialTheme.typography.bodyMedium,
                 color = SilverMuted,
             )
@@ -2205,11 +2197,20 @@ private fun WatchEmptyPlaylistState(
             ) {
                 Icon(AppIcons.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
-                Text("Importar Lista (ADM)", fontWeight = FontWeight.Bold)
+                Text("Importar Links e Testar", fontWeight = FontWeight.Bold)
+            }
+            OutlinedButton(
+                onClick = onCreatePlaylist,
+                border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.7f)),
+                modifier = Modifier.fillMaxWidth().height(48.dp).testTag("empty_watch_create_playlist_button"),
+            ) {
+                Icon(AppIcons.PlaylistAdd, contentDescription = null, tint = ElectricCyan, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Criar Nova Playlist", color = ElectricCyan, fontWeight = FontWeight.SemiBold)
             }
             OutlinedButton(
                 onClick = if (availableCount > 0) onOpenAdmPlaylists else onOpenAdmDrawer,
-                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.4f)),
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)),
                 modifier = Modifier.fillMaxWidth().height(48.dp).testTag("empty_watch_adm_button"),
             ) {
                 Icon(AppIcons.AdminPanelSettings, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))

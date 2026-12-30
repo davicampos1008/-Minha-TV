@@ -434,56 +434,20 @@ object NetflixCatalogEngine {
                 (isOnlineResolvable || isDirect) &&
                     !isLiveIptvUrlMistakenlyInVod(vod.url, vod.sourceId, vod.year, vod.seasonEpisode)
             }
-        val unifiedRawCount = allChannels.size + playableVods.size + curatedContents.size
-        if (unifiedRawCount > 0 || importedSources.isNotEmpty()) {
-            options +=
-                WatchPlaylistOption(
-                    key = KEY_UNIFIED_CATALOG,
-                    type = WatchPlaylistType.UNIFIED_CATALOG,
-                    id = -1L,
-                    name = "Catálogo Geral",
-                    itemCount = unifiedRawCount,
-                )
-        }
-
         val channelsBySource = allChannels.groupBy { it.sourceId }
 
         val preferredKey = activeProfile?.preferredPlaylistId?.let { customPlaylistKey(it) }
         val activeOption: WatchPlaylistOption? =
-            when {
-                selectedPlaylistKey != null && selectedPlaylistKey.startsWith("source:") -> {
-                    val sid = selectedPlaylistKey.removePrefix("source:").toLongOrNull()
-                    val src = sid?.let { sourcesById[it] }
-                    if (src != null) {
-                        WatchPlaylistOption(
-                            key = selectedPlaylistKey,
-                            type = WatchPlaylistType.IMPORTED_SOURCE,
-                            id = src.id,
-                            name = src.name,
-                            itemCount = channelsBySource[src.id]?.size ?: 0,
-                        )
-                    } else {
-                        options.firstOrNull { it.key == KEY_UNIFIED_CATALOG }
-                    }
-                }
-                selectedPlaylistKey == KEY_CURATED && curatedContents.isNotEmpty() ->
-                    WatchPlaylistOption(KEY_CURATED, WatchPlaylistType.CURATED_STUDIO, -2L, "Catálogo Curado", curatedContents.size)
-                selectedPlaylistKey == KEY_VOD && playableVods.isNotEmpty() ->
-                    WatchPlaylistOption(KEY_VOD, WatchPlaylistType.VOD_SOURCE, -3L, "Acervo VOD", playableVods.size)
-                else ->
-                    options.firstOrNull { it.key == selectedPlaylistKey }
-                        ?: options.firstOrNull { it.key == preferredKey }
-                        ?: options.firstOrNull { it.type == WatchPlaylistType.CUSTOM_PLAYLIST && it.itemCount > 0 }
-                        ?: options.firstOrNull { it.key == KEY_UNIFIED_CATALOG && it.itemCount > 0 }
-                        ?: options.firstOrNull { it.itemCount > 0 }
-                        ?: options.firstOrNull()
-            }
+            options.firstOrNull { it.key == selectedPlaylistKey }
+                ?: options.firstOrNull { it.key == preferredKey }
+                ?: options.firstOrNull { it.itemCount > 0 }
+                ?: options.firstOrNull()
 
         if (activeOption == null) {
             return NetflixCatalogSnapshot(
                 availablePlaylists = emptyList(),
                 activePlaylist = null,
-                sourceLabel = "Crie ou importe uma playlist",
+                sourceLabel = "Crie sua primeira playlist",
             )
         }
 

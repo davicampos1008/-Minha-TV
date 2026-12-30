@@ -205,6 +205,9 @@ interface MinhaTvDao {
     @Query("DELETE FROM custom_playlist_entries WHERE id = :entryId")
     suspend fun deletePlaylistEntryById(entryId: Long)
 
+    @Query("DELETE FROM custom_playlist_entries")
+    suspend fun deleteAllCustomPlaylistEntries()
+
     @Query(
         """
         UPDATE custom_playlist_entries

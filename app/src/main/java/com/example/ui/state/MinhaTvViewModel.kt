@@ -281,6 +281,9 @@ class MinhaTvViewModel(
     private val _lastImportSummary = MutableStateFlow<ImportSummary?>(null)
     val lastImportSummary: StateFlow<ImportSummary?> = _lastImportSummary.asStateFlow()
 
+    private val _testingChannelIds = MutableStateFlow<Set<Long>>(emptySet())
+    val testingChannelIds: StateFlow<Set<Long>> = _testingChannelIds.asStateFlow()
+
     private val _catalogState =
         MutableStateFlow(CatalogUiState(isConfigured = tmdbRepository.isConfigured()))
     val catalogState: StateFlow<CatalogUiState> = _catalogState.asStateFlow()
@@ -604,6 +607,9 @@ class MinhaTvViewModel(
             .flowOn(Dispatchers.Default)
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val allImportedChannels: StateFlow<List<ChannelEntity>> =
+        throttledChannels.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     val activeChannel: StateFlow<ChannelEntity?> =
         combine(repository.allChannels, _activeChannelId, _activeCuratedChannel) { all, id, curated ->
             if (curated != null) curated
@@ -694,52 +700,18 @@ class MinhaTvViewModel(
             if (chosen != null && _activeProfileId.value == null) {
                 _activeProfileId.value = chosen.id
             }
-            val seededCatalog = repository.seedCategorizedPublicPlaylistsIfNeeded(force = false)
+            if (Build.FINGERPRINT != "robolectric") {
+                // One-time clean wipe of all previously preloaded/public links so the app contains
+                // ONLY links manually imported by the user and approved into their playlists.
+                runCatching { repository.purgeAllPreloadedLinksOnce(curationRepository) }
+            }
             val refreshed = repository.refreshDueAutoUpdateSources()
             if (refreshed > 0) {
                 emitToast("$refreshed playlist(s) atualizada(s) automaticamente.")
             }
-            runCatching { presetCatalogManager.syncFromAsset() }
             curationJobManager.initializeOnBoot()
             appUpdateManager.cleanupStaleApks()
             if (Build.FINGERPRINT != "robolectric") {
-                // Clean old live-IPTV entries from VOD, seed legal multi-server VOD catalog,
-                // keep only working PT/LEG IPTV channels (no non-dubbed Russian TV), and fix 404 sources
-                runCatching { repository.cleanAndSyncPtIptvAndLegalVodCatalog(force = false) }
-                // Run a fast multi-category background probe on unchecked PT-BR/LEG IPTV channels
-                // whenever fewer than 40 live channels are currently verified online
-                runCatching {
-                    val snapshot = repository.allChannels.first()
-                    val onlineLiveCount = snapshot.count { it.status == ChannelStatus.ONLINE }
-                    if (onlineLiveCount < 40 && snapshot.isNotEmpty() && !batchTester.progress.value.isRunning) {
-                        val ptUnchecked =
-                            prioritizeBrazilianSubcategories(
-                                snapshot
-                                    .filter { it.status == ChannelStatus.UNCHECKED && it.curationStatus != CurationStatus.NOT_WORKING }
-                                    .filter { ch ->
-                                        !StreamLanguageClassifier.isRussianWithoutPortugueseDub(
-                                            name = ch.name,
-                                            groupTitle = ch.groupTitle,
-                                            tvgId = ch.tvgId,
-                                            rawExtinf = ch.rawExtinf,
-                                            url = ch.url,
-                                        ) &&
-                                            StreamLanguageClassifier.matches(
-                                                name = ch.name,
-                                                groupTitle = ch.groupTitle,
-                                                tvgId = ch.tvgId,
-                                                rawExtinf = ch.rawExtinf,
-                                                url = ch.url,
-                                                filter = LanguageFilterOption.PT_AND_SUBTITLED,
-                                            )
-                                    },
-                                limit = 360,
-                            )
-                        if (ptUnchecked.isNotEmpty()) {
-                            batchTester.start(ptUnchecked, concurrency = 16, timeoutSeconds = 4)
-                        }
-                    }
-                }
                 checkForAppUpdates(manual = false)
             }
         }
@@ -1728,14 +1700,13 @@ class MinhaTvViewModel(
             result
                 .onSuccess { summary ->
                     _lastImportSummary.value = summary
-                    _selectedTab.value = AppTab.CHANNELS
                     val langNote =
                         if (summary.filteredOutByLanguageCount > 0) {
                             " (${summary.filteredOutByLanguageCount} filtrado(s) por idioma)"
                         } else {
                             ""
                         }
-                    emitToast("${summary.importedCount} canais importados!$langNote")
+                    emitToast("${summary.importedCount} canais importados! Teste abaixo e adicione à sua playlist.$langNote")
                 }
                 .onFailure { err ->
                     emitToast(err.message ?: "Erro ao importar URL.")
@@ -1764,14 +1735,13 @@ class MinhaTvViewModel(
             result
                 .onSuccess { summary ->
                     _lastImportSummary.value = summary
-                    _selectedTab.value = AppTab.CHANNELS
                     val langNote =
                         if (summary.filteredOutByLanguageCount > 0) {
                             " (${summary.filteredOutByLanguageCount} filtrado(s) por idioma)"
                         } else {
                             ""
                         }
-                    emitToast("${summary.importedCount} canais importados do arquivo!$langNote")
+                    emitToast("${summary.importedCount} canais importados! Teste abaixo e adicione à sua playlist.$langNote")
                 }
                 .onFailure { err ->
                     emitToast(err.message ?: "Erro ao ler arquivo M3U.")
@@ -1800,14 +1770,13 @@ class MinhaTvViewModel(
             result
                 .onSuccess { summary ->
                     _lastImportSummary.value = summary
-                    _selectedTab.value = AppTab.CHANNELS
                     val langNote =
                         if (summary.filteredOutByLanguageCount > 0) {
                             " (${summary.filteredOutByLanguageCount} filtrado(s) por idioma)"
                         } else {
                             ""
                         }
-                    emitToast("${summary.importedCount} canais importados!$langNote")
+                    emitToast("${summary.importedCount} canais importados! Teste abaixo e adicione à sua playlist.$langNote")
                 }
                 .onFailure { err ->
                     emitToast(err.message ?: "Playlist colada inválida.")
@@ -1839,9 +1808,6 @@ class MinhaTvViewModel(
             result
                 .onSuccess { summary ->
                     _lastImportSummary.value = summary
-                    if (summary.importedCount > 0) {
-                        _selectedTab.value = AppTab.CHANNELS
-                    }
                     val langNote =
                         if (summary.filteredOutByLanguageCount > 0) {
                             " • ${summary.filteredOutByLanguageCount} filtrados por idioma"
@@ -1880,9 +1846,6 @@ class MinhaTvViewModel(
             result
                 .onSuccess { summary ->
                     _lastImportSummary.value = summary
-                    if (summary.importedCount > 0) {
-                        _selectedTab.value = AppTab.CHANNELS
-                    }
                     val langNote =
                         if (summary.filteredOutByLanguageCount > 0) {
                             " • ${summary.filteredOutByLanguageCount} filtrados por idioma"
@@ -1894,6 +1857,67 @@ class MinhaTvViewModel(
                 .onFailure { err ->
                     emitToast(err.message ?: "Não foi possível ler o arquivo de links.")
                 }
+        }
+    }
+
+    fun testSingleChannel(channel: ChannelEntity) {
+        if (channel.id in _testingChannelIds.value) return
+        viewModelScope.launch {
+            _testingChannelIds.update { it + channel.id }
+            try {
+                val res = batchTester.testSingleChannel(channel, timeoutSeconds = 6)
+                val statusMsg =
+                    when (res.status) {
+                        ChannelStatus.ONLINE ->
+                            "${channel.name}: Online" + (res.latencyMs?.let { " (${it}ms)" } ?: "")
+                        ChannelStatus.OFFLINE ->
+                            "${channel.name}: Offline (${res.reason.ifBlank { "sem resposta" }})"
+                        else ->
+                            "${channel.name}: ${res.reason.ifBlank { "não verificável" }}"
+                    }
+                emitToast(statusMsg)
+            } catch (err: Exception) {
+                emitToast("Erro ao testar ${channel.name}: ${err.message ?: "falha na conexão"}")
+            } finally {
+                _testingChannelIds.update { it - channel.id }
+            }
+        }
+    }
+
+    fun testImportedChannels(
+        sourceId: Long? = null,
+        onlyUnchecked: Boolean = false,
+    ) {
+        val pool =
+            allImportedChannels.value.filter { ch ->
+                val matchesSource = sourceId == null || ch.sourceId == sourceId
+                val matchesCheck = !onlyUnchecked || ch.status == ChannelStatus.UNCHECKED
+                matchesSource && matchesCheck
+            }
+        if (pool.isEmpty()) {
+            emitToast(
+                if (onlyUnchecked) "Todos os canais importados já foram testados."
+                else "Importe um link primeiro para testar os canais."
+            )
+            return
+        }
+        batchTester.start(pool, concurrency = 10, timeoutSeconds = 5)
+    }
+
+    fun deleteImportedChannel(channel: ChannelEntity) {
+        viewModelScope.launch {
+            repository.deleteChannel(channel.id)
+            emitToast("\"${channel.name}\" removido.")
+        }
+    }
+
+    fun deleteOfflineImportedChannels(sourceId: Long? = null) {
+        viewModelScope.launch {
+            val removed = repository.deleteOfflineChannels(sourceId)
+            emitToast(
+                if (removed > 0) "$removed canal(is) offline removido(s)."
+                else "Nenhum canal offline para remover."
+            )
         }
     }
 
@@ -1985,9 +2009,10 @@ class MinhaTvViewModel(
             val id = repository.createCustomPlaylist(name, initialDivisions)
             _selectedCustomPlaylistId.value = id
             _targetCurationPlaylistId.value = id
+            _selectedWatchPlaylistKey.value = com.example.domain.NetflixCatalogEngine.customPlaylistKey(id)
             emitToast(
-                if (initialDivisions.isNotEmpty()) "Playlist criada com ${initialDivisions.size} divisão(ões)!"
-                else "Playlist criada!"
+                if (initialDivisions.isNotEmpty()) "Playlist \"$name\" criada com ${initialDivisions.size} divisão(ões)!"
+                else "Playlist \"$name\" criada!"
             )
         }
     }
@@ -2033,6 +2058,7 @@ class MinhaTvViewModel(
             val id = repository.createCustomPlaylist(name, divList)
             _selectedCustomPlaylistId.value = id
             _targetCurationPlaylistId.value = id
+            _selectedWatchPlaylistKey.value = com.example.domain.NetflixCatalogEngine.customPlaylistKey(id)
             repository.addChannelToPlaylist(id, channel, targetDivision)
             emitToast("\"${channel.name}\" adicionado à nova lista $name")
         }
@@ -2099,7 +2125,7 @@ class MinhaTvViewModel(
     ) {
         viewModelScope.launch {
             val added = repository.addChannelToPlaylist(playlistId, channel, targetDivision)
-            emitToast(if (added) "Canal adicionado à playlist!" else "Este canal já está nessa playlist.")
+            emitToast(if (added) "\"${channel.name}\" adicionado à playlist!" else "Este canal já está nessa playlist.")
         }
     }
 

@@ -224,6 +224,35 @@ class BatchTester(
         }
     }
 
+    suspend fun testSingleChannel(
+        channel: ChannelEntity,
+        timeoutSeconds: Int = 6,
+    ): ChannelProbeResult =
+        withContext(Dispatchers.IO) {
+            val clampedTimeout = timeoutSeconds.coerceIn(2, 20)
+            val testClient =
+                baseHttpClient.newBuilder()
+                    .connectTimeout(clampedTimeout.toLong(), TimeUnit.SECONDS)
+                    .readTimeout(clampedTimeout.toLong(), TimeUnit.SECONDS)
+                    .followRedirects(true)
+                    .followSslRedirects(true)
+                    .build()
+            val result = probeChannel(testClient, channel)
+            dao.updateChannelCheckResult(
+                channelId = channel.id,
+                status = result.status,
+                reason = result.reason,
+                latencyMs = result.latencyMs,
+                securityLevel = result.securityLevel,
+                securitySummary = result.securitySummary,
+                resolution = result.resolution,
+                bandwidth = result.bandwidth,
+                bestUrl = result.bestUrl,
+                score = result.score,
+            )
+            result
+        }
+
     fun probeChannel(client: OkHttpClient, channel: ChannelEntity): ChannelProbeResult {
         val urlSecurity = LinkSecurityAnalyzer.analyzeUrl(channel.url)
         if (urlSecurity.level == SecurityLevel.DANGEROUS) {

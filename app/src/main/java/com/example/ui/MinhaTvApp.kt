@@ -117,6 +117,8 @@ fun MinhaTvApp(
     val batchLinkImportProgress by viewModel.batchLinkImportProgress.collectAsStateWithLifecycle()
 
     val filteredChannels by viewModel.filteredChannels.collectAsStateWithLifecycle()
+    val allImportedChannels by viewModel.allImportedChannels.collectAsStateWithLifecycle()
+    val testingChannelIds by viewModel.testingChannelIds.collectAsStateWithLifecycle()
     val totalChannelCount by viewModel.totalChannelCount.collectAsStateWithLifecycle()
     val curationCounts by viewModel.curationCounts.collectAsStateWithLifecycle()
     val languageCounts by viewModel.languageCounts.collectAsStateWithLifecycle()
@@ -577,6 +579,7 @@ fun MinhaTvApp(
                         onImportVodLinksFile = viewModel::importMultipleVodLinksFromUri,
                         onLoadMoreVodCatalog = viewModel::loadMoreLegalVodCatalog,
                         onOpenAdmVod = { requestAdminTab(AppTab.VOD) },
+                        onCreatePlaylist = viewModel::createPlaylist,
                         modifier = Modifier.weight(1f),
                     )
                 }
@@ -610,6 +613,9 @@ fun MinhaTvApp(
                                         lastImportSummary = lastImportSummary,
                                         batchLinkImportProgress = batchLinkImportProgress,
                                         filteredChannels = filteredChannels,
+                                        allImportedChannels = allImportedChannels,
+                                        testingChannelIds = testingChannelIds,
+                                        targetCurationPlaylistId = targetCurationPlaylistId,
                                         totalChannelCount = totalChannelCount,
                                         curationCounts = curationCounts,
                                         languageCounts = languageCounts,
@@ -746,6 +752,9 @@ fun MinhaTvApp(
                                     lastImportSummary = lastImportSummary,
                                     batchLinkImportProgress = batchLinkImportProgress,
                                     filteredChannels = filteredChannels,
+                                    allImportedChannels = allImportedChannels,
+                                    testingChannelIds = testingChannelIds,
+                                    targetCurationPlaylistId = targetCurationPlaylistId,
                                     totalChannelCount = totalChannelCount,
                                     curationCounts = curationCounts,
                                     languageCounts = languageCounts,
@@ -791,6 +800,9 @@ private fun AdminTabContent(
     lastImportSummary: com.example.data.repository.ImportSummary?,
     batchLinkImportProgress: com.example.data.repository.BatchLinkImportProgress,
     filteredChannels: List<com.example.data.local.ChannelEntity>,
+    allImportedChannels: List<com.example.data.local.ChannelEntity>,
+    testingChannelIds: Set<Long>,
+    targetCurationPlaylistId: Long?,
     totalChannelCount: Int,
     curationCounts: com.example.ui.state.CurationCounts,
     languageCounts: com.example.ui.state.LanguageCounts,
@@ -825,6 +837,12 @@ private fun AdminTabContent(
                 refreshingSourceId = refreshingSourceId,
                 lastImportSummary = lastImportSummary,
                 batchImportProgress = batchLinkImportProgress,
+                importedChannels = allImportedChannels,
+                customPlaylists = customPlaylists,
+                playlistCounts = playlistCounts,
+                targetPlaylistId = targetCurationPlaylistId,
+                testingChannelIds = testingChannelIds,
+                batchProgress = batchProgress,
                 onImportUrl = viewModel::importFromUrl,
                 onImportFile = viewModel::importFromFileUri,
                 onImportText = viewModel::importFromText,
@@ -836,6 +854,17 @@ private fun AdminTabContent(
                 onToggleAutoUpdate = viewModel::toggleSourceAutoUpdate,
                 onDeleteSource = viewModel::deleteSource,
                 onOpenSource = viewModel::openSourceForCuration,
+                onSelectTargetPlaylist = viewModel::selectTargetCurationPlaylist,
+                onCreatePlaylist = viewModel::createPlaylist,
+                onCreatePlaylistAndAddChannel = viewModel::createPlaylistAndAddChannel,
+                onAddChannelToPlaylist = viewModel::addChannelToPlaylist,
+                onTestSingleChannel = viewModel::testSingleChannel,
+                onTestImportedChannels = viewModel::testImportedChannels,
+                onToggleBatchPause = viewModel::toggleBatchPause,
+                onCancelBatchTest = viewModel::cancelBatchTest,
+                onPlayChannel = { ch -> viewModel.playChannel(ch, expandOnPhone = expandPlayerOnPhone) },
+                onRemoveImportedChannel = viewModel::deleteImportedChannel,
+                onRemoveOfflineChannels = viewModel::deleteOfflineImportedChannels,
             )
 
         AppTab.CHANNELS ->

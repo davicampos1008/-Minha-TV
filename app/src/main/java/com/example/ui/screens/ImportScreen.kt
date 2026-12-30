@@ -4,8 +4,10 @@ import android.content.ClipboardManager
 import android.content.Context
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -18,16 +20,24 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import com.example.ui.icons.AppIcons
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -42,6 +52,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -50,24 +61,33 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.data.local.ChannelEntity
+import com.example.data.local.CustomPlaylistEntity
 import com.example.data.local.PlaylistSourceEntity
+import com.example.data.model.ChannelStatus
+import com.example.data.model.CurationStatus
 import com.example.data.model.SecurityLevel
 import com.example.data.repository.BatchLinkImportProgress
 import com.example.data.repository.ImportSummary
-import com.example.domain.CategorizedPlaylistCatalog
+import com.example.domain.BatchTestProgress
 import com.example.domain.LanguageFilterOption
 import com.example.domain.LinkSecurityAnalyzer
 import com.example.domain.MultiLinkExtractor
 import com.example.domain.PlaylistLanguageSection
+import com.example.ui.components.QuickCreatePlaylistDialog
 import com.example.ui.components.SecurityBadge
 import com.example.ui.components.tvFocusRing
 import com.example.ui.theme.CardElevated
+import com.example.ui.theme.CinemaBorder
+import com.example.ui.theme.CinemaSurface
 import com.example.ui.theme.ElectricCyan
+import com.example.ui.theme.NetflixRed
 import com.example.ui.theme.SecurityDanger
 import com.example.ui.theme.SecuritySafe
 import com.example.ui.theme.SecurityWarning
@@ -89,6 +109,13 @@ private enum class ImportMode(val label: String) {
     MULTI_LINKS("Lote .txt"),
 }
 
+private enum class ImportStatusFilter(val label: String) {
+    ALL("Todos"),
+    ONLINE("Online"),
+    UNCHECKED("Pendentes"),
+    OFFLINE("Offline"),
+}
+
 @Composable
 fun ImportScreen(
     sources: List<PlaylistSourceEntity>,
@@ -96,6 +123,12 @@ fun ImportScreen(
     refreshingSourceId: Long?,
     lastImportSummary: ImportSummary?,
     batchImportProgress: BatchLinkImportProgress = BatchLinkImportProgress(),
+    importedChannels: List<ChannelEntity> = emptyList(),
+    customPlaylists: List<CustomPlaylistEntity> = emptyList(),
+    playlistCounts: Map<Long, Int> = emptyMap(),
+    targetPlaylistId: Long? = null,
+    testingChannelIds: Set<Long> = emptySet(),
+    batchProgress: BatchTestProgress = BatchTestProgress(),
     onImportUrl: (
         url: String,
         sourceName: String,
@@ -143,6 +176,17 @@ fun ImportScreen(
     onToggleAutoUpdate: (PlaylistSourceEntity, Boolean) -> Unit,
     onDeleteSource: (Long) -> Unit,
     onOpenSource: (Long) -> Unit = {},
+    onSelectTargetPlaylist: (Long) -> Unit = {},
+    onCreatePlaylist: (name: String, divisions: List<String>) -> Unit = { _, _ -> },
+    onCreatePlaylistAndAddChannel: (name: String, channel: ChannelEntity, division: String?) -> Unit = { _, _, _ -> },
+    onAddChannelToPlaylist: (playlistId: Long, channel: ChannelEntity, division: String?) -> Unit = { _, _, _ -> },
+    onTestSingleChannel: (ChannelEntity) -> Unit = {},
+    onTestImportedChannels: (sourceId: Long?, onlyUnchecked: Boolean) -> Unit = { _, _ -> },
+    onToggleBatchPause: () -> Unit = {},
+    onCancelBatchTest: () -> Unit = {},
+    onPlayChannel: (ChannelEntity) -> Unit = {},
+    onRemoveImportedChannel: (ChannelEntity) -> Unit = {},
+    onRemoveOfflineChannels: (sourceId: Long?) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -156,6 +200,45 @@ fun ImportScreen(
     var replaceExisting by remember { mutableStateOf(false) }
     var skipDangerousLinks by remember { mutableStateOf(true) }
     var selectedLanguageFilter by remember { mutableStateOf(LanguageFilterOption.ALL) }
+
+    var showCreatePlaylistDialog by remember { mutableStateOf(false) }
+    var pendingChannelForNewPlaylist by remember { mutableStateOf<ChannelEntity?>(null) }
+    var channelSearchQuery by remember { mutableStateOf("") }
+    var statusFilter by remember { mutableStateOf(ImportStatusFilter.ALL) }
+    var selectedSourceFilterId by remember { mutableStateOf<Long?>(null) }
+    var visibleLimit by remember { mutableIntStateOf(60) }
+
+    val activeTargetPlaylist =
+        remember(customPlaylists, targetPlaylistId) {
+            customPlaylists.firstOrNull { it.id == targetPlaylistId } ?: customPlaylists.firstOrNull()
+        }
+
+    val filteredImportedChannels =
+        remember(importedChannels, channelSearchQuery, statusFilter, selectedSourceFilterId) {
+            val q = channelSearchQuery.trim().lowercase()
+            importedChannels.filter { ch ->
+                val matchesSource = selectedSourceFilterId == null || ch.sourceId == selectedSourceFilterId
+                val matchesStatus =
+                    when (statusFilter) {
+                        ImportStatusFilter.ALL -> true
+                        ImportStatusFilter.ONLINE -> ch.status == ChannelStatus.ONLINE
+                        ImportStatusFilter.UNCHECKED -> ch.status == ChannelStatus.UNCHECKED
+                        ImportStatusFilter.OFFLINE ->
+                            ch.status == ChannelStatus.OFFLINE || ch.status == ChannelStatus.UNVERIFIABLE
+                    }
+                val matchesQuery =
+                    q.isEmpty() ||
+                        ch.name.lowercase().contains(q) ||
+                        ch.groupTitle.lowercase().contains(q)
+                matchesSource && matchesStatus && matchesQuery
+            }
+        }
+    val onlineCount = remember(importedChannels) { importedChannels.count { it.status == ChannelStatus.ONLINE } }
+    val offlineCount =
+        remember(importedChannels) {
+            importedChannels.count { it.status == ChannelStatus.OFFLINE || it.curationStatus == CurationStatus.NOT_WORKING }
+        }
+    val uncheckedCount = remember(importedChannels) { importedChannels.count { it.status == ChannelStatus.UNCHECKED } }
 
     val urlSecurityReport =
         remember(urlInput) {
@@ -197,7 +280,43 @@ fun ImportScreen(
             }
         }
 
+    if (showCreatePlaylistDialog || pendingChannelForNewPlaylist != null) {
+        val pendingCh = pendingChannelForNewPlaylist
+        QuickCreatePlaylistDialog(
+            title = if (pendingCh != null) "Criar Playlist e Adicionar" else "Nova Playlist",
+            subtitle =
+                if (pendingCh != null) "Crie sua playlist para aprovar e adicionar \"${pendingCh.name}\"."
+                else "Dê um nome e escolha divisões opcionais para organizar seus canais aprovados.",
+            confirmLabel = if (pendingCh != null) "Criar e Adicionar" else "Criar Playlist",
+            onConfirm = { name, divisions ->
+                if (pendingCh != null) {
+                    onCreatePlaylistAndAddChannel(name, pendingCh, divisions.firstOrNull())
+                } else {
+                    onCreatePlaylist(name, divisions)
+                }
+                showCreatePlaylistDialog = false
+                pendingChannelForNewPlaylist = null
+            },
+            onDismiss = {
+                showCreatePlaylistDialog = false
+                pendingChannelForNewPlaylist = null
+            },
+        )
+    }
+
+    val listState = rememberLazyListState()
+    LaunchedEffect(lastImportSummary) {
+        if (lastImportSummary != null && lastImportSummary.importedCount > 0) {
+            val targetIdx = if (mode == ImportMode.FILE) 5 else 6
+            val maxIdx = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+            if (maxIdx >= targetIdx) {
+                runCatching { listState.animateScrollToItem(index = targetIdx) }
+            }
+        }
+    }
+
     LazyColumn(
+        state = listState,
         modifier = modifier.fillMaxSize().testTag("import_screen_list"),
         contentPadding = PaddingValues(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 88.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -205,15 +324,99 @@ fun ImportScreen(
         item {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
-                    text = "Importar Playlist IPTV",
+                    text = "Importar e Testar",
                     style = MaterialTheme.typography.headlineMedium,
                     color = TextPrimary,
+                    fontWeight = FontWeight.Bold,
                 )
                 Text(
-                    text = "O app não vem com canais embutidos. Suas listas e verificações ficam salvas apenas no aparelho.",
+                    text = "Cole seus links, teste cada canal aqui mesmo e adicione só os aprovados nas suas playlists.",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary,
                 )
+            }
+        }
+
+        // Quick Playlist Creator & Target Selector Bar
+        item(key = "import_quick_playlists_card") {
+            Surface(
+                color = SlateSurface,
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.dp, CinemaBorder),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Minhas Playlists (${customPlaylists.size})",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = TextPrimary,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Text(
+                                text =
+                                    if (activeTargetPlaylist != null) {
+                                        "Destino ao aprovar: ${activeTargetPlaylist.name}"
+                                    } else {
+                                        "Crie uma playlist para guardar seus canais aprovados"
+                                    },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (activeTargetPlaylist != null) ElectricCyan else TextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Button(
+                            onClick = { showCreatePlaylistDialog = true },
+                            colors = ButtonDefaults.buttonColors(containerColor = NetflixRed, contentColor = Color.White),
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            modifier = Modifier.height(48.dp).tvFocusRing().testTag("import_quick_create_playlist_button"),
+                        ) {
+                            Icon(AppIcons.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Nova Playlist", fontWeight = FontWeight.Bold, maxLines = 1)
+                        }
+                    }
+
+                    if (customPlaylists.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            customPlaylists.forEach { pl ->
+                                val selected = pl.id == activeTargetPlaylist?.id
+                                val count = playlistCounts[pl.id] ?: 0
+                                FilterChip(
+                                    selected = selected,
+                                    onClick = { onSelectTargetPlaylist(pl.id) },
+                                    leadingIcon =
+                                        if (selected) {
+                                            { Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                                        } else null,
+                                    label = { Text("${pl.name} ($count)", fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium) },
+                                    colors =
+                                        FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = NetflixRed.copy(alpha = 0.2f),
+                                            selectedLabelColor = Color.White,
+                                            selectedLeadingIconColor = NetflixRed,
+                                        ),
+                                    modifier = Modifier.tvFocusRing().testTag("import_target_playlist_${pl.id}"),
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -242,7 +445,7 @@ fun ImportScreen(
             }
         }
 
-        item {
+        item(key = "import_input_card") {
             Surface(
                 color = SlateSurface,
                 shape = RoundedCornerShape(16.dp),
@@ -483,42 +686,22 @@ fun ImportScreen(
                                     }
                                 }
                             }
-
-                            HorizontalDivider(color = SlateSurfaceVariant)
-
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text(
-                                    text = "Pacote público pronto (TV aberta legal)",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = TextPrimary,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                                Text(
-                                    text = "Importa de uma vez ${MultiLinkExtractor.PUBLIC_LEGAL_PACK_URLS.size} listas públicas abertas do iptv-org (Brasil, Português, estados BR, Filmes, Séries, Animação, Esportes, Notícias) + Free-TV usando o filtro de idioma abaixo.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = TextSecondary,
-                                )
-                                FilledTonalButton(
-                                    onClick = {
-                                        onImportPublicPack(
-                                            selectedLanguageFilter,
-                                            replaceExisting,
-                                            skipDangerousLinks,
-                                        )
-                                    },
-                                    enabled = !isImporting,
-                                    modifier = Modifier.fillMaxWidth().height(48.dp).tvFocusRing().testTag("import_public_iptv_pack_button"),
-                                ) {
-                                    Icon(AppIcons.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(Modifier.width(8.dp))
-                                    Text("Importar pacote público Brasil & Categorias", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                }
-                            }
                         }
                     }
+                }
+            }
+        }
 
-                    HorizontalDivider(color = SlateSurfaceVariant)
-
+        item(key = "import_options_card") {
+            Surface(
+                color = SlateSurface,
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
                     // Language filter selector on import (PT, Legendados, PT+LEG, Outros, Todos)
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
@@ -792,41 +975,18 @@ fun ImportScreen(
             }
         }
 
-        if (sources.isNotEmpty()) {
-            val ptSources =
-                sources.filter { CategorizedPlaylistCatalog.classifySourceSection(it) == PlaylistLanguageSection.PORTUGUESE }
-            val otherLangSources =
-                sources.filter { CategorizedPlaylistCatalog.classifySourceSection(it) == PlaylistLanguageSection.OTHER_LANGUAGES }
-            val userCustomSources =
-                sources.filter { CategorizedPlaylistCatalog.classifySourceSection(it) == null }
-
-            if (userCustomSources.isNotEmpty()) {
-                item(key = "section_user_sources") {
-                    Text(
-                        text = "Minhas listas importadas (${userCustomSources.size})",
-                        style = MaterialTheme.typography.titleLarge,
-                        color = TextPrimary,
-                        modifier = Modifier.padding(top = 6.dp),
-                    )
-                }
-                items(userCustomSources, key = { it.id }) { source ->
-                    SourceCard(
-                        source = source,
-                        sectionBadge = null,
-                        isRefreshing = refreshingSourceId == source.id,
-                        onOpen = { onOpenSource(source.id) },
-                        onRefresh = { onRefreshSource(source.id) },
-                        onToggleAutoUpdate = { enabled -> onToggleAutoUpdate(source, enabled) },
-                        onDelete = { onDeleteSource(source.id) },
-                    )
-                }
-            }
-
-            if (ptSources.isNotEmpty()) {
-                item(key = "section_pt_sources") {
+        // Inline Channel Tester & Approval Section right inside ImportScreen
+        if (importedChannels.isNotEmpty()) {
+            item(key = "imported_channels_header") {
+                Surface(
+                    color = SlateSurface,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, CinemaBorder),
+                    modifier = Modifier.fillMaxWidth().testTag("import_triage_section"),
+                ) {
                     Column(
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.padding(top = 8.dp).testTag("import_section_portuguese"),
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -835,81 +995,419 @@ fun ImportScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Português • Subcategorias (${ptSources.size})",
+                                    text = "Canais importados (${importedChannels.size})",
                                     style = MaterialTheme.typography.titleLarge,
-                                    color = StatusOnline,
+                                    color = TextPrimary,
                                     fontWeight = FontWeight.Bold,
                                 )
                                 Text(
-                                    text = "Brasil, estados, Portugal, Filmes, Séries, Animação, Esportes, Notícias e Free-TV em PT/LEG",
+                                    text = "$onlineCount online • $uncheckedCount pendente(s) • $offlineCount offline",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = TextSecondary,
                                 )
                             }
                         }
-                        FilledTonalButton(
-                            onClick = { onLoadCategorizedSection(PlaylistLanguageSection.PORTUGUESE) },
-                            enabled = !isImporting,
-                            modifier = Modifier.fillMaxWidth().height(48.dp).tvFocusRing().testTag("load_all_pt_playlists_button"),
+
+                        if (batchProgress.isRunning) {
+                            val fraction =
+                                if (batchProgress.total > 0) batchProgress.completed.toFloat() / batchProgress.total.toFloat()
+                                else 0f
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = "Testando ${batchProgress.completed}/${batchProgress.total} • ${batchProgress.currentChannelName}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = ElectricCyan,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Text(
+                                        text = "${batchProgress.onlineCount} OK / ${batchProgress.offlineCount} OFF",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = StatusOnline,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                }
+                                LinearProgressIndicator(
+                                    progress = { fraction.coerceIn(0f, 1f) },
+                                    modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)),
+                                    color = ElectricCyan,
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedButton(
+                                        onClick = onToggleBatchPause,
+                                        modifier = Modifier.weight(1f).height(48.dp),
+                                    ) {
+                                        Icon(AppIcons.Pause, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text(if (batchProgress.isPaused) "Continuar" else "Pausar")
+                                    }
+                                    OutlinedButton(
+                                        onClick = onCancelBatchTest,
+                                        modifier = Modifier.weight(1f).height(48.dp),
+                                    ) {
+                                        Icon(AppIcons.Stop, contentDescription = null, modifier = Modifier.size(16.dp), tint = StatusOffline)
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Parar", color = StatusOffline)
+                                    }
+                                }
+                            }
+                        } else {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                FilledTonalButton(
+                                    onClick = {
+                                        onTestImportedChannels(selectedSourceFilterId, uncheckedCount > 0)
+                                    },
+                                    modifier = Modifier.weight(1f).height(48.dp).tvFocusRing().testTag("import_test_all_button"),
+                                ) {
+                                    Icon(AppIcons.Speed, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        text = if (uncheckedCount > 0) "Testar ($uncheckedCount)" else "Retestar todos",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                if (offlineCount > 0) {
+                                    OutlinedButton(
+                                        onClick = { onRemoveOfflineChannels(selectedSourceFilterId) },
+                                        modifier = Modifier.height(48.dp).tvFocusRing().testTag("import_remove_offline_button"),
+                                    ) {
+                                        Icon(AppIcons.CleaningServices, contentDescription = null, tint = StatusOffline, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Limpar OFF ($offlineCount)", color = StatusOffline, maxLines = 1)
+                                    }
+                                }
+                            }
+                        }
+
+                        OutlinedTextField(
+                            value = channelSearchQuery,
+                            onValueChange = {
+                                channelSearchQuery = it
+                                visibleLimit = 60
+                            },
+                            placeholder = { Text("Filtrar canais importados por nome ou grupo...") },
+                            leadingIcon = { Icon(AppIcons.Search, contentDescription = null, tint = ElectricCyan) },
+                            trailingIcon = {
+                                if (channelSearchQuery.isNotBlank()) {
+                                    IconButton(onClick = { channelSearchQuery = "" }) {
+                                        Icon(Icons.Filled.Close, contentDescription = "Limpar busca")
+                                    }
+                                }
+                            },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth().testTag("import_channel_search_input"),
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Icon(AppIcons.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text("Carregar todas as subcategorias em Português (${ptSources.size})", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            ImportStatusFilter.entries.forEach { st ->
+                                val selected = statusFilter == st
+                                val countLabel =
+                                    when (st) {
+                                        ImportStatusFilter.ALL -> "${importedChannels.size}"
+                                        ImportStatusFilter.ONLINE -> "$onlineCount"
+                                        ImportStatusFilter.UNCHECKED -> "$uncheckedCount"
+                                        ImportStatusFilter.OFFLINE -> "$offlineCount"
+                                    }
+                                FilterChip(
+                                    selected = selected,
+                                    onClick = {
+                                        statusFilter = st
+                                        visibleLimit = 60
+                                    },
+                                    label = { Text("${st.label} ($countLabel)") },
+                                    modifier = Modifier.testTag("import_status_filter_${st.name.lowercase()}"),
+                                )
+                            }
+                        }
+
+                        if (sources.size > 1) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                FilterChip(
+                                    selected = selectedSourceFilterId == null,
+                                    onClick = { selectedSourceFilterId = null },
+                                    label = { Text("Todas as fontes") },
+                                )
+                                sources.forEach { src ->
+                                    FilterChip(
+                                        selected = selectedSourceFilterId == src.id,
+                                        onClick = { selectedSourceFilterId = src.id },
+                                        label = { Text(src.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                    )
+                                }
+                            }
                         }
                     }
                 }
-                items(ptSources, key = { it.id }) { source ->
-                    SourceCard(
-                        source = source,
-                        sectionBadge = PlaylistLanguageSection.PORTUGUESE,
-                        isRefreshing = refreshingSourceId == source.id,
-                        onOpen = { onOpenSource(source.id) },
-                        onRefresh = { onRefreshSource(source.id) },
-                        onToggleAutoUpdate = { enabled -> onToggleAutoUpdate(source, enabled) },
-                        onDelete = { onDeleteSource(source.id) },
+            }
+
+            val visibleChannels = filteredImportedChannels.take(visibleLimit)
+            items(visibleChannels, key = { "imp_ch_${it.id}" }) { channel ->
+                ImportChannelTriageCard(
+                    channel = channel,
+                    isTesting = channel.id in testingChannelIds,
+                    customPlaylists = customPlaylists,
+                    activeTargetPlaylist = activeTargetPlaylist,
+                    onTest = { onTestSingleChannel(channel) },
+                    onPreview = { onPlayChannel(channel) },
+                    onAddToPlaylist = { playlistId ->
+                        onAddChannelToPlaylist(playlistId, channel, null)
+                    },
+                    onRequestCreatePlaylistForChannel = {
+                        pendingChannelForNewPlaylist = channel
+                    },
+                    onRemove = { onRemoveImportedChannel(channel) },
+                )
+            }
+
+            if (filteredImportedChannels.size > visibleLimit) {
+                item(key = "import_load_more_channels") {
+                    OutlinedButton(
+                        onClick = { visibleLimit += 80 },
+                        modifier = Modifier.fillMaxWidth().height(48.dp),
+                    ) {
+                        Text("Mostrar mais canais (${filteredImportedChannels.size - visibleLimit} restantes)")
+                    }
+                }
+            }
+        }
+
+        if (sources.isNotEmpty()) {
+            item(key = "section_user_sources") {
+                Text(
+                    text = "Fontes importadas (${sources.size})",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = TextPrimary,
+                    modifier = Modifier.padding(top = 6.dp),
+                )
+            }
+            items(sources, key = { it.id }) { source ->
+                SourceCard(
+                    source = source,
+                    sectionBadge = null,
+                    isRefreshing = refreshingSourceId == source.id,
+                    onOpen = { onOpenSource(source.id) },
+                    onRefresh = { onRefreshSource(source.id) },
+                    onToggleAutoUpdate = { enabled -> onToggleAutoUpdate(source, enabled) },
+                    onDelete = { onDeleteSource(source.id) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ImportChannelTriageCard(
+    channel: ChannelEntity,
+    isTesting: Boolean,
+    customPlaylists: List<CustomPlaylistEntity>,
+    activeTargetPlaylist: CustomPlaylistEntity?,
+    onTest: () -> Unit,
+    onPreview: () -> Unit,
+    onAddToPlaylist: (Long) -> Unit,
+    onRequestCreatePlaylistForChannel: () -> Unit,
+    onRemove: () -> Unit,
+) {
+    var showPlaylistMenu by remember { mutableStateOf(false) }
+
+    val (statusLabel, statusColor) =
+        when (channel.status) {
+            ChannelStatus.ONLINE ->
+                (channel.latencyMs?.let { "ONLINE ${it}ms" } ?: "ONLINE") to StatusOnline
+            ChannelStatus.OFFLINE -> "OFFLINE" to StatusOffline
+            ChannelStatus.UNVERIFIABLE -> "VERIFICAR NO PLAYER" to StatusUnverifiable
+            ChannelStatus.UNCHECKED -> "PENDENTE" to TextSecondary
+        }
+
+    Surface(
+        color = CardElevated,
+        shape = RoundedCornerShape(14.dp),
+        border =
+            BorderStroke(
+                1.dp,
+                when {
+                    channel.curationStatus == CurationStatus.ADDED -> StatusOnline.copy(alpha = 0.55f)
+                    channel.status == ChannelStatus.OFFLINE -> StatusOffline.copy(alpha = 0.4f)
+                    else -> CinemaBorder
+                },
+            ),
+        modifier = Modifier.fillMaxWidth().testTag("import_channel_card_${channel.id}"),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = channel.name,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = TextPrimary,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = channel.groupTitle.ifBlank { "Sem categoria" },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                if (channel.curationStatus == CurationStatus.ADDED) {
+                    Surface(
+                        color = StatusOnline.copy(alpha = 0.18f),
+                        shape = RoundedCornerShape(6.dp),
+                    ) {
+                        Text(
+                            text = "APROVADO",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = StatusOnline,
+                            fontWeight = FontWeight.ExtraBold,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                        )
+                    }
+                }
+
+                Surface(
+                    color = statusColor.copy(alpha = 0.16f),
+                    shape = RoundedCornerShape(6.dp),
+                ) {
+                    Text(
+                        text = statusLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = statusColor,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
                     )
                 }
             }
 
-            if (otherLangSources.isNotEmpty()) {
-                item(key = "section_other_lang_sources") {
-                    Column(
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.padding(top = 10.dp).testTag("import_section_other_languages"),
+            if (channel.status == ChannelStatus.OFFLINE && channel.statusReason.isNotBlank()) {
+                Text(
+                    text = channel.statusReason,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = StatusOffline,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedButton(
+                    onClick = onTest,
+                    enabled = !isTesting,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    modifier = Modifier.weight(1f).height(48.dp).tvFocusRing().testTag("import_test_channel_${channel.id}"),
+                ) {
+                    if (isTesting) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = ElectricCyan)
+                    } else {
+                        Icon(AppIcons.Speed, contentDescription = null, tint = ElectricCyan, modifier = Modifier.size(16.dp))
+                    }
+                    Spacer(Modifier.width(4.dp))
+                    Text(if (isTesting) "..." else "Testar", color = ElectricCyan, maxLines = 1)
+                }
+
+                OutlinedButton(
+                    onClick = onPreview,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    modifier = Modifier.weight(1f).height(48.dp).tvFocusRing().testTag("import_preview_channel_${channel.id}"),
+                ) {
+                    Icon(Icons.Filled.PlayArrow, contentDescription = null, tint = TextPrimary, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(2.dp))
+                    Text("Assistir", color = TextPrimary, maxLines = 1)
+                }
+
+                Box(modifier = Modifier.weight(1.25f)) {
+                    Button(
+                        onClick = {
+                            when {
+                                customPlaylists.isEmpty() -> onRequestCreatePlaylistForChannel()
+                                customPlaylists.size == 1 -> onAddToPlaylist(customPlaylists.first().id)
+                                activeTargetPlaylist != null -> showPlaylistMenu = true
+                                else -> showPlaylistMenu = true
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = StatusOnline, contentColor = Color.Black),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier.fillMaxWidth().height(48.dp).tvFocusRing().testTag("import_add_channel_${channel.id}"),
                     ) {
-                        Column {
-                            Text(
-                                text = "Outras Línguas (${otherLangSources.size})",
-                                style = MaterialTheme.typography.titleLarge,
-                                color = ElectricCyan,
-                                fontWeight = FontWeight.Bold,
-                            )
-                            Text(
-                                text = "Filmes, Séries, Esportes, Notícias, EUA, Argentina, Espanhol e índices globais separados do Português",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = TextSecondary,
+                        Icon(AppIcons.PlaylistAdd, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text =
+                                if (activeTargetPlaylist != null && customPlaylists.size == 1) "+ ${activeTargetPlaylist.name}"
+                                else "+ Playlist",
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+
+                    DropdownMenu(
+                        expanded = showPlaylistMenu,
+                        onDismissRequest = { showPlaylistMenu = false },
+                        modifier = Modifier.clip(RoundedCornerShape(10.dp)),
+                    ) {
+                        customPlaylists.forEach { pl ->
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = pl.name,
+                                        fontWeight = if (pl.id == activeTargetPlaylist?.id) FontWeight.Bold else FontWeight.Normal,
+                                    )
+                                },
+                                onClick = {
+                                    showPlaylistMenu = false
+                                    onAddToPlaylist(pl.id)
+                                },
+                                modifier = Modifier.testTag("import_pick_playlist_${pl.id}"),
                             )
                         }
-                        OutlinedButton(
-                            onClick = { onLoadCategorizedSection(PlaylistLanguageSection.OTHER_LANGUAGES) },
-                            enabled = !isImporting,
-                            modifier = Modifier.fillMaxWidth().height(48.dp).tvFocusRing().testTag("load_all_other_playlists_button"),
-                        ) {
-                            Icon(AppIcons.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text("Carregar todas em Outras Línguas (${otherLangSources.size})", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
+                        HorizontalDivider(color = CinemaBorder)
+                        DropdownMenuItem(
+                            text = { Text("+ Criar nova playlist", color = ElectricCyan, fontWeight = FontWeight.Bold) },
+                            onClick = {
+                                showPlaylistMenu = false
+                                onRequestCreatePlaylistForChannel()
+                            },
+                        )
                     }
                 }
-                items(otherLangSources, key = { it.id }) { source ->
-                    SourceCard(
-                        source = source,
-                        sectionBadge = PlaylistLanguageSection.OTHER_LANGUAGES,
-                        isRefreshing = refreshingSourceId == source.id,
-                        onOpen = { onOpenSource(source.id) },
-                        onRefresh = { onRefreshSource(source.id) },
-                        onToggleAutoUpdate = { enabled -> onToggleAutoUpdate(source, enabled) },
-                        onDelete = { onDeleteSource(source.id) },
+
+                IconButton(
+                    onClick = onRemove,
+                    modifier = Modifier.tvFocusRing().testTag("import_remove_channel_${channel.id}"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Delete,
+                        contentDescription = "Remover canal",
+                        tint = StatusOffline,
                     )
                 }
             }

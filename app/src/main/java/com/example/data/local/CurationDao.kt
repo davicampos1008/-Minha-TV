@@ -78,6 +78,12 @@ interface CurationDao {
     @Query("DELETE FROM servers WHERE id = :serverId")
     suspend fun deleteServerById(serverId: Long)
 
+    @Query("DELETE FROM servers")
+    suspend fun deleteAllServers()
+
+    @Query("DELETE FROM contents")
+    suspend fun deleteAllContents()
+
     // -------- Preset Catalog State & Debrid Configs & Schema Version --------
     @Query("SELECT * FROM preset_catalog_state WHERE id = 1 LIMIT 1")
     suspend fun getPresetCatalogState(): PresetCatalogStateEntity?

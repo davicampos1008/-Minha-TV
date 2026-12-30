@@ -2,6 +2,7 @@ package com.example
 
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
@@ -225,14 +226,28 @@ class SubtitlesAndMultiLinkLanguageTest {
             composeRule.onAllNodesWithTag("import_mode_multi_links").fetchSemanticsNodes().isNotEmpty()
         }
 
+        // Create a playlist easily right inside ImportScreen
+        composeRule.onNodeWithTag("import_quick_create_playlist_button").assertIsDisplayed().performClick()
+        composeRule.waitUntil(timeoutMillis = 5000) {
+            composeRule.onAllNodesWithTag("quick_create_playlist_name_input").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("quick_create_playlist_name_input").performTextReplacement("Minha TV Aprovada")
+        composeRule.onNodeWithTag("quick_create_playlist_confirm_button").performClick()
+        composeRule.waitUntil(timeoutMillis = 5000) {
+            composeRule.onAllNodesWithText("Minha TV Aprovada (0)").fetchSemanticsNodes().isNotEmpty()
+        }
+        if (composeRule.onAllNodesWithTag("snackbar_dismiss_button").fetchSemanticsNodes().isNotEmpty()) {
+            composeRule.onNodeWithTag("snackbar_dismiss_button").performClick()
+            composeRule.waitForIdle()
+        }
+
         // Switch to Lote .txt mode and test importing mixed-language inline channels with PT + LEG filter
         composeRule.onNodeWithTag("import_mode_multi_links").performClick()
-        composeRule.waitUntil(timeoutMillis = 6000) {
-            composeRule.onAllNodesWithTag("import_pick_txt_links_button").fetchSemanticsNodes().isNotEmpty()
-        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("import_screen_list").performScrollToNode(hasTestTag("import_pick_txt_links_button"))
         composeRule.onNodeWithTag("import_pick_txt_links_button").assertIsDisplayed()
-        composeRule.onNodeWithTag("import_screen_list").performScrollToNode(hasTestTag("import_public_iptv_pack_button"))
-        composeRule.onNodeWithTag("import_public_iptv_pack_button").assertIsDisplayed()
+        // Preloaded public pack button must NOT exist
+        assertTrue(composeRule.onAllNodesWithTag("import_public_iptv_pack_button").fetchSemanticsNodes().isEmpty())
 
         val mixedBatch =
             """
@@ -246,19 +261,19 @@ class SubtitlesAndMultiLinkLanguageTest {
         composeRule.onNodeWithTag("import_screen_list").performScrollToNode(hasTestTag("import_multi_links_input"))
         composeRule.onNodeWithTag("import_multi_links_input").performTextReplacement(mixedBatch)
         composeRule.onNodeWithTag("import_screen_list").performScrollToNode(hasTestTag("import_lang_filter_pt_and_subtitled"))
-        composeRule.onNodeWithTag("import_lang_filter_pt_and_subtitled").performClick()
+        composeRule.onNodeWithTag("import_lang_filter_pt_and_subtitled").performScrollTo().performClick()
         composeRule.onNodeWithTag("import_screen_list").performScrollToNode(hasTestTag("import_multi_links_button"))
         composeRule.onNodeWithTag("import_multi_links_button").performClick()
 
-        // Should land on ChannelsScreen with Record TV HD & Crunchyroll [LEG] (Fox News US filtered out!)
+        // Imported channels appear right inside ImportScreen (only 2: Fox News US filtered out by PT + LEG!)
         composeRule.waitUntil(timeoutMillis = 10000) {
-            composeRule.onAllNodesWithText("Record TV HD").fetchSemanticsNodes().isNotEmpty()
+            composeRule.onAllNodesWithTag("import_triage_section").fetchSemanticsNodes().isNotEmpty()
         }
+        composeRule.onNodeWithTag("import_screen_list").performScrollToNode(hasText("Canais importados (2)"))
+        composeRule.onNodeWithText("Canais importados (2)").assertIsDisplayed()
+        composeRule.onNodeWithTag("import_screen_list").performScrollToNode(hasText("Record TV HD"))
         composeRule.onNodeWithText("Record TV HD").assertIsDisplayed()
-        composeRule.onNodeWithTag("channel_lang_filter_subtitled_only").performScrollTo().performClick()
-        composeRule.waitUntil(timeoutMillis = 6000) {
-            composeRule.onAllNodesWithText("Crunchyroll [LEG]").fetchSemanticsNodes().isNotEmpty()
-        }
+        composeRule.onNodeWithTag("import_screen_list").performScrollToNode(hasText("Crunchyroll [LEG]"))
         composeRule.onNodeWithText("Crunchyroll [LEG]").assertIsDisplayed()
     }
 
@@ -381,34 +396,22 @@ class SubtitlesAndMultiLinkLanguageTest {
                 watchHistory = emptyList(),
             )
 
-        // Only 2 playlists exposed: "Minha Playlist" + single unified "Catálogo Geral"
-        assertEquals(2, unified.availablePlaylists.size)
-        assertTrue(unified.availablePlaylists.any { it.type == WatchPlaylistType.CUSTOM_PLAYLIST && it.name == "Minha Playlist" })
-        assertTrue(unified.availablePlaylists.any { it.type == WatchPlaylistType.UNIFIED_CATALOG && it.key == NetflixCatalogEngine.KEY_UNIFIED_CATALOG })
-
-        // Offline channel excluded, real VOD movie in MOVIE, live IPTV movie channel strictly in LIVE
+        // Watch Mode exposes ONLY approved user custom playlists (no unapproved raw sources or Catálogo Geral!)
+        assertEquals(1, unified.availablePlaylists.size)
+        assertTrue(unified.availablePlaylists.all { it.type == WatchPlaylistType.CUSTOM_PLAYLIST })
+        assertEquals("Minha Playlist", unified.availablePlaylists.first().name)
+        assertEquals(1, unified.allItems.size)
+        assertEquals("Meus Favoritos", unified.allItems.first().effectiveSubdivision)
         assertFalse(unified.allItems.any { it.title.contains("Quebrado") })
-        assertTrue(unified.movies.any { it.title.contains("Cidade de Deus") && it.category == WatchMediaCategory.MOVIE })
-        assertFalse(unified.movies.any { it.title.contains("CineBrasil") })
-        assertTrue(unified.liveChannels.any { it.title.contains("CineBrasil") && it.category == WatchMediaCategory.LIVE })
-        assertEquals(4, unified.verifiedFunctionalCount)
+        assertFalse(unified.allItems.any { it.title.contains("CNN") })
 
-        // Commercial Brazilian IPTV categories & normalized subdivisions
-        val cine = unified.liveChannels.first { it.title.contains("CineBrasil") }
-        assertEquals("Filmes & Séries", cine.effectiveSubdivision)
-        val globo = unified.liveChannels.first { it.title.contains("Globo") }
-        assertEquals("Canais Abertos", globo.effectiveSubdivision)
-        val cnn = unified.allItems.first { it.title.contains("CNN") }
-        assertEquals("Notícias", cnn.effectiveSubdivision)
-        assertFalse(cnn.isPortuguese)
-
-        // Custom playlist keeps its exact custom subdivision verbatim
-        val personal =
+        // When no approved custom playlists exist, Watch Mode returns a clean empty catalog
+        val emptyWatch =
             NetflixCatalogEngine.buildCatalog(
                 activeProfile = null,
-                selectedPlaylistKey = NetflixCatalogEngine.customPlaylistKey(10L),
-                customPlaylists = listOf(myPlaylist),
-                allPlaylistEntries = customEntries,
+                selectedPlaylistKey = null,
+                customPlaylists = emptyList(),
+                allPlaylistEntries = emptyList(),
                 importedSources = listOf(srcBr, srcMovies),
                 allChannels = channels,
                 allVodItems = listOf(vodMovie),
@@ -417,8 +420,8 @@ class SubtitlesAndMultiLinkLanguageTest {
                 myList = emptyList(),
                 watchHistory = emptyList(),
             )
-        assertEquals(1, personal.allItems.size)
-        assertEquals("Meus Favoritos", personal.allItems.first().effectiveSubdivision)
+        assertTrue(emptyWatch.availablePlaylists.isEmpty())
+        assertTrue(emptyWatch.allItems.isEmpty())
     }
 
     @Test
@@ -476,58 +479,64 @@ class SubtitlesAndMultiLinkLanguageTest {
         assertTrue(VodRepositoryParser.isM3uChannelVod("Big Buck Bunny (2008)", "Filmes", "https://cdn.example.com/bbb.mp4"))
         assertTrue(LegalVodCatalog.isLiveIptvSourceMistakenlyInVod("https://iptv-org.github.io/iptv/categories/movies.m3u", "iptv-org.github.io", "M3U VOD"))
 
-        // Multi-server VOD grouping merges identical titles across 2 servers into 1 item with selectable servers
-        val src1 = VodSourceEntity(id = 1L, name = "Servidor 1 • Cinema VOD (HD)", sourceUrl = LegalVodCatalog.SOURCE_PRIMARY_URL)
-        val src2 = VodSourceEntity(id = 2L, name = "Servidor 2 • Mirror VOD Alternativo", sourceUrl = LegalVodCatalog.SOURCE_MIRROR_URL)
-        val vods =
+        // Multi-server merging inside an approved custom playlist merges identical titles across 2 servers
+        val approvedPlaylist = CustomPlaylistEntity(id = 77L, name = "Meus Filmes")
+        val entries =
             listOf(
-                VodItemEntity(
-                    id = 1L,
-                    sourceId = 1L,
-                    title = "Sintel",
-                    rawTitle = "Sintel (2010) 1080p Dublado PT-BR",
+                PlaylistEntryWithChannel(
+                    entryId = 1L,
+                    playlistId = 77L,
+                    channelId = 1L,
+                    customName = "Sintel (2010) 1080p Dublado PT-BR",
+                    customGroup = "Filmes",
+                    customLogoUrl = "",
+                    sortOrder = 0,
                     url = "https://cdn1.example.com/sintel_pt.mp4",
-                    posterUrl = "",
-                    category = "Fantasia & Aventura",
-                    synopsis = "Curta animado.",
-                    mediaType = VodMediaType.MOVIE,
-                    linkKind = VodLinkKind.DIRECT_STREAM,
-                    year = "2010",
-                    quality = "1080p",
-                    seasonEpisode = "",
-                    fileSize = "PT-BR",
+                    tvgId = "",
+                    userAgent = "",
+                    referrer = "",
+                    status = ChannelStatus.ONLINE,
+                    statusReason = "OK",
+                    latencyMs = 90L,
+                    securityLevel = SecurityLevel.SAFE,
+                    securitySummary = "HTTPS",
+                    isFavorite = false,
+                    curationStatus = CurationStatus.ADDED,
                 ),
-                VodItemEntity(
-                    id = 2L,
-                    sourceId = 2L,
-                    title = "Sintel",
-                    rawTitle = "Sintel (2010) 720p Legendado",
+                PlaylistEntryWithChannel(
+                    entryId = 2L,
+                    playlistId = 77L,
+                    channelId = 2L,
+                    customName = "Sintel (2010) 720p Legendado",
+                    customGroup = "Filmes",
+                    customLogoUrl = "",
+                    sortOrder = 1,
                     url = "https://cdn2.example.com/sintel_leg.mp4",
-                    posterUrl = "",
-                    category = "Fantasia & Aventura",
-                    synopsis = "Curta animado.",
-                    mediaType = VodMediaType.MOVIE,
-                    linkKind = VodLinkKind.DIRECT_STREAM,
-                    year = "2010",
-                    quality = "720p",
-                    seasonEpisode = "",
-                    fileSize = "LEG",
+                    tvgId = "",
+                    userAgent = "",
+                    referrer = "",
+                    status = ChannelStatus.ONLINE,
+                    statusReason = "OK",
+                    latencyMs = 150L,
+                    securityLevel = SecurityLevel.SAFE,
+                    securitySummary = "HTTPS",
+                    isFavorite = false,
+                    curationStatus = CurationStatus.ADDED,
                 ),
             )
         val catalog =
             NetflixCatalogEngine.buildCatalog(
                 activeProfile = null,
-                selectedPlaylistKey = NetflixCatalogEngine.KEY_UNIFIED_CATALOG,
-                customPlaylists = emptyList(),
-                allPlaylistEntries = emptyList(),
+                selectedPlaylistKey = NetflixCatalogEngine.customPlaylistKey(77L),
+                customPlaylists = listOf(approvedPlaylist),
+                allPlaylistEntries = entries,
                 importedSources = emptyList(),
                 allChannels = emptyList(),
-                allVodItems = vods,
+                allVodItems = emptyList(),
                 curatedContents = emptyList(),
                 triageStreams = emptyList(),
                 myList = emptyList(),
                 watchHistory = emptyList(),
-                vodSources = listOf(src1, src2),
             )
         assertEquals(1, catalog.movies.size)
         val sintel = catalog.movies.first()

@@ -377,9 +377,13 @@ class NetflixAndCurationRobolectricTest {
         composeRule.onNodeWithTag("import_text_button").assertIsDisplayed().performClick()
 
         composeRule.waitUntil(timeoutMillis = 10000) {
-            composeRule.onAllNodesWithText("Globo Live HD").fetchSemanticsNodes().isNotEmpty()
+            composeRule.onAllNodesWithTag("import_triage_section").fetchSemanticsNodes().isNotEmpty()
         }
         dismissActiveSnackbarIfAny()
+        openAdmTab("adm_nav_channels")
+        composeRule.waitUntil(timeoutMillis = 6000) {
+            composeRule.onAllNodesWithTag("channels_lazy_list").fetchSemanticsNodes().isNotEmpty()
+        }
 
         // 3. Tap channel -> verify video, playlist+subdivision selectors, Funciona/Não funciona, AND channel list below are ALL present together
         composeRule.onNodeWithText("Globo Live HD").performClick()
