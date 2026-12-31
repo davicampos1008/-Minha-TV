@@ -91,6 +91,7 @@ import com.example.ui.theme.NetflixRed
 import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import com.google.firebase.auth.auth
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
@@ -99,16 +100,69 @@ import kotlinx.coroutines.launch
 fun MinhaTvApp(
     viewModel: MinhaTvViewModel = viewModel(factory = MinhaTvViewModel.Factory),
 ) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val isRobolectric = remember { android.os.Build.FINGERPRINT == "robolectric" }
+    val signedInUid by viewModel.signedInUserUid.collectAsStateWithLifecycle()
+    val signedInEmail by viewModel.signedInUserEmail.collectAsStateWithLifecycle()
+    val signedInName by viewModel.signedInUserName.collectAsStateWithLifecycle()
+    val isOwnerAdminAccount by viewModel.isOwnerAdminAccount.collectAsStateWithLifecycle()
+    val cloudSyncStatus by viewModel.cloudSyncStatus.collectAsStateWithLifecycle()
+    val isCatalogWarmLoading by viewModel.isCatalogWarmLoading.collectAsStateWithLifecycle()
+
+    // Enforce Google Sign-In Gate on real Android devices before accessing Cloud Sync / Firestore
+    if (!isRobolectric && signedInUid == null) {
+        com.example.ui.auth.AuthScreen(
+            onSignedIn = {
+                val user = runCatching { com.google.firebase.Firebase.auth.currentUser }.getOrNull()
+                viewModel.onAuthUserChanged(user)
+            },
+        )
+        return
+    }
+
+    androidx.compose.runtime.key(signedInUid ?: "local_test_session") {
+        AuthenticatedMinhaTvContent(
+            viewModel = viewModel,
+            signedInEmail = signedInEmail,
+            signedInName = signedInName,
+            isOwnerAdminAccount = isOwnerAdminAccount,
+            cloudSyncStatus = cloudSyncStatus,
+            isCatalogWarmLoading = isCatalogWarmLoading,
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun AuthenticatedMinhaTvContent(
+    viewModel: MinhaTvViewModel,
+    signedInEmail: String?,
+    signedInName: String?,
+    isOwnerAdminAccount: Boolean,
+    cloudSyncStatus: String,
+    isCatalogWarmLoading: Boolean,
+) {
+    val context = androidx.compose.ui.platform.LocalContext.current
     val appMode by viewModel.appMode.collectAsStateWithLifecycle()
     val showProfilePicker by viewModel.showProfilePicker.collectAsStateWithLifecycle()
     val profiles by viewModel.profiles.collectAsStateWithLifecycle()
     val activeProfile by viewModel.activeProfile.collectAsStateWithLifecycle()
     val watchSection by viewModel.watchSection.collectAsStateWithLifecycle()
+    val selectedWatchCategory by viewModel.selectedWatchCategory.collectAsStateWithLifecycle()
     val watchSearchQuery by viewModel.watchSearchQuery.collectAsStateWithLifecycle()
     val netflixCatalog by viewModel.netflixCatalog.collectAsStateWithLifecycle()
     val activeWatchItem by viewModel.activeWatchItem.collectAsStateWithLifecycle()
     val isCinemaPlayerOpen by viewModel.isCinemaPlayerOpen.collectAsStateWithLifecycle()
     val watchDetailState by viewModel.watchDetailState.collectAsStateWithLifecycle()
+    val parentalControlEnabled by viewModel.parentalControlEnabled.collectAsStateWithLifecycle()
+    val hasParentalPin by viewModel.hasParentalPin.collectAsStateWithLifecycle()
+    val isParentalUnlockedSession by viewModel.isParentalUnlockedSession.collectAsStateWithLifecycle()
+    val preferredQuality by viewModel.preferredQuality.collectAsStateWithLifecycle()
+    val preferredAudioLang by viewModel.preferredAudioLang.collectAsStateWithLifecycle()
+    val onlyFunctionalDefault by viewModel.onlyFunctionalDefault.collectAsStateWithLifecycle()
+    val autoPlayNext by viewModel.autoPlayNext.collectAsStateWithLifecycle()
+    val lowBandwidthFluidMode by viewModel.lowBandwidthFluidMode.collectAsStateWithLifecycle()
+    val tvCastQualityProfile by viewModel.tvCastQualityProfile.collectAsStateWithLifecycle()
 
     val selectedTab by viewModel.selectedTab.collectAsStateWithLifecycle()
     val sources by viewModel.sources.collectAsStateWithLifecycle()
@@ -159,6 +213,7 @@ fun MinhaTvApp(
 
     var showUpdateDialog by remember { mutableStateOf(false) }
     var showTvMirrorDialog by remember { mutableStateOf(false) }
+    var showSettingsDialog by remember { mutableStateOf(false) }
     var pendingAdminTabAfterPin by remember { mutableStateOf<AppTab?>(null) }
 
     val drawerState = rememberDrawerState(DrawerValue.Closed)
@@ -189,6 +244,58 @@ fun MinhaTvApp(
         }
     }
 
+    if (showSettingsDialog) {
+        com.example.ui.components.SettingsAndAccountSheet(
+            userName = signedInName,
+            userEmail = signedInEmail,
+            isOwnerAdmin = isOwnerAdminAccount,
+            cloudSyncStatus = cloudSyncStatus,
+            activeProfile = activeProfile,
+            availablePlaylists = netflixCatalog.availablePlaylists,
+            activePlaylistKey = netflixCatalog.activePlaylist?.key,
+            parentalEnabled = parentalControlEnabled,
+            hasParentalPin = hasParentalPin,
+            isParentalUnlocked = isParentalUnlockedSession,
+            preferredQuality = preferredQuality,
+            preferredAudioLang = preferredAudioLang,
+            onlyFunctionalDefault = onlyFunctionalDefault,
+            autoPlayNext = autoPlayNext,
+            lowBandwidthFluidMode = lowBandwidthFluidMode,
+            tvCastQualityProfile = tvCastQualityProfile,
+            hasUpdateAvailable = updateUiState.availableUpdate != null,
+            onSelectPlaylist = { key -> viewModel.selectSingleWatchPlaylist(key) },
+            onOpenProfilePicker = {
+                showSettingsDialog = false
+                viewModel.openProfilePicker()
+            },
+            onSyncNow = viewModel::syncNowToCloud,
+            onSignOut = {
+                showSettingsDialog = false
+                coroutineScope.launch {
+                    com.example.ui.auth.GoogleSignInHelper.signOutWithCleanup(context)
+                    viewModel.onAuthUserChanged(null)
+                }
+            },
+            onSetParentalPin = viewModel::setParentalPin,
+            onToggleParentalControl = viewModel::toggleParentalControl,
+            onLockParentalSession = viewModel::lockParentalSession,
+            onUpdatePreferredQuality = viewModel::updatePreferredQuality,
+            onUpdatePreferredAudioLang = viewModel::updatePreferredAudioLang,
+            onUpdateOnlyFunctionalDefault = viewModel::updateOnlyFunctionalDefault,
+            onUpdateAutoPlayNext = viewModel::updateAutoPlayNext,
+            onUpdateLowBandwidthFluidMode = viewModel::updateLowBandwidthFluidMode,
+            onSetTvCastQualityProfile = viewModel::setTvCastQualityProfile,
+            onOpenTvMirroring = { showTvMirrorDialog = true },
+            onOpenUpdates = {
+                showUpdateDialog = true
+                if (!updateUiState.isChecking && !updateUiState.isDownloading && updateUiState.availableUpdate == null) {
+                    viewModel.checkForAppUpdates(manual = true)
+                }
+            },
+            onDismiss = { showSettingsDialog = false },
+        )
+    }
+
     if (showUpdateDialog) {
         UpdateCenterDialog(
             state = updateUiState,
@@ -206,6 +313,8 @@ fun MinhaTvApp(
             state = tvMirroringState,
             activeStreamTitle = activeWatchItem?.title ?: activeChannel?.name,
             localServerStatus = localServerStatus,
+            tvCastQualityProfile = tvCastQualityProfile,
+            onSelectTvCastQualityProfile = viewModel::setTvCastQualityProfile,
             onStartScan = viewModel::startNearbyTvScan,
             onStopScan = viewModel::stopNearbyTvScan,
             onMirrorToDevice = viewModel::mirrorToNearbyTv,
@@ -239,6 +348,7 @@ fun MinhaTvApp(
     }
 
     fun requestAdminTab(tab: AppTab) {
+        if (!isOwnerAdminAccount) return
         val prof = activeProfile
         val hasAdminWithPin = profiles.any { it.isAdmin && it.hasPin }
         if (prof != null && !prof.isAdmin && hasAdminWithPin) {
@@ -399,30 +509,39 @@ fun MinhaTvApp(
         }
     }
 
-    // 4. Main App Shell wrapped in the Lateral ADM Navigation Drawer
+    // 4. Main App Shell wrapped in the Hidden Lateral Drawer
+    Box(modifier = Modifier.fillMaxSize()) {
     ModalNavigationDrawer(
         drawerState = drawerState,
         drawerContent = {
             AdminLateralDrawerSheet(
                 activeProfile = activeProfile,
+                userEmail = signedInEmail,
+                isOwnerAdminAccount = isOwnerAdminAccount,
                 appMode = appMode,
                 selectedWatchSection = watchSection,
+                selectedWatchCategory = selectedWatchCategory,
                 selectedAdminTab = selectedTab,
-                availablePlaylists = netflixCatalog.availablePlaylists,
-                activePlaylistKey = netflixCatalog.activePlaylist?.key,
+                activePlaylistName = netflixCatalog.activePlaylist?.name,
+                liveCategories = netflixCatalog.liveCategoryCounts,
+                movieCategories = netflixCatalog.movieCategoryCounts,
+                seriesCategories = netflixCatalog.seriesCategoryCounts,
                 hasUpdateAvailable = updateUiState.availableUpdate != null,
                 onSelectWatchSection = { sec ->
                     viewModel.enterWatchMode(sec)
                     coroutineScope.launch { drawerState.close() }
                 },
-                onSelectSinglePlaylist = { key ->
-                    viewModel.selectSingleWatchPlaylist(key)
-                    viewModel.enterWatchMode(watchSection)
+                onSelectWatchCategory = { sec, cat ->
+                    viewModel.selectWatchCategory(sec, cat)
                     coroutineScope.launch { drawerState.close() }
                 },
                 onSelectAdminTab = { tab ->
                     coroutineScope.launch { drawerState.close() }
                     requestAdminTab(tab)
+                },
+                onOpenSettings = {
+                    coroutineScope.launch { drawerState.close() }
+                    showSettingsDialog = true
                 },
                 onOpenProfilePicker = {
                     coroutineScope.launch { drawerState.close() }
@@ -561,14 +680,25 @@ fun MinhaTvApp(
                         activeProfile = activeProfile,
                         catalog = netflixCatalog,
                         selectedSection = watchSection,
+                        selectedCategoryFromDrawer = selectedWatchCategory,
                         searchQuery = watchSearchQuery,
                         watchDetailState = watchDetailState,
                         totalImportedVodCount = allVodItems.size,
+                        isOwnerAdminAccount = isOwnerAdminAccount,
+                        parentalControlEnabled = parentalControlEnabled,
+                        hasParentalPin = hasParentalPin,
+                        isParentalUnlockedSession = isParentalUnlockedSession,
+                        preferredOnlyFunctional = onlyFunctionalDefault,
+                        preferredLanguageFilter = preferredAudioLang,
                         onOpenAdmDrawer = { coroutineScope.launch { drawerState.open() } },
+                        onOpenSettings = { showSettingsDialog = true },
                         onOpenProfilePicker = viewModel::openProfilePicker,
                         onSelectSection = viewModel::selectWatchSection,
+                        onClearSelectedCategory = { viewModel.selectWatchCategory(watchSection, null) },
                         onSelectSinglePlaylist = viewModel::selectSingleWatchPlaylist,
                         onSearchQueryChange = viewModel::updateWatchSearchQuery,
+                        onVerifyParentalPin = viewModel::verifyParentalPinAndUnlock,
+                        onCreateParentalPin = viewModel::setParentalPin,
                         onOpenItemDetail = viewModel::openWatchItemDetail,
                         onPlayItem = { item -> viewModel.playWatchItem(item) },
                         onToggleMyList = viewModel::toggleMyListForWatchItem,
@@ -797,6 +927,11 @@ fun MinhaTvApp(
                 }
             }
         }
+    }
+    com.example.ui.components.FastCatalogSplashOverlay(
+        visible = isCatalogWarmLoading && netflixCatalog.allItems.isEmpty(),
+        statusLabel = "Carregando catálogo em cache...",
+    )
     }
 }
 

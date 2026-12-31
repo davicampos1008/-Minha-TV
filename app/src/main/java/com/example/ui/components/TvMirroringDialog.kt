@@ -71,6 +71,8 @@ fun TvMirroringDialog(
     state: TvMirroringUiState,
     activeStreamTitle: String?,
     localServerStatus: LocalServerStatus = LocalServerStatus(),
+    tvCastQualityProfile: com.example.domain.TvCastQualityProfile = com.example.domain.TvCastQualityProfile.AUTO_ADAPTIVE,
+    onSelectTvCastQualityProfile: (com.example.domain.TvCastQualityProfile) -> Unit = {},
     onStartScan: () -> Unit,
     onStopScan: () -> Unit,
     onMirrorToDevice: (NearbyTvDevice) -> Unit,
@@ -397,6 +399,43 @@ fun TvMirroringDialog(
                                     color = SilverMuted,
                                     style = MaterialTheme.typography.labelSmall,
                                 )
+                            }
+                        }
+
+                        // Adaptive Fluid Streaming Profile for slow or fast internet
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = "Modo de fluidez e qualidade na TV:",
+                                color = TextPrimary,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                listOf(
+                                    com.example.domain.TvCastQualityProfile.LOW_BANDWIDTH_FLUID to "Net Lenta",
+                                    com.example.domain.TvCastQualityProfile.AUTO_ADAPTIVE to "Fluido Auto",
+                                    com.example.domain.TvCastQualityProfile.HIGH_QUALITY to "Máxima",
+                                ).forEach { (prof, shortName) ->
+                                    val selected = tvCastQualityProfile == prof
+                                    OutlinedButton(
+                                        onClick = { onSelectTvCastQualityProfile(prof) },
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                                        border = BorderStroke(1.dp, if (selected) ElectricCyan else CinemaBorder),
+                                        shape = RoundedCornerShape(8.dp),
+                                        modifier = Modifier.weight(1f).height(48.dp).testTag("tv_cast_profile_${prof.name.lowercase()}"),
+                                    ) {
+                                        Text(
+                                            text = shortName,
+                                            color = if (selected) ElectricCyan else SilverMuted,
+                                            fontSize = 11.sp,
+                                            fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.Medium,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
                             }
                         }
 

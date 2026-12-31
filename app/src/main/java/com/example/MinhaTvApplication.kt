@@ -141,6 +141,12 @@ class AppContainer(application: Application) {
             scope = appScope,
         )
     }
+    val cloudSyncRepository: com.example.data.cloud.CloudSyncRepository by lazy {
+        com.example.data.cloud.CloudSyncRepository(context = application)
+    }
+    val catalogSnapshotCache: com.example.domain.CatalogSnapshotCache by lazy {
+        com.example.domain.CatalogSnapshotCache(context = application)
+    }
 }
 
 class MinhaTvApplication : Application(), coil.ImageLoaderFactory {
@@ -155,6 +161,8 @@ class MinhaTvApplication : Application(), coil.ImageLoaderFactory {
     override fun newImageLoader(): coil.ImageLoader {
         val imageClient =
             OkHttpClient.Builder()
+                .connectTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
+                .readTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
                 .followRedirects(true)
                 .followSslRedirects(true)
                 .addInterceptor { chain ->
@@ -172,7 +180,19 @@ class MinhaTvApplication : Application(), coil.ImageLoaderFactory {
                 .build()
         return coil.ImageLoader.Builder(this)
             .okHttpClient(imageClient)
-            .crossfade(true)
+            .memoryCache {
+                coil.memory.MemoryCache.Builder(this)
+                    .maxSizePercent(0.22)
+                    .build()
+            }
+            .diskCache {
+                coil.disk.DiskCache.Builder()
+                    .directory(cacheDir.resolve("coil_poster_cache"))
+                    .maxSizeBytes(64L * 1024L * 1024L)
+                    .build()
+            }
+            .allowRgb565(true)
+            .crossfade(160)
             .respectCacheHeaders(false)
             .build()
     }

@@ -213,9 +213,46 @@ class MinhaTvPlayerEngine(
             }
         }
 
+    private var trackSelectorRef: DefaultTrackSelector? = null
+
+    fun applyNetworkFluidityProfile(
+        lowBandwidthFluid: Boolean,
+        preferredQuality: String = "AUTO",
+    ) {
+        val selector = trackSelectorRef ?: return
+        val builder =
+            selector.buildUponParameters()
+                .setAllowVideoMixedMimeTypeAdaptiveness(true)
+                .setAllowAudioMixedMimeTypeAdaptiveness(true)
+                .setExceedVideoConstraintsIfNecessary(true)
+                .setForceLowestBitrate(false)
+
+        when {
+            lowBandwidthFluid -> {
+                builder
+                    .setMaxVideoSize(1280, 720)
+                    .setMaxVideoBitrate(2_400_000)
+            }
+            preferredQuality.equals("720P", ignoreCase = true) -> {
+                builder
+                    .setMaxVideoSize(1280, 720)
+                    .setMaxVideoBitrate(3_800_000)
+            }
+            preferredQuality.equals("1080P", ignoreCase = true) -> {
+                builder
+                    .setMaxVideoSize(1920, 1080)
+                    .setMaxVideoBitrate(8_500_000)
+            }
+            else -> {
+                builder.clearVideoSizeConstraints().setMaxVideoBitrate(Int.MAX_VALUE)
+            }
+        }
+        selector.parameters = builder.build()
+    }
+
     fun getOrCreatePlayer(): ExoPlayer {
         exoPlayer?.let { return it }
-        // Anti-stutter streaming buffer (20s–60s ahead + 10s back-buffer) with hardware/software decoder fallback
+        // Fast-start + anti-freeze adaptive buffer (1s initial playback, 2.5s rebuffer, up to 50s ahead + 10s back-buffer)
         val renderersFactory =
             DefaultRenderersFactory(context)
                 .setEnableDecoderFallback(true)
@@ -231,13 +268,14 @@ class MinhaTvPlayerEngine(
                         .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
                         .build()
             }
+        trackSelectorRef = trackSelector
         val loadControl =
             DefaultLoadControl.Builder()
                 .setBufferDurationsMs(
-                    20_000,
-                    60_000,
-                    1_500,
-                    4_000,
+                    15_000,
+                    50_000,
+                    1_000,
+                    2_500,
                 )
                 .setBackBuffer(10_000, true)
                 .setPrioritizeTimeOverSizeThresholds(true)

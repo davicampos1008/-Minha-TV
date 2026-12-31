@@ -1,0 +1,291 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- GLOBAL HARDENED HELPERS ---
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        ('email' in request.auth.token &&
+          'email_verified' in request.auth.token &&
+          request.auth.token.email == 'nygames92@gmail.com' &&
+          request.auth.token.email_verified == true) ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    function isOptionalString(data, field, maxLen) {
+      return !(field in data) || data[field] == null || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isOptionalBool(data, field) {
+      return !(field in data) || data[field] == null || (data[field] is bool);
+    }
+
+    // --- VALIDATION BLUEPRINTS ---
+
+    function isValidUserAccount(data, userId) {
+      return data.userId is string &&
+        data.userId == userId &&
+        data.userId == request.auth.uid &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 180 &&
+        isOptionalString(data, 'photoUrl', 600) &&
+        isOptionalString(data, 'activePlaylistKey', 128) &&
+        (!('preferredAudioLang' in data) || data.preferredAudioLang == null || data.preferredAudioLang in ['PT_AND_SUBTITLED', 'PORTUGUESE_ONLY', 'SUBTITLED_ONLY', 'ALL', 'OTHER_ONLY']) &&
+        (!('preferredQuality' in data) || data.preferredQuality == null || data.preferredQuality in ['AUTO', '4K', '1080P', '720P']) &&
+        isOptionalBool(data, 'onlyFunctionalDefault') &&
+        isOptionalBool(data, 'autoPlayNext') &&
+        isOptionalBool(data, 'parentalControlEnabled') &&
+        isOptionalString(data, 'parentalPinHash', 128) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidCloudFavorite(data) {
+      return data.itemKey is string && data.itemKey.size() >= 1 && data.itemKey.size() <= 180 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 240 &&
+        data.mediaCategory is string && data.mediaCategory in ['LIVE', 'MOVIE', 'SERIES'] &&
+        isOptionalString(data, 'posterUrl', 1000) &&
+        isOptionalString(data, 'groupTitle', 160) &&
+        isOptionalString(data, 'streamUrl', 1500) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidCloudWatchHistory(data) {
+      return data.itemKey is string && data.itemKey.size() >= 1 && data.itemKey.size() <= 180 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 240 &&
+        data.mediaCategory is string && data.mediaCategory in ['LIVE', 'MOVIE', 'SERIES'] &&
+        isOptionalString(data, 'posterUrl', 1000) &&
+        isOptionalString(data, 'streamUrl', 1500) &&
+        data.positionMs is int && data.positionMs >= 0 && data.positionMs <= 86400000 &&
+        data.durationMs is int && data.durationMs >= 0 && data.durationMs <= 86400000 &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidCloudProfile(data) {
+      return data.name is string && data.name.size() >= 1 && data.name.size() <= 60 &&
+        data.avatarKey is string && data.avatarKey.size() >= 1 && data.avatarKey.size() <= 40 &&
+        data.accentColorHex is string && data.accentColorHex.size() >= 4 && data.accentColorHex.size() <= 16 &&
+        data.kidsMode is bool &&
+        isOptionalString(data, 'preferredPlaylistName', 120) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidCloudPlaylist(data) {
+      return data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        isOptionalString(data, 'epgUrl', 1000) &&
+        isOptionalString(data, 'divisionsCsv', 2000) &&
+        data.itemCount is int && data.itemCount >= 0 && data.itemCount <= 500000 &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    // --- READ-ONLY ADMIN DIRECTORY (NO CLIENT WRITES) ---
+
+    match /admins/{adminUid} {
+      allow get: if isSignedIn() && isValidId(adminUid) && request.auth.uid == adminUid;
+      allow list, create, update, delete: if false;
+    }
+
+    // --- PRIVATE USER ACCOUNT & SUBCOLLECTIONS ---
+
+    match /users/{userId} {
+      // Strictly owner-only get (PII isolated; list forbidden to prevent user scraping)
+      allow get: if isSignedIn() && isValidId(userId) && isOwner(userId);
+      allow list: if false;
+
+      allow create: if isSignedIn() &&
+        isValidId(userId) &&
+        isOwner(userId) &&
+        incoming().keys().hasAll(['userId', 'displayName', 'email', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly([
+          'userId', 'displayName', 'email', 'photoUrl', 'activePlaylistKey',
+          'preferredAudioLang', 'preferredQuality', 'onlyFunctionalDefault',
+          'autoPlayNext', 'parentalControlEnabled', 'parentalPinHash',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidUserAccount(incoming(), userId);
+
+      allow update: if isSignedIn() &&
+        isValidId(userId) &&
+        isValidUserAccount(incoming(), userId) && (
+          isAdmin() || (
+            isOwner(userId) &&
+            incoming().userId == existing().userId &&
+            incoming().createdAt == existing().createdAt &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName', 'email', 'photoUrl', 'activePlaylistKey',
+              'preferredAudioLang', 'preferredQuality', 'onlyFunctionalDefault',
+              'autoPlayNext', 'parentalControlEnabled', 'parentalPinHash', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isSignedIn() && isValidId(userId) && isOwner(userId);
+
+      // Cloud Favorites / My List
+      match /favorites/{itemId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(itemId) && isOwner(userId);
+        allow list: if isSignedIn() && isValidId(userId) && isOwner(userId);
+
+        allow create: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(itemId) &&
+          isOwner(userId) &&
+          incoming().keys().hasAll(['itemKey', 'title', 'mediaCategory', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly([
+            'itemKey', 'title', 'mediaCategory', 'posterUrl', 'groupTitle',
+            'streamUrl', 'createdAt', 'updatedAt'
+          ]) &&
+          isValidCloudFavorite(incoming());
+
+        allow update: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(itemId) &&
+          isValidCloudFavorite(incoming()) && (
+            isAdmin() || (
+              isOwner(userId) &&
+              incoming().createdAt == existing().createdAt &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'itemKey', 'title', 'mediaCategory', 'posterUrl', 'groupTitle',
+                'streamUrl', 'updatedAt'
+              ])
+            )
+          );
+
+        allow delete: if isSignedIn() && isValidId(userId) && isValidId(itemId) && isOwner(userId);
+      }
+
+      // Cloud Watch History / Continue Watching
+      match /watchHistory/{itemId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(itemId) && isOwner(userId);
+        allow list: if isSignedIn() && isValidId(userId) && isOwner(userId);
+
+        allow create: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(itemId) &&
+          isOwner(userId) &&
+          incoming().keys().hasAll(['itemKey', 'title', 'mediaCategory', 'positionMs', 'durationMs', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly([
+            'itemKey', 'title', 'mediaCategory', 'posterUrl', 'streamUrl',
+            'positionMs', 'durationMs', 'createdAt', 'updatedAt'
+          ]) &&
+          isValidCloudWatchHistory(incoming());
+
+        allow update: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(itemId) &&
+          isValidCloudWatchHistory(incoming()) && (
+            isAdmin() || (
+              isOwner(userId) &&
+              incoming().createdAt == existing().createdAt &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'itemKey', 'title', 'mediaCategory', 'posterUrl', 'streamUrl',
+                'positionMs', 'durationMs', 'updatedAt'
+              ])
+            )
+          );
+
+        allow delete: if isSignedIn() && isValidId(userId) && isValidId(itemId) && isOwner(userId);
+      }
+
+      // Cloud Viewer Profiles
+      match /profiles/{profileId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(profileId) && isOwner(userId);
+        allow list: if isSignedIn() && isValidId(userId) && isOwner(userId);
+
+        allow create: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(profileId) &&
+          isOwner(userId) &&
+          incoming().keys().hasAll(['name', 'avatarKey', 'accentColorHex', 'kidsMode', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly([
+            'name', 'avatarKey', 'accentColorHex', 'kidsMode',
+            'preferredPlaylistName', 'createdAt', 'updatedAt'
+          ]) &&
+          isValidCloudProfile(incoming());
+
+        allow update: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(profileId) &&
+          isValidCloudProfile(incoming()) && (
+            isAdmin() || (
+              isOwner(userId) &&
+              incoming().createdAt == existing().createdAt &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'name', 'avatarKey', 'accentColorHex', 'kidsMode',
+                'preferredPlaylistName', 'updatedAt'
+              ])
+            )
+          );
+
+        allow delete: if isSignedIn() && isValidId(userId) && isValidId(profileId) && isOwner(userId);
+      }
+
+      // Cloud Playlists Metadata
+      match /playlists/{playlistId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(playlistId) && isOwner(userId);
+        allow list: if isSignedIn() && isValidId(userId) && isOwner(userId);
+
+        allow create: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(playlistId) &&
+          isOwner(userId) &&
+          incoming().keys().hasAll(['name', 'itemCount', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly([
+            'name', 'epgUrl', 'divisionsCsv', 'itemCount', 'createdAt', 'updatedAt'
+          ]) &&
+          isValidCloudPlaylist(incoming());
+
+        allow update: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(playlistId) &&
+          isValidCloudPlaylist(incoming()) && (
+            isAdmin() || (
+              isOwner(userId) &&
+              incoming().createdAt == existing().createdAt &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'name', 'epgUrl', 'divisionsCsv', 'itemCount', 'updatedAt'
+              ])
+            )
+          );
+
+        allow delete: if isSignedIn() && isValidId(userId) && isValidId(playlistId) && isOwner(userId);
+      }
+    }
+  }
+}

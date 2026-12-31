@@ -73,6 +73,7 @@ import com.example.ui.theme.TextPrimary
 fun IptvChannelsGuideView(
     playlistName: String,
     channels: List<WatchMediaItem>,
+    externalSelectedCategory: String? = null,
     onPlayChannel: (WatchMediaItem) -> Unit,
     onToggleMyList: (WatchMediaItem) -> Unit,
     onOpenInfo: (WatchMediaItem) -> Unit,
@@ -86,7 +87,7 @@ fun IptvChannelsGuideView(
                 .sortedByDescending { it.value.size }
                 .map { it.key to it.value.size }
         }
-    var selectedCategory by remember(playlistName) { mutableStateOf<String?>(null) }
+    var selectedCategory by remember(playlistName, externalSelectedCategory) { mutableStateOf(externalSelectedCategory) }
     var liveQuery by remember(playlistName) { mutableStateOf("") }
     var showCompactFilter by remember(playlistName) { mutableStateOf(false) }
 
@@ -705,6 +706,7 @@ fun IptvChannelGuideRow(
 @Composable
 fun HomeLiveTvGuideStrip(
     channels: List<WatchMediaItem>,
+    title: String = "Canais Mais Famosos",
     onPlayChannel: (WatchMediaItem) -> Unit,
     onToggleMyList: (WatchMediaItem) -> Unit,
     onOpenInfo: (WatchMediaItem) -> Unit,
@@ -737,7 +739,7 @@ fun HomeLiveTvGuideStrip(
                     )
                 }
                 Text(
-                    text = "Guia de Canais Ao Vivo",
+                    text = title,
                     style = MaterialTheme.typography.titleMedium,
                     color = TextPrimary,
                     fontWeight = FontWeight.Bold,

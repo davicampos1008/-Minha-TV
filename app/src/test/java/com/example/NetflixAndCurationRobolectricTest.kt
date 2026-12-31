@@ -299,9 +299,13 @@ class NetflixAndCurationRobolectricTest {
             composeRule.onAllNodesWithTag("adm_menu_button").fetchSemanticsNodes().isNotEmpty()
         }
 
-        // Open lateral ADM drawer -> navigate to Estúdio de Curadoria
+        // Open lateral drawer -> expand exclusive Owner ADM menu -> navigate to Estúdio de Curadoria
         composeRule.onNodeWithTag("adm_menu_button").performClick()
         composeRule.waitForIdle()
+        if (composeRule.onAllNodesWithTag("adm_nav_curation").fetchSemanticsNodes().isEmpty()) {
+            composeRule.onNodeWithTag("owner_adm_menu_toggle").performScrollTo().performClick()
+            composeRule.waitForIdle()
+        }
         composeRule.onNodeWithTag("adm_nav_curation").performScrollTo().performClick()
         composeRule.waitUntil(timeoutMillis = 5000) {
             composeRule.onAllNodesWithText("ADM • Curadoria").fetchSemanticsNodes().isNotEmpty()
@@ -329,6 +333,11 @@ class NetflixAndCurationRobolectricTest {
             composeRule.onNodeWithTag("adm_menu_button").performClick()
             composeRule.mainClock.advanceTimeBy(300)
             composeRule.waitForIdle()
+            if (composeRule.onAllNodesWithTag(navTag).fetchSemanticsNodes().isEmpty()) {
+                composeRule.onNodeWithTag("owner_adm_menu_toggle").performScrollTo().performClick()
+                composeRule.mainClock.advanceTimeBy(250)
+                composeRule.waitForIdle()
+            }
             composeRule.onNodeWithTag(navTag).performScrollTo().performClick()
             composeRule.mainClock.advanceTimeBy(350)
             composeRule.waitForIdle()

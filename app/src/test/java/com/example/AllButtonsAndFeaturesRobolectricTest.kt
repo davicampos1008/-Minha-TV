@@ -75,6 +75,11 @@ class AllButtonsAndFeaturesRobolectricTest {
             composeRule.onNodeWithTag("adm_menu_button").performClick()
             composeRule.mainClock.advanceTimeBy(300)
             composeRule.waitForIdle()
+            if (composeRule.onAllNodesWithTag(admNavTag).fetchSemanticsNodes().isEmpty()) {
+                composeRule.onNodeWithTag("owner_adm_menu_toggle").performScrollTo().performClick()
+                composeRule.mainClock.advanceTimeBy(250)
+                composeRule.waitForIdle()
+            }
             composeRule.onNodeWithTag(admNavTag).performScrollTo().performClick()
             composeRule.mainClock.advanceTimeBy(350)
             composeRule.waitForIdle()

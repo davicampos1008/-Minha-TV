@@ -54,10 +54,18 @@ data class LocalServerStatus(
     fun proxyUrlForStream(streamId: Long): String = "http://127.0.0.1:$port/proxy?streamId=$streamId"
 }
 
+enum class TvCastQualityProfile(val label: String, val maxBitrateKbps: Int, val targetBufferSec: Int) {
+    AUTO_ADAPTIVE("Automático (Fluido + Qualidade)", 4500, 35),
+    LOW_BANDWIDTH_FLUID("Internet Lenta (Anti-Travamento)", 1800, 50),
+    HIGH_QUALITY("Máxima Qualidade (FHD / 4K)", 12000, 28),
+}
+
 data class TvCastStreamInfo(
     val title: String = "",
     val streamUrl: String = "",
     val groupTitle: String = "",
+    val fallbackUrls: List<String> = emptyList(),
+    val qualityProfile: TvCastQualityProfile = TvCastQualityProfile.AUTO_ADAPTIVE,
     val updatedAtMs: Long = 0L,
 )
 
@@ -93,22 +101,65 @@ class LocalPlaylistServer(
     @Volatile
     private var activeTvStream: TvCastStreamInfo = TvCastStreamInfo()
 
+    @Volatile
+    private var castQualityProfile: TvCastQualityProfile = TvCastQualityProfile.AUTO_ADAPTIVE
+
+    fun setCastQualityProfile(profile: TvCastQualityProfile) {
+        castQualityProfile = profile
+        val cur = activeTvStream
+        if (cur.streamUrl.isNotBlank()) {
+            activeTvStream = cur.copy(qualityProfile = profile, updatedAtMs = System.currentTimeMillis())
+        }
+    }
+
+    fun getCastQualityProfile(): TvCastQualityProfile = castQualityProfile
+
     fun setNowPlayingForTv(
         title: String,
         streamUrl: String,
         groupTitle: String = "",
+        fallbackUrls: List<String> = emptyList(),
     ) {
         if (streamUrl.isBlank()) return
+        val effectiveProfile = castQualityProfile
+        val ordered = selectOptimalTvStreamOrder(streamUrl, fallbackUrls, effectiveProfile)
         activeTvStream =
             TvCastStreamInfo(
                 title = title.ifBlank { "Minha TV" },
-                streamUrl = streamUrl,
+                streamUrl = ordered.first(),
                 groupTitle = groupTitle,
+                fallbackUrls = ordered.drop(1).take(5),
+                qualityProfile = effectiveProfile,
                 updatedAtMs = System.currentTimeMillis(),
             )
     }
 
     fun getNowPlayingForTv(): TvCastStreamInfo = activeTvStream
+
+    /**
+     * Picks the smoothest stream order for TV playback:
+     * on slow internet / LOW_BANDWIDTH_FLUID, prefers adaptive HLS (.m3u8) or HD/720p mirrors
+     * over heavy raw 4K/.mkv streams so the TV stays fluid without freezing.
+     */
+    private fun selectOptimalTvStreamOrder(
+        primaryUrl: String,
+        fallbackUrls: List<String>,
+        profile: TvCastQualityProfile,
+    ): List<String> {
+        val all = (listOf(primaryUrl) + fallbackUrls).map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        if (all.size <= 1 || profile == TvCastQualityProfile.HIGH_QUALITY) return all
+        return all.sortedByDescending { u ->
+            val l = u.lowercase()
+            var score = 0
+            if (l.contains(".m3u8")) score += 30 // Adaptive bitrate HLS
+            if (profile == TvCastQualityProfile.LOW_BANDWIDTH_FLUID) {
+                if (l.contains("720") || l.contains("480") || l.contains("sd") || l.contains("hd")) score += 18
+                if (l.contains("4k") || l.contains("2160") || l.contains("uhd") || l.endsWith(".mkv")) score -= 25
+            }
+            if (u == primaryUrl) score += 5
+            score
+        }
+    }
 
     fun start(allowLan: Boolean = _status.value.allowLan) {
         stop()
@@ -257,6 +308,11 @@ class LocalPlaylistServer(
                             put("title", info.title)
                             put("url", info.streamUrl)
                             put("group", info.groupTitle)
+                            put("profile", info.qualityProfile.name)
+                            put("profileLabel", info.qualityProfile.label)
+                            put("maxBitrateKbps", info.qualityProfile.maxBitrateKbps)
+                            put("targetBufferSec", info.qualityProfile.targetBufferSec)
+                            put("fallbacks", JSONArray(info.fallbackUrls))
                             put("updatedAtMs", info.updatedAtMs)
                         }.toString()
                     contentType = "application/json; charset=utf-8"
@@ -583,15 +639,16 @@ class LocalPlaylistServer(
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Minha TV • Receptor Smart TV</title>
+<title>Minha TV • Receptor Smart TV Fluido</title>
 <style>
   html,body{margin:0;padding:0;width:100%;height:100%;background:#06080d;color:#f8fafc;font-family:system-ui,-apple-system,sans-serif;overflow:hidden}
   #wrap{position:relative;width:100%;height:100%;display:flex;align-items:center;justify-content:center}
   video{width:100%;height:100%;background:#000;object-fit:contain}
-  #hud{position:absolute;top:16px;left:16px;right:16px;display:flex;justify-content:space-between;align-items:center;pointer-events:none}
+  #hud{position:absolute;top:16px;left:16px;right:16px;display:flex;justify-content:space-between;align-items:center;pointer-events:none;transition:opacity .4s}
   .pill{background:rgba(12,18,28,.82);border:1px solid rgba(56,189,248,.35);padding:10px 16px;border-radius:12px;backdrop-filter:blur(8px)}
   .title{font-size:18px;font-weight:700;color:#fff}
   .sub{font-size:13px;color:#94a3b8;margin-top:2px}
+  .badge{font-size:12px;font-weight:700;color:#22d3ee;background:rgba(34,211,238,.12);border:1px solid rgba(34,211,238,.4);padding:6px 12px;border-radius:999px}
   #empty{position:absolute;text-align:center;padding:32px;max-width:560px}
   #empty h1{color:#e50914;margin:0 0 10px 0;font-size:32px}
   #empty p{color:#cbd5e1;font-size:16px;line-height:1.5}
@@ -600,49 +657,121 @@ class LocalPlaylistServer(
 </head>
 <body>
 <div id="wrap">
-  <video id="player" controls autoplay playsinline></video>
+  <video id="player" controls autoplay playsinline preload="auto"></video>
   <div id="hud">
     <div class="pill">
       <div class="title" id="chTitle">Minha TV • Conectado</div>
       <div class="sub" id="chSub">Aguardando canal ou filme do celular...</div>
     </div>
+    <div class="badge" id="netBadge">Modo Fluido • Adaptativo</div>
   </div>
   <div id="empty">
     <h1>MINHA TV</h1>
-    <p>TV conectada com sucesso na rede Wi-Fi!<br/>Dê Play em qualquer canal, filme ou série no celular e o vídeo abrirá automaticamente aqui.</p>
+    <p>TV conectada com sucesso na rede Wi-Fi!<br/>Dê Play em qualquer canal, filme ou série no celular e o vídeo abrirá com buffer inteligente anti-travamento aqui.</p>
   </div>
 </div>
 <script>
   const video = document.getElementById('player');
   const titleEl = document.getElementById('chTitle');
   const subEl = document.getElementById('chSub');
+  const netBadge = document.getElementById('netBadge');
   const emptyEl = document.getElementById('empty');
   let currentUrl = '';
+  let fallbackQueue = [];
+  let currentTitle = '';
+  let currentGroup = '';
+  let currentProfile = 'AUTO_ADAPTIVE';
+  let currentBufferSec = 35;
+  let currentMaxBitrate = 4500;
   let hls = null;
 
-  function loadStream(url, title, group) {
-    if (!url || url === currentUrl) return;
+  function loadStream(url, title, group, profile, bufferSec, maxBitrateKbps, fallbacks) {
+    if (!url || (url === currentUrl && profile === currentProfile)) return;
     currentUrl = url;
+    currentTitle = title || 'Minha TV';
+    currentGroup = group || 'Transmitindo pelo Wi-Fi local';
+    currentProfile = profile || 'AUTO_ADAPTIVE';
+    currentBufferSec = bufferSec || 35;
+    currentMaxBitrate = maxBitrateKbps || 4500;
+    fallbackQueue = Array.isArray(fallbacks) ? fallbacks.slice() : [];
     emptyEl.style.display = 'none';
-    titleEl.textContent = title || 'Minha TV';
-    subEl.textContent = group || 'Transmitindo pelo Wi-Fi local';
+    titleEl.textContent = currentTitle;
+    subEl.textContent = currentGroup;
+    netBadge.textContent = currentProfile === 'LOW_BANDWIDTH_FLUID'
+      ? 'Modo Internet Lenta • Anti-Travamento'
+      : (currentProfile === 'HIGH_QUALITY' ? 'Máxima Qualidade' : 'Fluido Adaptativo');
+    attachUrl(url);
+  }
+
+  function tryNextFallback() {
+    if (fallbackQueue.length === 0) return;
+    const nextUrl = fallbackQueue.shift();
+    subEl.textContent = currentGroup + ' • Alternando servidor reserva...';
+    attachUrl(nextUrl);
+  }
+
+  function attachUrl(url) {
     if (hls) { hls.destroy(); hls = null; }
     if (window.Hls && Hls.isSupported() && (url.includes('.m3u8') || url.includes('m3u'))) {
-      hls = new Hls();
+      const lowNet = currentProfile === 'LOW_BANDWIDTH_FLUID';
+      hls = new Hls({
+        enableWorker: true,
+        lowLatencyMode: false,
+        startLevel: lowNet ? 0 : -1,
+        capLevelToPlayerSize: true,
+        autoStartLoad: true,
+        maxBufferLength: currentBufferSec,
+        maxMaxBufferLength: Math.max(currentBufferSec * 2, 75),
+        backBufferLength: 15,
+        abrEwmaDefaultEstimate: lowNet ? 450000 : 1200000,
+        abrBandWidthFactor: 0.78,
+        abrBandWidthUpFactor: 0.65,
+        fragLoadingMaxRetry: 6,
+        manifestLoadingMaxRetry: 4,
+        levelLoadingMaxRetry: 4,
+      });
       hls.loadSource(url);
       hls.attachMedia(video);
-      hls.on(Hls.Events.MANIFEST_PARSED, () => video.play().catch(() => {}));
+      hls.on(Hls.Events.MANIFEST_PARSED, (_, data) => {
+        if (lowNet && data && data.levels && data.levels.length > 1) {
+          const capIdx = data.levels.findIndex(l => (l.bitrate || 0) <= currentMaxBitrate * 1000);
+          if (capIdx >= 0) hls.autoLevelCapping = capIdx;
+        }
+        video.play().catch(() => {});
+      });
+      hls.on(Hls.Events.ERROR, (_, err) => {
+        if (!err.fatal) return;
+        if (err.type === Hls.ErrorTypes.NETWORK_ERROR) {
+          hls.startLoad();
+        } else if (err.type === Hls.ErrorTypes.MEDIA_ERROR) {
+          hls.recoverMediaError();
+        } else {
+          tryNextFallback();
+        }
+      });
     } else {
       video.src = url;
+      video.onerror = () => tryNextFallback();
       video.play().catch(() => {});
     }
   }
+
+  setInterval(() => {
+    try {
+      if (video.buffered && video.buffered.length > 0 && !video.paused) {
+        const ahead = Math.max(0, Math.round(video.buffered.end(video.buffered.length - 1) - video.currentTime));
+        netBadge.textContent = (currentProfile === 'LOW_BANDWIDTH_FLUID' ? 'Internet Lenta' : 'Fluido') + ' • Buffer ' + ahead + 's';
+      }
+    } catch (e) {}
+  }, 3000);
 
   async function poll() {
     try {
       const r = await fetch('/tv-now.json?t=' + Date.now(), { cache: 'no-store' });
       const data = await r.json();
-      if (data && data.url) loadStream(data.url, data.title, data.group);
+      if (data && data.url) {
+        loadStream(data.url, data.title, data.group, data.profile, data.targetBufferSec, data.maxBitrateKbps, data.fallbacks);
+      }
     } catch (e) {}
   }
   poll();

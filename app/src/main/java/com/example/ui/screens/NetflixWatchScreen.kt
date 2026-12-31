@@ -123,14 +123,25 @@ fun NetflixWatchScreen(
     activeProfile: UserProfileEntity?,
     catalog: NetflixCatalogSnapshot,
     selectedSection: WatchSection,
+    selectedCategoryFromDrawer: String? = null,
     searchQuery: String,
     watchDetailState: WatchDetailState = WatchDetailState(),
     totalImportedVodCount: Int = 0,
+    isOwnerAdminAccount: Boolean = false,
+    parentalControlEnabled: Boolean = true,
+    hasParentalPin: Boolean = false,
+    isParentalUnlockedSession: Boolean = false,
+    preferredOnlyFunctional: Boolean = true,
+    preferredLanguageFilter: LanguageFilterOption = LanguageFilterOption.PT_AND_SUBTITLED,
     onOpenAdmDrawer: () -> Unit,
+    onOpenSettings: () -> Unit = {},
     onOpenProfilePicker: () -> Unit,
     onSelectSection: (WatchSection) -> Unit,
+    onClearSelectedCategory: () -> Unit = {},
     onSelectSinglePlaylist: (String) -> Unit,
     onSearchQueryChange: (String) -> Unit,
+    onVerifyParentalPin: (String) -> Boolean = { false },
+    onCreateParentalPin: (String) -> Boolean = { false },
     onOpenItemDetail: (WatchMediaItem) -> Unit = {},
     onPlayItem: (WatchMediaItem) -> Unit,
     onToggleMyList: (WatchMediaItem) -> Unit,
@@ -153,25 +164,48 @@ fun NetflixWatchScreen(
     modifier: Modifier = Modifier,
 ) {
     var showSearchBar by remember { mutableStateOf(false) }
-    var showPlaylistDropdown by remember { mutableStateOf(false) }
     var showAddVodLinksDialog by remember { mutableStateOf(false) }
     var showQuickCreatePlaylistDialog by remember { mutableStateOf(false) }
-    var onlyFunctional by remember { mutableStateOf(true) }
-    var selectedLanguageFilter by remember { mutableStateOf(LanguageFilterOption.PT_AND_SUBTITLED) }
+    var onlyFunctional by remember(preferredOnlyFunctional) { mutableStateOf(preferredOnlyFunctional) }
+    var selectedLanguageFilter by remember(preferredLanguageFilter) { mutableStateOf(preferredLanguageFilter) }
     var userPickedLanguage by remember { mutableStateOf(false) }
-    var selectedSubdivision by remember(catalog.activePlaylist?.key, selectedSection) { mutableStateOf<String?>(null) }
     var catalogSortMode by remember(selectedSection) { mutableStateOf(CatalogSortMode.QUALITY) }
     var detailItem by remember { mutableStateOf<WatchMediaItem?>(null) }
     var detailSeries by remember { mutableStateOf<WatchSeriesGroup?>(null) }
 
+    // Automatic Parental Control (+18 PIN Lock) state
+    val isParentalLocked = parentalControlEnabled && !isParentalUnlockedSession
+    var pendingParentalAction by remember { mutableStateOf<Pair<String, () -> Unit>?>(null) }
+
+    fun guardParental(title: String, isAdult: Boolean, action: () -> Unit) {
+        if (isAdult && isParentalLocked) {
+            pendingParentalAction = title to action
+        } else {
+            action()
+        }
+    }
+
     fun openMediaDetails(item: WatchMediaItem) {
-        onOpenItemDetail(item)
-        detailItem = item
+        val isAdult = com.example.domain.AdultContentDetector.isAdultItem(item)
+        guardParental(item.title, isAdult) {
+            onOpenItemDetail(item)
+            detailItem = item
+        }
+    }
+
+    fun playMediaGuarded(item: WatchMediaItem) {
+        val isAdult = com.example.domain.AdultContentDetector.isAdultItem(item)
+        guardParental(item.title, isAdult) {
+            onPlayItem(item)
+        }
     }
 
     fun openSeriesDetails(series: WatchSeriesGroup) {
-        onOpenItemDetail(series.representativeItem)
-        detailSeries = series
+        val isAdult = com.example.domain.AdultContentDetector.isAdultItem(series.representativeItem)
+        guardParental(series.title, isAdult) {
+            onOpenItemDetail(series.representativeItem)
+            detailSeries = series
+        }
     }
 
     val enforceStrictFunctional = onlyFunctional && catalog.verifiedFunctionalCount > 0
@@ -247,11 +281,28 @@ fun NetflixWatchScreen(
                         ?: filteredLive.firstOrNull()
                         ?: filteredAll.firstOrNull()
 
+                val filteredFamousLive = catalog.famousLiveChannels.filter(::matchesItem)
+                val filteredMovieReleases = catalog.movieReleases.filter(::matchesItem)
+                val filteredSeriesReleases =
+                    catalog.seriesReleases.mapNotNull { series ->
+                        val filteredSeasons =
+                            series.seasons.mapValues { (_, eps) -> eps.filter(::matchesItem) }
+                                .filterValues { it.isNotEmpty() }
+                        if (filteredSeasons.isEmpty()) null
+                        else series.copy(
+                            seasons = filteredSeasons,
+                            representativeItem = filteredSeasons.values.flatten().first(),
+                        )
+                    }
+
                 catalog.copy(
                     heroItem = filteredHero,
                     continueWatching = filteredContinue,
                     myListItems = filteredMyList,
                     topTenItems = filteredTopTen,
+                    famousLiveChannels = filteredFamousLive,
+                    movieReleases = filteredMovieReleases,
+                    seriesReleases = filteredSeriesReleases,
                     liveChannels = filteredLive,
                     movies = filteredMovies,
                     seriesGroups = filteredSeries,
@@ -263,39 +314,23 @@ fun NetflixWatchScreen(
             }
         }
 
-    // Working subdivisions for HOME, MOVIES, and SERIES (LIVE uses IptvChannelsGuideView)
-    val sectionSubdivisions =
-        remember(displayCatalog, selectedSection) {
-            val sourceItems =
-                when (selectedSection) {
-                    WatchSection.HOME -> displayCatalog.allItems
-                    WatchSection.MOVIES -> displayCatalog.movies
-                    WatchSection.SERIES -> displayCatalog.seriesGroups.map { it.representativeItem }
-                    else -> emptyList()
-                }
-            sourceItems
-                .groupBy { it.effectiveSubdivision }
-                .entries
-                .sortedByDescending { it.value.size }
-                .map { it.key to it.value.size }
-        }
+    // Active category chosen ONLY from the hidden lateral drawer (never floating top strips)
+    val activeSubdivision = selectedCategoryFromDrawer
 
-    val activeSubdivision =
-        remember(selectedSubdivision, sectionSubdivisions) {
-            selectedSubdivision?.takeIf { sel -> sectionSubdivisions.any { it.first.equals(sel, ignoreCase = true) } }
-        }
-
-    val searchResults =
-        remember(searchQuery, displayCatalog.allItems) {
-            val q = searchQuery.trim().lowercase()
-            if (q.isBlank()) emptyList()
-            else displayCatalog.allItems.filter {
-                it.title.lowercase().contains(q) ||
-                    it.effectiveSubdivision.lowercase().contains(q) ||
-                    it.groupTitle.lowercase().contains(q) ||
-                    (it.seriesTitle?.lowercase()?.contains(q) == true)
-            }
-        }
+    if (pendingParentalAction != null) {
+        val (lockedTitle, unlockCallback) = pendingParentalAction!!
+        com.example.ui.components.ParentalPinGateDialog(
+            hasExistingPin = hasParentalPin,
+            contentTitle = lockedTitle,
+            onVerifyPin = onVerifyParentalPin,
+            onCreatePin = onCreateParentalPin,
+            onUnlocked = {
+                pendingParentalAction = null
+                unlockCallback()
+            },
+            onDismiss = { pendingParentalAction = null },
+        )
+    }
 
     if (showQuickCreatePlaylistDialog) {
         QuickCreatePlaylistDialog(
@@ -464,113 +499,6 @@ fun NetflixWatchScreen(
 
                     Spacer(Modifier.weight(1f))
 
-                    // Single-playlist dropdown pill button
-                    if (catalog.availablePlaylists.isNotEmpty()) {
-                        Box {
-                            Surface(
-                                color = CinemaCard,
-                                shape = RoundedCornerShape(20.dp),
-                                border = BorderStroke(1.dp, NetflixRed.copy(alpha = 0.7f)),
-                                modifier =
-                                    Modifier
-                                        .clickable { showPlaylistDropdown = true }
-                                        .testTag("single_playlist_selector_button"),
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Icon(
-                                        imageVector = AppIcons.FeaturedPlayList,
-                                        contentDescription = null,
-                                        tint = NetflixRed,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                    Spacer(Modifier.width(6.dp))
-                                    Text(
-                                        text = catalog.activePlaylist?.name ?: "Playlist",
-                                        color = TextPrimary,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.width(96.dp),
-                                    )
-                                }
-                            }
-                            DropdownMenu(
-                                expanded = showPlaylistDropdown,
-                                onDismissRequest = { showPlaylistDropdown = false },
-                                modifier = Modifier.background(CinemaSurface),
-                            ) {
-                                Text(
-                                    text = "Acessar somente 1 playlist por vez",
-                                    color = SilverMuted,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                                )
-                                catalog.availablePlaylists.forEach { option ->
-                                    val isSelected = option.key == catalog.activePlaylist?.key
-                                    DropdownMenuItem(
-                                        text = {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                            ) {
-                                                Column(modifier = Modifier.weight(1f)) {
-                                                    Text(
-                                                        text = option.name,
-                                                        color = if (isSelected) NetflixRed else TextPrimary,
-                                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
-                                                    )
-                                                    Text(
-                                                        text = "${option.type.badge} • ${option.itemCount} itens",
-                                                        color = SilverMuted,
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                    )
-                                                }
-                                                if (isSelected) {
-                                                    Icon(Icons.Filled.Check, contentDescription = null, tint = NetflixRed, modifier = Modifier.size(18.dp))
-                                                }
-                                            }
-                                        },
-                                        onClick = {
-                                            onSelectSinglePlaylist(option.key)
-                                            showPlaylistDropdown = false
-                                        },
-                                        modifier = Modifier.testTag("playlist_option_${option.key}"),
-                                    )
-                                }
-                                HorizontalDivider(color = CinemaBorder)
-                                DropdownMenuItem(
-                                    text = {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        ) {
-                                            Icon(
-                                                imageVector = AppIcons.Add,
-                                                contentDescription = null,
-                                                tint = ElectricCyan,
-                                                modifier = Modifier.size(18.dp),
-                                            )
-                                            Text(
-                                                text = "Nova Playlist",
-                                                color = ElectricCyan,
-                                                fontWeight = FontWeight.Bold,
-                                            )
-                                        }
-                                    },
-                                    onClick = {
-                                        showPlaylistDropdown = false
-                                        showQuickCreatePlaylistDialog = true
-                                    },
-                                    modifier = Modifier.testTag("watch_dropdown_new_playlist"),
-                                )
-                            }
-                        }
-                    }
-
                     IconButton(
                         onClick = onOpenTvMirroring,
                         modifier = Modifier.testTag("watch_cast_button"),
@@ -578,7 +506,7 @@ fun NetflixWatchScreen(
                         Box(contentAlignment = Alignment.TopEnd) {
                             Icon(
                                 imageVector = if (isTvMirroringActive) AppIcons.CastConnected else AppIcons.Cast,
-                                contentDescription = "Espelhar tela em TVs próximas",
+                                contentDescription = "Transmitir para TV",
                                 tint = if (isTvMirroringActive) ElectricCyan else TextPrimary,
                             )
                             if (!isTvMirroringActive && nearbyTvCount > 0) {
@@ -602,7 +530,18 @@ fun NetflixWatchScreen(
                     ) {
                         Icon(
                             imageVector = if (showSearchBar) Icons.Filled.Close else AppIcons.Search,
-                            contentDescription = "Buscar na playlist",
+                            contentDescription = "Pesquisa avançada e filtros",
+                            tint = if (showSearchBar) NetflixRed else TextPrimary,
+                        )
+                    }
+
+                    IconButton(
+                        onClick = onOpenSettings,
+                        modifier = Modifier.testTag("watch_settings_button"),
+                    ) {
+                        Icon(
+                            imageVector = AppIcons.Settings,
+                            contentDescription = "Configurações e Playlists",
                             tint = TextPrimary,
                         )
                     }
@@ -634,164 +573,31 @@ fun NetflixWatchScreen(
                     }
                 }
 
-                // Inline Search Bar
-                if (showSearchBar) {
-                    OutlinedTextField(
-                        value = searchQuery,
-                        onValueChange = onSearchQueryChange,
-                        placeholder = { Text("Buscar canais, filmes ou séries em ${catalog.sourceLabel}...", color = SilverMuted) },
-                        singleLine = true,
-                        leadingIcon = { Icon(AppIcons.Search, contentDescription = null, tint = NetflixRed) },
-                        trailingIcon = {
-                            if (searchQuery.isNotBlank()) {
-                                IconButton(onClick = { onSearchQueryChange("") }) {
-                                    Icon(Icons.Filled.Close, contentDescription = "Limpar", tint = SilverMuted)
-                                }
-                            }
-                        },
-                        colors =
-                            OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = NetflixRed,
-                                unfocusedBorderColor = CinemaBorder,
-                                focusedContainerColor = CinemaCard,
-                                unfocusedContainerColor = CinemaCard,
-                                focusedTextColor = TextPrimary,
-                                unfocusedTextColor = TextPrimary,
-                            ),
-                        modifier =
-                            Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 6.dp)
-                                .testTag("watch_search_input"),
-                    )
-                }
-
-                // Dedicated Approved Playlists Strip + quick 1-tap "+ Nova" creator
-                if (catalog.availablePlaylists.isNotEmpty() && !showSearchBar) {
-                    SinglePlaylistIsolationBar(
-                        playlists = catalog.availablePlaylists,
-                        activeKey = catalog.activePlaylist?.key,
-                        onSelect = onSelectSinglePlaylist,
-                        onCreateNew = { showQuickCreatePlaylistDialog = true },
-                    )
-                }
-
-                // Compact Functional + Language Filter Strip (MaxPlayer navigation tabs now live in BottomBar / Rail)
-                if (!showSearchBar) {
-                    if (catalog.allItems.isNotEmpty()) {
-                        Row(
-                            modifier =
-                                Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState())
-                                    .padding(start = 14.dp, end = 14.dp, bottom = 6.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                // Active category badge ONLY when user selected a category inside the hidden lateral drawer
+                if (!showSearchBar && !activeSubdivision.isNullOrBlank()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Surface(
+                            color = ElectricCyan.copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(20.dp),
+                            border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.6f)),
+                            modifier = Modifier.clickable(onClick = onClearSelectedCategory).testTag("active_drawer_category_pill"),
                         ) {
-                            FilterChip(
-                                selected = onlyFunctional,
-                                onClick = { onlyFunctional = !onlyFunctional },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = Icons.Filled.Check,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(15.dp),
-                                    )
-                                },
-                                label = {
-                                    Text(
-                                        text =
-                                            if (catalog.verifiedFunctionalCount > 0) "Funcionais (${catalog.verifiedFunctionalCount})"
-                                            else "Somente funcionais",
-                                        fontWeight = if (onlyFunctional) FontWeight.Bold else FontWeight.Medium,
-                                    )
-                                },
-                                colors =
-                                    FilterChipDefaults.filterChipColors(
-                                        selectedContainerColor = StatusOnline.copy(alpha = 0.22f),
-                                        selectedLabelColor = StatusOnline,
-                                        selectedLeadingIconColor = StatusOnline,
-                                        containerColor = CinemaSurface,
-                                        labelColor = SilverMuted,
-                                    ),
-                                border =
-                                    FilterChipDefaults.filterChipBorder(
-                                        enabled = true,
-                                        selected = onlyFunctional,
-                                        borderColor = CinemaBorder,
-                                        selectedBorderColor = StatusOnline,
-                                    ),
-                                modifier = Modifier.testTag("watch_only_functional_chip"),
-                            )
-
-                            if (isBatchTesting || catalog.verifiedFunctionalCount == 0 || displayCatalog.liveChannels.size < 15) {
-                                FilterChip(
-                                    selected = isBatchTesting,
-                                    onClick = onQuickTestFunctional,
-                                    label = {
-                                        Text(
-                                            text = if (isBatchTesting) "Testando canais..." else "Testar canais",
-                                            fontWeight = FontWeight.SemiBold,
-                                            maxLines = 1,
-                                            softWrap = false,
-                                        )
-                                    },
-                                    colors =
-                                        FilterChipDefaults.filterChipColors(
-                                            selectedContainerColor = NetflixRedMuted,
-                                            selectedLabelColor = Color.White,
-                                            containerColor = CinemaCard,
-                                            labelColor = ElectricCyan,
-                                        ),
-                                    border =
-                                        FilterChipDefaults.filterChipBorder(
-                                            enabled = true,
-                                            selected = isBatchTesting,
-                                            borderColor = ElectricCyan.copy(alpha = 0.5f),
-                                            selectedBorderColor = NetflixRed,
-                                        ),
-                                    modifier = Modifier.testTag("watch_quick_test_chip"),
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = "Categoria: $activeSubdivision",
+                                    color = ElectricCyan,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
                                 )
-                            }
-
-                            val orderedLangs =
-                                listOf(
-                                    LanguageFilterOption.PT_AND_SUBTITLED,
-                                    LanguageFilterOption.PORTUGUESE_ONLY,
-                                    LanguageFilterOption.SUBTITLED_ONLY,
-                                    LanguageFilterOption.ALL,
-                                    LanguageFilterOption.OTHER_ONLY,
-                                )
-                            orderedLangs.forEach { langOpt ->
-                                val selected = selectedLanguageFilter == langOpt
-                                FilterChip(
-                                    selected = selected,
-                                    onClick = {
-                                        selectedLanguageFilter = langOpt
-                                        userPickedLanguage = true
-                                    },
-                                    label = {
-                                        Text(
-                                            text = langOpt.shortLabel,
-                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                        )
-                                    },
-                                    colors =
-                                        FilterChipDefaults.filterChipColors(
-                                            selectedContainerColor = ElectricCyan.copy(alpha = 0.22f),
-                                            selectedLabelColor = ElectricCyan,
-                                            containerColor = CinemaSurface,
-                                            labelColor = SilverMuted,
-                                        ),
-                                    border =
-                                        FilterChipDefaults.filterChipBorder(
-                                            enabled = true,
-                                            selected = selected,
-                                            borderColor = CinemaBorder,
-                                            selectedBorderColor = ElectricCyan,
-                                        ),
-                                    modifier = Modifier.testTag("watch_lang_filter_${langOpt.name.lowercase()}"),
-                                )
+                                Icon(Icons.Filled.Close, contentDescription = "Limpar categoria", tint = ElectricCyan, modifier = Modifier.size(15.dp))
                             }
                         }
                     }
@@ -800,12 +606,19 @@ fun NetflixWatchScreen(
         }
 
         // 2. Main Streaming Content
-        if (showSearchBar && searchQuery.isNotBlank()) {
-            WatchSearchResultsList(
+        if (showSearchBar) {
+            com.example.ui.components.CinemaSearchAndFilterOverlay(
+                playlistName = displayCatalog.sourceLabel,
+                allItems = displayCatalog.allItems,
                 query = searchQuery,
-                results = searchResults,
-                onPlay = onPlayItem,
+                parentalLocked = isParentalLocked,
+                onQueryChange = onSearchQueryChange,
+                onPlayItem = { playMediaGuarded(it) },
                 onOpenDetail = { openMediaDetails(it) },
+                onClose = {
+                    showSearchBar = false
+                    onSearchQueryChange("")
+                },
                 modifier = Modifier.weight(1f),
             )
         } else if (catalog.allItems.isEmpty()) {
@@ -821,7 +634,9 @@ fun NetflixWatchScreen(
                     activePlaylist = catalog.activePlaylist,
                     availableCount = catalog.availablePlaylists.size,
                     filteredOutCount = catalog.filteredOutByRulesCount,
+                    isOwnerAdminAccount = isOwnerAdminAccount,
                     onCreatePlaylist = { showQuickCreatePlaylistDialog = true },
+                    onOpenSettings = onOpenSettings,
                     onOpenAdmImport = onGoToAdmImport,
                     onOpenAdmPlaylists = onGoToAdmPlaylists,
                     onOpenAdmDrawer = onOpenAdmDrawer,
@@ -871,7 +686,8 @@ fun NetflixWatchScreen(
                 IptvChannelsGuideView(
                     playlistName = displayCatalog.sourceLabel,
                     channels = displayCatalog.liveChannels,
-                    onPlayChannel = onPlayItem,
+                    externalSelectedCategory = activeSubdivision,
+                    onPlayChannel = { playMediaGuarded(it) },
                     onToggleMyList = onToggleMyList,
                     onOpenInfo = { openMediaDetails(it) },
                     modifier = Modifier.fillMaxWidth().weight(1f),
@@ -885,74 +701,53 @@ fun NetflixWatchScreen(
             ) {
                 when (selectedSection) {
                     WatchSection.HOME -> {
-                        val homeLive =
-                            if (activeSubdivision == null) displayCatalog.liveChannels
+                        val homeFamousLive =
+                            if (activeSubdivision == null) displayCatalog.famousLiveChannels.ifEmpty { displayCatalog.liveChannels }
                             else displayCatalog.liveChannels.filter { it.effectiveSubdivision.equals(activeSubdivision, ignoreCase = true) }
-                        val homeMovies =
-                            if (activeSubdivision == null) displayCatalog.movies
+                        val homeMovieReleases =
+                            if (activeSubdivision == null) displayCatalog.movieReleases.ifEmpty { displayCatalog.movies }
                             else displayCatalog.movies.filter { it.effectiveSubdivision.equals(activeSubdivision, ignoreCase = true) }
+                        val homeSeriesReleases =
+                            if (activeSubdivision == null) displayCatalog.seriesReleases.ifEmpty { displayCatalog.seriesGroups }
+                            else displayCatalog.seriesGroups.filter { it.representativeItem.effectiveSubdivision.equals(activeSubdivision, ignoreCase = true) }
                         val homeHero =
                             if (activeSubdivision == null) displayCatalog.heroItem
-                            else homeMovies.firstOrNull()
-                                ?: displayCatalog.allItems.firstOrNull { it.effectiveSubdivision.equals(activeSubdivision, ignoreCase = true) }
+                            else homeMovieReleases.firstOrNull()
+                                ?: homeSeriesReleases.firstOrNull()?.representativeItem
+                                ?: homeFamousLive.firstOrNull()
 
-                        if (sectionSubdivisions.size > 1) {
-                            item(key = "home_subdivisions_strip") {
-                                WatchSubdivisionsStrip(
-                                    subdivisions = sectionSubdivisions,
-                                    totalCount = displayCatalog.allItems.size,
-                                    selectedSubdivision = activeSubdivision,
-                                    onSelect = { selectedSubdivision = it },
-                                )
-                            }
-                        }
-
+                        // 1. DESTAQUES (Hero Billboard - strictly non-adult)
                         homeHero?.let { hero ->
                             item(key = "hero_billboard") {
                                 NetflixHeroBillboard(
                                     item = hero,
-                                    playlistLabel = activeSubdivision ?: displayCatalog.sourceLabel,
-                                    onPlay = { onPlayItem(hero) },
+                                    playlistLabel = activeSubdivision ?: "Destaque • ${displayCatalog.sourceLabel}",
+                                    onPlay = { playMediaGuarded(hero) },
                                     onToggleMyList = { onToggleMyList(hero) },
                                     onOpenInfo = { openMediaDetails(hero) },
                                 )
                             }
                         }
 
+                        // 2. ÚLTIMOS ASSISTIDOS / CONTINUAR ASSISTINDO (never contains +18 adult items!)
                         if (activeSubdivision == null && displayCatalog.continueWatching.isNotEmpty()) {
                             item(key = "continue_watching_shelf") {
                                 ContinueWatchingShelf(
                                     profileName = activeProfile?.name ?: "você",
                                     items = displayCatalog.continueWatching,
-                                    onPlay = onPlayItem,
+                                    onPlay = { playMediaGuarded(it) },
                                     onRemove = onRemoveContinueWatching,
                                 )
                             }
                         }
 
-                        if (homeMovies.isNotEmpty()) {
-                            item(key = "home_featured_movies_shelf") {
-                                NetflixHorizontalShelf(
-                                    shelf =
-                                        WatchShelf(
-                                            id = "home_movies",
-                                            title = if (activeSubdivision != null) "Filmes • $activeSubdivision" else "Filmes em destaque",
-                                            items = homeMovies.take(24),
-                                            isLandscape = false,
-                                        ),
-                                    onPlay = onPlayItem,
-                                    onOpenInfo = { openMediaDetails(it) },
-                                    actionLabel = if (activeSubdivision == null) "Ver todos (${homeMovies.size})" else null,
-                                    onActionClick = { onSelectSection(WatchSection.MOVIES) },
-                                )
-                            }
-                        }
-
-                        if (homeLive.isNotEmpty()) {
-                            item(key = "home_live_tv_guide_strip") {
+                        // 3. CANAIS MAIS FAMOSOS
+                        if (homeFamousLive.isNotEmpty()) {
+                            item(key = "home_famous_live_tv_strip") {
                                 HomeLiveTvGuideStrip(
-                                    channels = homeLive,
-                                    onPlayChannel = onPlayItem,
+                                    channels = homeFamousLive,
+                                    title = if (activeSubdivision != null) "Canais • $activeSubdivision" else "Canais Mais Famosos",
+                                    onPlayChannel = { playMediaGuarded(it) },
                                     onToggleMyList = onToggleMyList,
                                     onOpenInfo = { openMediaDetails(it) },
                                     onOpenFullGuide = { onSelectSection(WatchSection.LIVE) },
@@ -960,30 +755,74 @@ fun NetflixWatchScreen(
                             }
                         }
 
+                        // 4. LANÇAMENTOS DE FILMES
+                        if (homeMovieReleases.isNotEmpty()) {
+                            item(key = "home_movie_releases_shelf") {
+                                NetflixHorizontalShelf(
+                                    shelf =
+                                        WatchShelf(
+                                            id = "home_movie_releases",
+                                            title = if (activeSubdivision != null) "Filmes • $activeSubdivision" else "Lançamentos de Filmes",
+                                            items = homeMovieReleases.take(24),
+                                            isLandscape = false,
+                                        ),
+                                    onPlay = { playMediaGuarded(it) },
+                                    onOpenInfo = { openMediaDetails(it) },
+                                    actionLabel = if (activeSubdivision == null) "Ver todos (${displayCatalog.movies.size})" else null,
+                                    onActionClick = { onSelectSection(WatchSection.MOVIES) },
+                                )
+                            }
+                        }
+
+                        // 5. LANÇAMENTOS DE SÉRIES
+                        if (homeSeriesReleases.isNotEmpty()) {
+                            item(key = "home_series_releases_shelf") {
+                                NetflixHorizontalShelf(
+                                    shelf =
+                                        WatchShelf(
+                                            id = "home_series_releases",
+                                            title = if (activeSubdivision != null) "Séries • $activeSubdivision" else "Lançamentos de Séries",
+                                            items = homeSeriesReleases.map { it.representativeItem.copy(title = it.title) }.take(24),
+                                            isLandscape = false,
+                                        ),
+                                    onPlay = { playMediaGuarded(it) },
+                                    onOpenInfo = { clicked ->
+                                        val s = homeSeriesReleases.firstOrNull { g -> g.representativeItem.itemKey == clicked.itemKey }
+                                        if (s != null) openSeriesDetails(s) else openMediaDetails(clicked)
+                                    },
+                                    actionLabel = if (activeSubdivision == null) "Ver todas (${displayCatalog.seriesGroups.size})" else null,
+                                    onActionClick = { onSelectSection(WatchSection.SERIES) },
+                                )
+                            }
+                        }
+
+                        // 6. MINHA LISTA
                         if (activeSubdivision == null && displayCatalog.myListItems.isNotEmpty()) {
                             item(key = "home_my_list_shelf") {
                                 NetflixHorizontalShelf(
                                     shelf = WatchShelf("my_list", "Minha Lista", displayCatalog.myListItems, isLandscape = false),
-                                    onPlay = onPlayItem,
+                                    onPlay = { playMediaGuarded(it) },
                                     onOpenInfo = { openMediaDetails(it) },
                                 )
                             }
                         }
 
+                        // 7. TOP 10
                         if (activeSubdivision == null && displayCatalog.topTenItems.size >= 3) {
                             item(key = "top_ten_shelf") {
                                 TopTenShelf(
                                     playlistName = displayCatalog.sourceLabel,
                                     items = displayCatalog.topTenItems,
-                                    onPlay = onPlayItem,
+                                    onPlay = { playMediaGuarded(it) },
                                     onOpenInfo = { openMediaDetails(it) },
                                 )
                             }
                         }
 
+                        // 8. Additional VOD Genre Shelves
                         val cinemaShelves =
                             displayCatalog.shelves
-                                .filter { shelf -> shelf.id != "live_now" && shelf.id != "movies_featured" && !shelf.items.all { it.isLive } }
+                                .filter { shelf -> shelf.id != "live_now" && shelf.id != "movies_featured" && shelf.id != "series_featured" && !shelf.items.all { it.isLive } }
                                 .mapNotNull { shelf ->
                                     if (activeSubdivision == null) shelf
                                     else {
@@ -994,7 +833,7 @@ fun NetflixWatchScreen(
                         items(cinemaShelves, key = { it.id }) { shelf ->
                             NetflixHorizontalShelf(
                                 shelf = shelf,
-                                onPlay = onPlayItem,
+                                onPlay = { playMediaGuarded(it) },
                                 onOpenInfo = { item ->
                                     if (item.category == WatchMediaCategory.SERIES) {
                                         val s = displayCatalog.seriesGroups.firstOrNull { g ->
@@ -1020,8 +859,8 @@ fun NetflixWatchScreen(
                                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                                     verticalArrangement = Arrangement.spacedBy(12.dp),
                                 ) {
-                                    SectionEmptyMessage("Nenhum filme aprovado em \"${displayCatalog.sourceLabel}\". Importe seus links VOD ou IPTV e envie para a playlist.")
-                                    if (totalImportedVodCount > 0) {
+                                    SectionEmptyMessage("Nenhum filme encontrado em \"${displayCatalog.sourceLabel}\".")
+                                    if (isOwnerAdminAccount && totalImportedVodCount > 0) {
                                         VodQuickImportBanner(
                                             totalImportedVodCount = totalImportedVodCount,
                                             onImportAll = onImportAllVodsToPlaylist,
@@ -1045,35 +884,25 @@ fun NetflixWatchScreen(
                                         baseMovies.sortedBy { it.title.lowercase() }
                                 }
 
-                            if (sectionSubdivisions.size > 1) {
-                                item(key = "movies_subdivisions_strip") {
-                                    WatchSubdivisionsStrip(
-                                        subdivisions = sectionSubdivisions,
-                                        totalCount = displayCatalog.movies.size,
-                                        selectedSubdivision = activeSubdivision,
-                                        onSelect = { selectedSubdivision = it },
-                                    )
-                                }
-                            }
-
                             item(key = "movies_sort_bar") {
                                 CatalogSortStrip(
                                     totalCount = sortedMovies.size,
-                                    label = "Filmes",
+                                    label = activeSubdivision ?: "Filmes",
                                     selectedSort = catalogSortMode,
                                     onSelectSort = { catalogSortMode = it },
                                 )
                             }
 
-                            val featuredMovie = sortedMovies.first()
-                            item(key = "movies_hero_billboard") {
-                                NetflixHeroBillboard(
-                                    item = featuredMovie,
-                                    playlistLabel = activeSubdivision?.let { "Filmes • $it" } ?: "Filmes • ${displayCatalog.sourceLabel}",
-                                    onPlay = { openMediaDetails(featuredMovie) },
-                                    onToggleMyList = { onToggleMyList(featuredMovie) },
-                                    onOpenInfo = { openMediaDetails(featuredMovie) },
-                                )
+                            sortedMovies.firstOrNull()?.let { featuredMovie ->
+                                item(key = "movies_hero_billboard") {
+                                    NetflixHeroBillboard(
+                                        item = featuredMovie,
+                                        playlistLabel = activeSubdivision?.let { "Filmes • $it" } ?: "Filmes • ${displayCatalog.sourceLabel}",
+                                        onPlay = { openMediaDetails(featuredMovie) },
+                                        onToggleMyList = { onToggleMyList(featuredMovie) },
+                                        onOpenInfo = { openMediaDetails(featuredMovie) },
+                                    )
+                                }
                             }
 
                             item(key = "movies_poster_grid") {
@@ -1092,8 +921,8 @@ fun NetflixWatchScreen(
                                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                                     verticalArrangement = Arrangement.spacedBy(12.dp),
                                 ) {
-                                    SectionEmptyMessage("Nenhuma série aprovada em \"${displayCatalog.sourceLabel}\". Importe seus links VOD ou IPTV e envie para a playlist.")
-                                    if (totalImportedVodCount > 0) {
+                                    SectionEmptyMessage("Nenhuma série encontrada em \"${displayCatalog.sourceLabel}\".")
+                                    if (isOwnerAdminAccount && totalImportedVodCount > 0) {
                                         VodQuickImportBanner(
                                             totalImportedVodCount = totalImportedVodCount,
                                             onImportAll = onImportAllVodsToPlaylist,
@@ -1117,35 +946,25 @@ fun NetflixWatchScreen(
                                         baseSeries.sortedBy { it.title.lowercase() }
                                 }
 
-                            if (sectionSubdivisions.size > 1) {
-                                item(key = "series_subdivisions_strip") {
-                                    WatchSubdivisionsStrip(
-                                        subdivisions = sectionSubdivisions,
-                                        totalCount = displayCatalog.seriesGroups.size,
-                                        selectedSubdivision = activeSubdivision,
-                                        onSelect = { selectedSubdivision = it },
-                                    )
-                                }
-                            }
-
                             item(key = "series_sort_bar") {
                                 CatalogSortStrip(
                                     totalCount = sortedSeries.size,
-                                    label = "Séries",
+                                    label = activeSubdivision ?: "Séries",
                                     selectedSort = catalogSortMode,
                                     onSelectSort = { catalogSortMode = it },
                                 )
                             }
 
-                            val featuredSeries = sortedSeries.first()
-                            item(key = "series_hero_billboard") {
-                                NetflixHeroBillboard(
-                                    item = featuredSeries.representativeItem,
-                                    playlistLabel = activeSubdivision?.let { "Séries • $it" } ?: "Séries • ${displayCatalog.sourceLabel}",
-                                    onPlay = { openSeriesDetails(featuredSeries) },
-                                    onToggleMyList = { onToggleMyList(featuredSeries.representativeItem) },
-                                    onOpenInfo = { openSeriesDetails(featuredSeries) },
-                                )
+                            sortedSeries.firstOrNull()?.let { featuredSeries ->
+                                item(key = "series_hero_billboard") {
+                                    NetflixHeroBillboard(
+                                        item = featuredSeries.representativeItem,
+                                        playlistLabel = activeSubdivision?.let { "Séries • $it" } ?: "Séries • ${displayCatalog.sourceLabel}",
+                                        onPlay = { openSeriesDetails(featuredSeries) },
+                                        onToggleMyList = { onToggleMyList(featuredSeries.representativeItem) },
+                                        onOpenInfo = { openSeriesDetails(featuredSeries) },
+                                    )
+                                }
                             }
 
                             item(key = "series_poster_grid") {
@@ -2420,7 +2239,9 @@ private fun WatchEmptyPlaylistState(
     activePlaylist: WatchPlaylistOption?,
     availableCount: Int,
     filteredOutCount: Int,
+    isOwnerAdminAccount: Boolean = false,
     onCreatePlaylist: () -> Unit,
+    onOpenSettings: () -> Unit = {},
     onOpenAdmImport: () -> Unit,
     onOpenAdmPlaylists: () -> Unit,
     onOpenAdmDrawer: () -> Unit,
@@ -2445,7 +2266,7 @@ private fun WatchEmptyPlaylistState(
             Text(
                 text =
                     if (activePlaylist != null) "\"${activePlaylist.name}\" ainda está vazia"
-                    else "Apenas suas playlists aprovadas",
+                    else "Nenhuma playlist ativa",
                 style = MaterialTheme.typography.headlineSmall,
                 color = Color.White,
                 fontWeight = FontWeight.Bold,
@@ -2454,41 +2275,55 @@ private fun WatchEmptyPlaylistState(
                 text =
                     if (filteredOutCount > 0) {
                         "$filteredOutCount item(ns) foram filtrados por estarem offline ou pelas regras de segurança/Kids."
+                    } else if (!isOwnerAdminAccount) {
+                        "Abra Configurações para selecionar outra playlist (TV, Filmes e Séries) ou gerenciar seu perfil."
                     } else if (activePlaylist != null) {
-                        "Vá em Importar, cole seus links, teste os canais e toque em + Playlist para adicioná-los em \"${activePlaylist.name}\"."
+                        "Vá em Importar (Menu ADM), cole seus links, teste os canais e adicione em \"${activePlaylist.name}\"."
                     } else {
-                        "Todos os links pré-carregados foram removidos. Crie uma playlist e importe seus próprios links para testar e aprovar."
+                        "Crie uma playlist ou importe seus links no Menu ADM da sua conta."
                     },
                 style = MaterialTheme.typography.bodyMedium,
                 color = SilverMuted,
             )
             Spacer(Modifier.height(6.dp))
-            Button(
-                onClick = onOpenAdmImport,
-                colors = ButtonDefaults.buttonColors(containerColor = NetflixRed, contentColor = Color.White),
-                modifier = Modifier.fillMaxWidth().height(48.dp).testTag("empty_watch_import_button"),
-            ) {
-                Icon(AppIcons.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text("Importar Links e Testar", fontWeight = FontWeight.Bold)
-            }
-            OutlinedButton(
-                onClick = onCreatePlaylist,
-                border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.7f)),
-                modifier = Modifier.fillMaxWidth().height(48.dp).testTag("empty_watch_create_playlist_button"),
-            ) {
-                Icon(AppIcons.PlaylistAdd, contentDescription = null, tint = ElectricCyan, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text("Criar Nova Playlist", color = ElectricCyan, fontWeight = FontWeight.SemiBold)
-            }
-            OutlinedButton(
-                onClick = if (availableCount > 0) onOpenAdmPlaylists else onOpenAdmDrawer,
-                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)),
-                modifier = Modifier.fillMaxWidth().height(48.dp).testTag("empty_watch_adm_button"),
-            ) {
-                Icon(AppIcons.AdminPanelSettings, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text(if (availableCount > 0) "Gerenciar Minhas Playlists" else "Abrir Menu ADM Lateral", color = Color.White)
+            if (isOwnerAdminAccount) {
+                Button(
+                    onClick = onOpenAdmImport,
+                    colors = ButtonDefaults.buttonColors(containerColor = NetflixRed, contentColor = Color.White),
+                    modifier = Modifier.fillMaxWidth().height(48.dp).testTag("empty_watch_import_button"),
+                ) {
+                    Icon(AppIcons.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Importar Links e Testar", fontWeight = FontWeight.Bold)
+                }
+                OutlinedButton(
+                    onClick = onCreatePlaylist,
+                    border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.7f)),
+                    modifier = Modifier.fillMaxWidth().height(48.dp).testTag("empty_watch_create_playlist_button"),
+                ) {
+                    Icon(AppIcons.PlaylistAdd, contentDescription = null, tint = ElectricCyan, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Criar Nova Playlist", color = ElectricCyan, fontWeight = FontWeight.SemiBold)
+                }
+                OutlinedButton(
+                    onClick = if (availableCount > 0) onOpenAdmPlaylists else onOpenAdmDrawer,
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)),
+                    modifier = Modifier.fillMaxWidth().height(48.dp).testTag("empty_watch_adm_button"),
+                ) {
+                    Icon(AppIcons.AdminPanelSettings, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(if (availableCount > 0) "Gerenciar Minhas Playlists" else "Abrir Menu ADM Lateral", color = Color.White)
+                }
+            } else {
+                Button(
+                    onClick = onOpenSettings,
+                    colors = ButtonDefaults.buttonColors(containerColor = NetflixRed, contentColor = Color.White),
+                    modifier = Modifier.fillMaxWidth().height(48.dp).testTag("empty_watch_open_settings_button"),
+                ) {
+                    Icon(AppIcons.Settings, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Abrir Configurações & Playlists", fontWeight = FontWeight.Bold)
+                }
             }
         }
     }

@@ -38,9 +38,13 @@ class MinhaTvRobolectricTest {
         composeRule.waitUntil(timeoutMillis = 5000) {
             composeRule.onAllNodesWithTag("adm_menu_button").fetchSemanticsNodes().isNotEmpty()
         }
-        // Open lateral ADM drawer -> Importar
+        // Open lateral drawer -> expand exclusive Owner ADM menu -> Importar
         composeRule.onNodeWithTag("adm_menu_button").performClick()
         composeRule.waitForIdle()
+        if (composeRule.onAllNodesWithTag("adm_nav_import").fetchSemanticsNodes().isEmpty()) {
+            composeRule.onNodeWithTag("owner_adm_menu_toggle").performScrollTo().performClick()
+            composeRule.waitForIdle()
+        }
         composeRule.onNodeWithTag("adm_nav_import").performScrollTo().performClick()
         composeRule.waitUntil(timeoutMillis = 5000) {
             composeRule.onAllNodesWithTag("import_url_input").fetchSemanticsNodes().isNotEmpty()

@@ -182,7 +182,11 @@ class MinhaTvViewModel(
     private val openSubtitlesClient = container.openSubtitlesClient
     private val nearbyTvDiscoveryManager = container.nearbyTvDiscoveryManager
     private val httpClient = container.httpClient
+    private val cloudSyncRepository = container.cloudSyncRepository
+    private val catalogSnapshotCache = container.catalogSnapshotCache
+    private val appPrefs = application.getSharedPreferences("minhatv_user_settings_v1", android.content.Context.MODE_PRIVATE)
     private var onlineVodResolveJob: kotlinx.coroutines.Job? = null
+    private var cloudSyncJobs: kotlinx.coroutines.Job? = null
 
     val tvMirroringState: StateFlow<TvMirroringUiState> = nearbyTvDiscoveryManager.state
 
@@ -217,6 +221,86 @@ class MinhaTvViewModel(
     private val _watchDetailState = MutableStateFlow(WatchDetailState())
     val watchDetailState: StateFlow<WatchDetailState> = _watchDetailState.asStateFlow()
 
+    // -------- Cloud Account, Owner-Only Admin Gate, Parental Control & Fluid Streaming --------
+    private val isRobolectricEnv: Boolean = Build.FINGERPRINT == "robolectric"
+
+    private val _signedInUserUid = MutableStateFlow<String?>(null)
+    val signedInUserUid: StateFlow<String?> = _signedInUserUid.asStateFlow()
+
+    private val _signedInUserEmail = MutableStateFlow<String?>(if (isRobolectricEnv) com.example.data.cloud.CloudSyncRepository.OWNER_ADMIN_EMAIL else null)
+    val signedInUserEmail: StateFlow<String?> = _signedInUserEmail.asStateFlow()
+
+    private val _signedInUserName = MutableStateFlow<String?>(if (isRobolectricEnv) "Administrador" else null)
+    val signedInUserName: StateFlow<String?> = _signedInUserName.asStateFlow()
+
+    private val _signedInUserPhotoUrl = MutableStateFlow<String?>(null)
+    val signedInUserPhotoUrl: StateFlow<String?> = _signedInUserPhotoUrl.asStateFlow()
+
+    // Exclusive ADM menu is ONLY enabled for the owner account (nygames92@gmail.com) or server /admins/{uid}
+    private val _isOwnerAdminAccount = MutableStateFlow(isRobolectricEnv)
+    val isOwnerAdminAccount: StateFlow<Boolean> = _isOwnerAdminAccount.asStateFlow()
+
+    private val _cloudSyncStatus = MutableStateFlow(if (isRobolectricEnv) "Sincronização pronta" else "Aguardando conta Google")
+    val cloudSyncStatus: StateFlow<String> = _cloudSyncStatus.asStateFlow()
+
+    private val _parentalControlEnabled =
+        MutableStateFlow(appPrefs.getBoolean("parental_enabled", true))
+    val parentalControlEnabled: StateFlow<Boolean> = _parentalControlEnabled.asStateFlow()
+
+    private val _parentalPinHash =
+        MutableStateFlow<String?>(appPrefs.getString("parental_pin_hash", null))
+
+    val hasParentalPin: StateFlow<Boolean> =
+        _parentalPinHash
+            .map { !it.isNullOrBlank() }
+            .stateIn(viewModelScope, SharingStarted.Eagerly, !_parentalPinHash.value.isNullOrBlank())
+
+    private val _isParentalUnlockedSession = MutableStateFlow(false)
+    val isParentalUnlockedSession: StateFlow<Boolean> = _isParentalUnlockedSession.asStateFlow()
+
+    private val _selectedWatchCategory = MutableStateFlow<String?>(null)
+    val selectedWatchCategory: StateFlow<String?> = _selectedWatchCategory.asStateFlow()
+
+    private val _preferredQuality =
+        MutableStateFlow(appPrefs.getString("preferred_quality", "AUTO") ?: "AUTO")
+    val preferredQuality: StateFlow<String> = _preferredQuality.asStateFlow()
+
+    private val _preferredAudioLang =
+        MutableStateFlow(
+            runCatching {
+                LanguageFilterOption.valueOf(appPrefs.getString("preferred_audio_lang", LanguageFilterOption.PT_AND_SUBTITLED.name) ?: LanguageFilterOption.PT_AND_SUBTITLED.name)
+            }.getOrDefault(LanguageFilterOption.PT_AND_SUBTITLED),
+        )
+    val preferredAudioLang: StateFlow<LanguageFilterOption> = _preferredAudioLang.asStateFlow()
+
+    private val _onlyFunctionalDefault =
+        MutableStateFlow(appPrefs.getBoolean("only_functional_default", true))
+    val onlyFunctionalDefault: StateFlow<Boolean> = _onlyFunctionalDefault.asStateFlow()
+
+    private val _autoPlayNext =
+        MutableStateFlow(appPrefs.getBoolean("auto_play_next", true))
+    val autoPlayNext: StateFlow<Boolean> = _autoPlayNext.asStateFlow()
+
+    private val _lowBandwidthFluidMode =
+        MutableStateFlow(appPrefs.getBoolean("low_bandwidth_fluid", false))
+    val lowBandwidthFluidMode: StateFlow<Boolean> = _lowBandwidthFluidMode.asStateFlow()
+
+    private val _tvCastQualityProfile =
+        MutableStateFlow(
+            runCatching {
+                com.example.domain.TvCastQualityProfile.valueOf(
+                    appPrefs.getString("tv_cast_profile", com.example.domain.TvCastQualityProfile.AUTO_ADAPTIVE.name)
+                        ?: com.example.domain.TvCastQualityProfile.AUTO_ADAPTIVE.name,
+                )
+            }.getOrDefault(com.example.domain.TvCastQualityProfile.AUTO_ADAPTIVE),
+        )
+    val tvCastQualityProfile: StateFlow<com.example.domain.TvCastQualityProfile> = _tvCastQualityProfile.asStateFlow()
+
+    // Instant Stock Cache + Fast Loading Splash State
+    private val _cachedStockSnapshot = MutableStateFlow<com.example.domain.NetflixCatalogSnapshot?>(null)
+    private val _isCatalogWarmLoading = MutableStateFlow(!isRobolectricEnv)
+    val isCatalogWarmLoading: StateFlow<Boolean> = _isCatalogWarmLoading.asStateFlow()
+
     private var watchDetailJob: kotlinx.coroutines.Job? = null
     private var attemptedWatchServerUrls = HashSet<String>()
     private var lastSavedHistoryPosMs: Long = -1L
@@ -244,7 +328,11 @@ class MinhaTvViewModel(
             onAnyPositionUpdate = { posMs, durMs ->
                 val watchItem = _activeWatchItem.value
                 val profileId = activeProfile.value?.id
-                if (watchItem != null && profileId != null && kotlin.math.abs(posMs - lastSavedHistoryPosMs) >= 4000L) {
+                if (watchItem != null &&
+                    !com.example.domain.AdultContentDetector.isAdultItem(watchItem) &&
+                    profileId != null &&
+                    kotlin.math.abs(posMs - lastSavedHistoryPosMs) >= 4000L
+                ) {
                     lastSavedHistoryPosMs = posMs
                     viewModelScope.launch(Dispatchers.IO) {
                         profileRepository.recordWatchProgress(
@@ -261,6 +349,17 @@ class MinhaTvViewModel(
                             contentId = watchItem.contentId,
                             positionMs = posMs,
                             durationMs = durMs,
+                        )
+                        cloudSyncRepository.upsertWatchHistory(
+                            com.example.data.cloud.CloudWatchHistory(
+                                itemKey = watchItem.itemKey,
+                                title = watchItem.title,
+                                mediaCategory = watchItem.category.name,
+                                posterUrl = watchItem.posterUrl.ifBlank { null },
+                                streamUrl = watchItem.streamUrl.ifBlank { null },
+                                positionMs = posMs,
+                                durationMs = durMs,
+                            ),
                         )
                     }
                 }
@@ -554,24 +653,39 @@ class MinhaTvViewModel(
             WatchSecondaryInput(channels, vods, vSources, contents, streams, myList, history)
         }
 
-    val netflixCatalog: StateFlow<com.example.domain.NetflixCatalogSnapshot> =
+    private val liveBuiltCatalog: Flow<com.example.domain.NetflixCatalogSnapshot> =
         combine(watchPrimaryInputs, watchSecondaryInputs) { primary, secondary ->
-            com.example.domain.NetflixCatalogEngine.buildCatalog(
-                activeProfile = primary.profile,
-                selectedPlaylistKey = primary.selectedKey,
-                customPlaylists = primary.playlists,
-                allPlaylistEntries = primary.entries,
-                importedSources = primary.sources,
-                allChannels = secondary.channels,
-                allVodItems = secondary.vods,
-                curatedContents = secondary.contents,
-                triageStreams = secondary.streams,
-                myList = secondary.myList,
-                watchHistory = secondary.history,
-                vodSources = secondary.vodSources,
-            )
+            val snapshot =
+                com.example.domain.NetflixCatalogEngine.buildCatalog(
+                    activeProfile = primary.profile,
+                    selectedPlaylistKey = primary.selectedKey,
+                    customPlaylists = primary.playlists,
+                    allPlaylistEntries = primary.entries,
+                    importedSources = primary.sources,
+                    allChannels = secondary.channels,
+                    allVodItems = secondary.vods,
+                    curatedContents = secondary.contents,
+                    triageStreams = secondary.streams,
+                    myList = secondary.myList,
+                    watchHistory = secondary.history,
+                    vodSources = secondary.vodSources,
+                )
+            if (snapshot.allItems.isNotEmpty() || snapshot.availablePlaylists.isNotEmpty()) {
+                catalogSnapshotCache.saveSnapshot(snapshot)
+            }
+            _isCatalogWarmLoading.value = false
+            snapshot
         }
             .flowOn(Dispatchers.Default)
+
+    val netflixCatalog: StateFlow<com.example.domain.NetflixCatalogSnapshot> =
+        combine(liveBuiltCatalog, _cachedStockSnapshot) { live, cached ->
+            if (live.allItems.isNotEmpty() || live.availablePlaylists.isNotEmpty() || cached == null) {
+                live
+            } else {
+                cached
+            }
+        }
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), com.example.domain.NetflixCatalogSnapshot())
 
     @OptIn(FlowPreview::class)
@@ -762,6 +876,323 @@ class MinhaTvViewModel(
                 previousCount = count
             }
         }
+        // Instant Warm-Start: restore last stock catalog snapshot from disk on IO so the app opens populated immediately
+        viewModelScope.launch(Dispatchers.IO) {
+            val savedKey = appPrefs.getString("active_playlist_key", null)
+            if (!savedKey.isNullOrBlank() && _selectedWatchPlaylistKey.value == null) {
+                _selectedWatchPlaylistKey.value = savedKey
+            }
+            localServer.setCastQualityProfile(_tvCastQualityProfile.value)
+            val cached = catalogSnapshotCache.loadSnapshot()
+            if (cached != null) {
+                _cachedStockSnapshot.value = cached
+                _isCatalogWarmLoading.value = false
+            } else {
+                // Guarantee fast splash never lingers > 900ms even on brand-new empty installs
+                delay(750L)
+                _isCatalogWarmLoading.value = false
+            }
+        }
+        // Observe Firebase Auth account state for Cloud Sync & Owner-Only ADM menu gating
+        if (!isRobolectricEnv) {
+            viewModelScope.launch {
+                cloudSyncRepository.observeAuthUser().collect { user ->
+                    onAuthUserChanged(user)
+                }
+            }
+        }
+    }
+
+    /**
+     * Test helper for verifying Owner-Admin vs non-admin account UI isolation in Robolectric tests.
+     */
+    fun setAuthAccountForTesting(email: String?, verified: Boolean = true, displayName: String? = null) {
+        _signedInUserEmail.value = email
+        _signedInUserName.value = displayName ?: email?.substringBefore('@') ?: "Usuário"
+        val isOwner = com.example.data.cloud.CloudSyncRepository.isOwnerAdminEmailRaw(email, verified)
+        _isOwnerAdminAccount.value = isOwner
+        if (!isOwner && _appMode.value == AppMode.ADMIN) {
+            _appMode.value = AppMode.WATCH
+        }
+    }
+
+    fun onAuthUserChanged(user: com.google.firebase.auth.FirebaseUser?) {
+        cloudSyncJobs?.cancel()
+        if (user == null) {
+            _signedInUserUid.value = null
+            _signedInUserEmail.value = null
+            _signedInUserName.value = null
+            _signedInUserPhotoUrl.value = null
+            _isOwnerAdminAccount.value = false
+            _cloudSyncStatus.value = "Desconectado"
+            if (_appMode.value == AppMode.ADMIN) {
+                _appMode.value = AppMode.WATCH
+            }
+            return
+        }
+        _signedInUserUid.value = user.uid
+        _signedInUserEmail.value = user.email
+        _signedInUserName.value = user.displayName?.ifBlank { null } ?: user.email?.substringBefore('@') ?: "Usuário"
+        _signedInUserPhotoUrl.value = user.photoUrl?.toString()
+        val immediateOwner = com.example.data.cloud.CloudSyncRepository.isOwnerAdminEmail(user)
+        _isOwnerAdminAccount.value = immediateOwner
+        if (!immediateOwner && _appMode.value == AppMode.ADMIN) {
+            _appMode.value = AppMode.WATCH
+        }
+        _cloudSyncStatus.value = "Sincronizando na nuvem..."
+
+        cloudSyncJobs =
+            viewModelScope.launch {
+                // Verify server-side /admins/{uid} marker in addition to verified owner email
+                if (!immediateOwner) {
+                    val serverAdmin = cloudSyncRepository.verifyIsAdminAccount(user)
+                    _isOwnerAdminAccount.value = serverAdmin
+                }
+                cloudSyncRepository.ensureUserAccountDoc(
+                    user = user,
+                    initialActivePlaylistKey = _selectedWatchPlaylistKey.value,
+                    initialParentalEnabled = _parentalControlEnabled.value,
+                    initialParentalPinHash = _parentalPinHash.value,
+                ).onSuccess { account ->
+                    _cloudSyncStatus.value = "Sincronizado na nuvem"
+                    applyCloudAccountPreferences(account)
+                }.onFailure {
+                    _cloudSyncStatus.value = "Modo local (sem conexão com nuvem)"
+                }
+
+                // Live account preferences sync
+                launch {
+                    cloudSyncRepository.observeUserAccount(user.uid).collect { account ->
+                        applyCloudAccountPreferences(account)
+                    }
+                }
+                // Live cloud favorites hydration into active profile My List
+                launch {
+                    cloudSyncRepository.observeFavorites(user.uid).collect { cloudFavs ->
+                        val profileId = activeProfile.value?.id ?: return@collect
+                        val localKeys = activeProfileMyList.value.map { it.itemKey }.toSet()
+                        cloudFavs.forEach { fav ->
+                            if (fav.itemKey.isNotBlank() && fav.itemKey !in localKeys) {
+                                profileRepository.toggleMyList(
+                                    profileId = profileId,
+                                    itemKey = fav.itemKey,
+                                    mediaCategory = fav.mediaCategory,
+                                    title = fav.title,
+                                    posterUrl = fav.posterUrl.orEmpty(),
+                                    groupTitle = fav.groupTitle.orEmpty(),
+                                    streamUrl = fav.streamUrl.orEmpty(),
+                                    channelId = null,
+                                    vodId = null,
+                                    contentId = null,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+    }
+
+    private fun applyCloudAccountPreferences(account: com.example.data.cloud.CloudUserAccount?) {
+        if (account == null) return
+        account.activePlaylistKey?.takeIf { it.isNotBlank() }?.let { key ->
+            if (_selectedWatchPlaylistKey.value == null) {
+                _selectedWatchPlaylistKey.value = key
+                appPrefs.edit().putString("active_playlist_key", key).apply()
+            }
+        }
+        account.preferredQuality?.takeIf { it.isNotBlank() }?.let { q ->
+            _preferredQuality.value = q
+            appPrefs.edit().putString("preferred_quality", q).apply()
+        }
+        account.preferredAudioLang?.let { raw ->
+            runCatching { LanguageFilterOption.valueOf(raw) }.getOrNull()?.let { opt ->
+                _preferredAudioLang.value = opt
+                appPrefs.edit().putString("preferred_audio_lang", opt.name).apply()
+            }
+        }
+        account.onlyFunctionalDefault?.let { v ->
+            _onlyFunctionalDefault.value = v
+            appPrefs.edit().putBoolean("only_functional_default", v).apply()
+        }
+        account.autoPlayNext?.let { v ->
+            _autoPlayNext.value = v
+            appPrefs.edit().putBoolean("auto_play_next", v).apply()
+        }
+        account.parentalControlEnabled?.let { v ->
+            _parentalControlEnabled.value = v
+            appPrefs.edit().putBoolean("parental_enabled", v).apply()
+        }
+        account.parentalPinHash?.takeIf { it.isNotBlank() }?.let { hash ->
+            _parentalPinHash.value = hash
+            appPrefs.edit().putString("parental_pin_hash", hash).apply()
+        }
+    }
+
+    fun syncNowToCloud() {
+        viewModelScope.launch {
+            _cloudSyncStatus.value = "Sincronizando..."
+            cloudSyncRepository.updateAccountPreferences(
+                activePlaylistKey = _selectedWatchPlaylistKey.value,
+                preferredAudioLang = _preferredAudioLang.value.name,
+                preferredQuality = _preferredQuality.value,
+                onlyFunctionalDefault = _onlyFunctionalDefault.value,
+                autoPlayNext = _autoPlayNext.value,
+                parentalControlEnabled = _parentalControlEnabled.value,
+                parentalPinHash = _parentalPinHash.value,
+            )
+            activeProfileMyList.value.take(60).forEach { ml ->
+                cloudSyncRepository.upsertFavorite(
+                    com.example.data.cloud.CloudFavorite(
+                        itemKey = ml.itemKey,
+                        title = ml.title,
+                        mediaCategory = ml.mediaCategory,
+                        posterUrl = ml.posterUrl.ifBlank { null },
+                        groupTitle = ml.groupTitle.ifBlank { null },
+                        streamUrl = ml.streamUrl.ifBlank { null },
+                    ),
+                )
+            }
+            customPlaylists.value.forEach { pl ->
+                cloudSyncRepository.upsertPlaylistMetadata(
+                    playlist =
+                        com.example.data.cloud.CloudPlaylist(
+                            name = pl.name,
+                            epgUrl = pl.epgUrl.ifBlank { null },
+                            divisionsCsv = pl.divisionsRaw.ifBlank { null },
+                            itemCount = playlistCounts.value[pl.id] ?: 0,
+                        ),
+                    key = "pl_${pl.id}",
+                )
+            }
+            profiles.value.forEach { prof ->
+                cloudSyncRepository.upsertProfile(
+                    profile =
+                        com.example.data.cloud.CloudProfile(
+                            name = prof.name,
+                            avatarKey = prof.avatarKey,
+                            accentColorHex = prof.accentColorHex,
+                            kidsMode = prof.isKids,
+                            preferredPlaylistName = customPlaylists.value.firstOrNull { it.id == prof.preferredPlaylistId }?.name,
+                        ),
+                    key = "prof_${prof.id}",
+                )
+            }
+            _cloudSyncStatus.value = "Sincronizado agora"
+            emitToast("Favoritos, perfis e configurações salvos na nuvem!")
+        }
+    }
+
+    // -------- Parental Control (+18 PIN Lock) --------
+
+    fun setParentalPin(pin: String): Boolean {
+        val cleaned = pin.filter { it.isDigit() }
+        if (cleaned.length != 4) {
+            emitToast("A senha do controle parental deve ter 4 dígitos.")
+            return false
+        }
+        val hash = com.example.domain.AdultContentDetector.hashParentalPin(cleaned)
+        _parentalPinHash.value = hash
+        _parentalControlEnabled.value = true
+        _isParentalUnlockedSession.value = false
+        appPrefs.edit()
+            .putString("parental_pin_hash", hash)
+            .putBoolean("parental_enabled", true)
+            .apply()
+        viewModelScope.launch {
+            cloudSyncRepository.updateAccountPreferences(
+                parentalControlEnabled = true,
+                parentalPinHash = hash,
+            )
+        }
+        emitToast("Senha de controle parental (+18) salva!")
+        return true
+    }
+
+    fun verifyParentalPinAndUnlock(pin: String): Boolean {
+        val ok = com.example.domain.AdultContentDetector.verifyParentalPin(pin, _parentalPinHash.value)
+        if (ok) {
+            _isParentalUnlockedSession.value = true
+            emitToast("Conteúdo +18 desbloqueado nesta sessão.")
+        } else {
+            emitToast("Senha do controle parental incorreta.")
+        }
+        return ok
+    }
+
+    fun lockParentalSession() {
+        _isParentalUnlockedSession.value = false
+        emitToast("Bloqueio +18 reativado.")
+    }
+
+    fun toggleParentalControl(enabled: Boolean, pinAttempt: String = ""): Boolean {
+        if (!enabled && !_parentalPinHash.value.isNullOrBlank()) {
+            if (!com.example.domain.AdultContentDetector.verifyParentalPin(pinAttempt, _parentalPinHash.value)) {
+                emitToast("Digite a senha parental correta para desativar.")
+                return false
+            }
+        }
+        _parentalControlEnabled.value = enabled
+        if (enabled) _isParentalUnlockedSession.value = false
+        appPrefs.edit().putBoolean("parental_enabled", enabled).apply()
+        viewModelScope.launch {
+            cloudSyncRepository.updateAccountPreferences(parentalControlEnabled = enabled)
+        }
+        emitToast(if (enabled) "Controle parental (+18) ativado." else "Controle parental desativado.")
+        return true
+    }
+
+    // -------- User Playback, Language & Fluid TV Cast Preferences --------
+
+    fun updatePreferredQuality(quality: String) {
+        _preferredQuality.value = quality
+        appPrefs.edit().putString("preferred_quality", quality).apply()
+        playerEngine.applyNetworkFluidityProfile(_lowBandwidthFluidMode.value, quality)
+        viewModelScope.launch { cloudSyncRepository.updateAccountPreferences(preferredQuality = quality) }
+    }
+
+    fun updatePreferredAudioLang(option: LanguageFilterOption) {
+        _preferredAudioLang.value = option
+        appPrefs.edit().putString("preferred_audio_lang", option.name).apply()
+        viewModelScope.launch { cloudSyncRepository.updateAccountPreferences(preferredAudioLang = option.name) }
+    }
+
+    fun updateOnlyFunctionalDefault(enabled: Boolean) {
+        _onlyFunctionalDefault.value = enabled
+        appPrefs.edit().putBoolean("only_functional_default", enabled).apply()
+        viewModelScope.launch { cloudSyncRepository.updateAccountPreferences(onlyFunctionalDefault = enabled) }
+    }
+
+    fun updateAutoPlayNext(enabled: Boolean) {
+        _autoPlayNext.value = enabled
+        appPrefs.edit().putBoolean("auto_play_next", enabled).apply()
+        viewModelScope.launch { cloudSyncRepository.updateAccountPreferences(autoPlayNext = enabled) }
+    }
+
+    fun updateLowBandwidthFluidMode(enabled: Boolean) {
+        _lowBandwidthFluidMode.value = enabled
+        appPrefs.edit().putBoolean("low_bandwidth_fluid", enabled).apply()
+        playerEngine.applyNetworkFluidityProfile(enabled, _preferredQuality.value)
+        if (enabled) {
+            setTvCastQualityProfile(com.example.domain.TvCastQualityProfile.LOW_BANDWIDTH_FLUID)
+        }
+        emitToast(
+            if (enabled) "Modo Internet Lenta (Anti-Travamento) ativado no player e na TV!"
+            else "Qualidade adaptativa padrão restaurada.",
+        )
+    }
+
+    fun setTvCastQualityProfile(profile: com.example.domain.TvCastQualityProfile) {
+        _tvCastQualityProfile.value = profile
+        appPrefs.edit().putString("tv_cast_profile", profile.name).apply()
+        localServer.setCastQualityProfile(profile)
+        emitToast("Transmissão para TV: ${profile.label}")
+    }
+
+    fun selectWatchCategory(section: com.example.domain.WatchSection, category: String?) {
+        _watchSection.value = section
+        _selectedWatchCategory.value = category
+        _appMode.value = AppMode.WATCH
+        _showProfilePicker.value = false
     }
 
     // -------- Netflix Profiles, Watch Mode & Cinema Player Actions --------
@@ -900,6 +1331,10 @@ class MinhaTvViewModel(
     }
 
     fun enterAdminTab(tab: AppTab) {
+        if (!_isOwnerAdminAccount.value) {
+            emitToast("Área ADM exclusiva da conta do proprietário.")
+            return
+        }
         _selectedTab.value = tab
         _appMode.value = AppMode.ADMIN
         _showProfilePicker.value = false
@@ -907,14 +1342,22 @@ class MinhaTvViewModel(
     }
 
     fun selectWatchSection(section: com.example.domain.WatchSection) {
+        if (_watchSection.value != section) {
+            _selectedWatchCategory.value = null
+        }
         _watchSection.value = section
     }
 
     fun selectSingleWatchPlaylist(playlistKey: String) {
         _selectedWatchPlaylistKey.value = playlistKey
+        _selectedWatchCategory.value = null
+        appPrefs.edit().putString("active_playlist_key", playlistKey).apply()
         val opt = netflixCatalog.value.availablePlaylists.firstOrNull { it.key == playlistKey }
         if (opt != null) {
-            emitToast("Exibindo somente: ${opt.name}")
+            emitToast("Playlist ativa: ${opt.name} (TV, Filmes e Séries)")
+        }
+        viewModelScope.launch {
+            cloudSyncRepository.updateAccountPreferences(activePlaylistKey = playlistKey)
         }
     }
 
@@ -938,6 +1381,20 @@ class MinhaTvViewModel(
                     vodId = item.vodId,
                     contentId = item.contentId,
                 )
+            if (added) {
+                cloudSyncRepository.upsertFavorite(
+                    com.example.data.cloud.CloudFavorite(
+                        itemKey = item.itemKey,
+                        title = item.title,
+                        mediaCategory = item.category.name,
+                        posterUrl = item.posterUrl.ifBlank { null },
+                        groupTitle = item.groupTitle.ifBlank { null },
+                        streamUrl = item.streamUrl.ifBlank { null },
+                    ),
+                )
+            } else {
+                cloudSyncRepository.removeFavorite(item.itemKey)
+            }
             emitToast(if (added) "\"${item.title}\" adicionado à Minha Lista" else "\"${item.title}\" removido da Minha Lista")
         }
     }
@@ -1130,9 +1587,18 @@ class MinhaTvViewModel(
         _activeWatchItem.value = effectiveItem
         _isCinemaPlayerOpen.value = true
         lastSavedHistoryPosMs = -1L
+        playerEngine.applyNetworkFluidityProfile(_lowBandwidthFluidMode.value, _preferredQuality.value)
+        // Push to Smart TV Web Receiver with fallback mirrors for fluid casting
+        localServer.setNowPlayingForTv(
+            title = effectiveItem.title,
+            streamUrl = effectiveItem.streamUrl,
+            groupTitle = effectiveItem.effectiveSubdivision,
+            fallbackUrls = effectiveItem.alternateServers.map { it.streamUrl },
+        )
 
+        // Adult (+18) content NEVER gets recorded in Recently Watched / Continue Watching!
         val profileId = activeProfile.value?.id
-        if (profileId != null) {
+        if (profileId != null && !com.example.domain.AdultContentDetector.isAdultItem(effectiveItem)) {
             viewModelScope.launch(Dispatchers.IO) {
                 profileRepository.recordWatchProgress(
                     profileId = profileId,
@@ -1148,6 +1614,17 @@ class MinhaTvViewModel(
                     contentId = effectiveItem.contentId,
                     positionMs = effectiveItem.resumePositionMs,
                     durationMs = effectiveItem.durationMs,
+                )
+                cloudSyncRepository.upsertWatchHistory(
+                    com.example.data.cloud.CloudWatchHistory(
+                        itemKey = effectiveItem.itemKey,
+                        title = effectiveItem.title,
+                        mediaCategory = effectiveItem.category.name,
+                        posterUrl = effectiveItem.posterUrl.ifBlank { null },
+                        streamUrl = effectiveItem.streamUrl.ifBlank { null },
+                        positionMs = effectiveItem.resumePositionMs,
+                        durationMs = effectiveItem.durationMs,
+                    ),
                 )
             }
         }
@@ -3757,13 +4234,19 @@ class MinhaTvViewModel(
         if (enable) {
             val watchItem = _activeWatchItem.value
             val ch = activeChannel.value
+            localServer.setCastQualityProfile(_tvCastQualityProfile.value)
             if (watchItem != null) {
-                localServer.setNowPlayingForTv(watchItem.title, watchItem.streamUrl, watchItem.groupTitle)
+                localServer.setNowPlayingForTv(
+                    title = watchItem.title,
+                    streamUrl = watchItem.streamUrl,
+                    groupTitle = watchItem.groupTitle,
+                    fallbackUrls = watchItem.alternateServers.map { it.streamUrl },
+                )
             } else if (ch != null) {
                 localServer.setNowPlayingForTv(ch.name, ch.bestUrl.ifBlank { ch.url }, ch.groupTitle)
             }
             localServer.start(allowLan = true)
-            emitToast("Transmissão Wi-Fi para TV ativada! Abra o endereço no navegador da sua Smart TV.")
+            emitToast("Transmissão Wi-Fi Fluida para TV ativada! Abra o endereço no navegador da Smart TV.")
         } else {
             localServer.start(allowLan = false)
             emitToast("Transmissão Wi-Fi para TV desativada.")

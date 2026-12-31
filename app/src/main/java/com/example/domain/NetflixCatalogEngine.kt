@@ -50,6 +50,9 @@ data class WatchPlaylistOption(
     val id: Long,
     val name: String,
     val itemCount: Int,
+    val liveCount: Int = 0,
+    val moviesCount: Int = 0,
+    val seriesCount: Int = 0,
 )
 
 /**
@@ -170,6 +173,13 @@ data class NetflixCatalogSnapshot(
     val continueWatching: List<WatchMediaItem> = emptyList(),
     val myListItems: List<WatchMediaItem> = emptyList(),
     val topTenItems: List<WatchMediaItem> = emptyList(),
+    val famousLiveChannels: List<WatchMediaItem> = emptyList(),
+    val movieReleases: List<WatchMediaItem> = emptyList(),
+    val seriesReleases: List<WatchSeriesGroup> = emptyList(),
+    val allCategoryCounts: List<Pair<String, Int>> = emptyList(),
+    val liveCategoryCounts: List<Pair<String, Int>> = emptyList(),
+    val movieCategoryCounts: List<Pair<String, Int>> = emptyList(),
+    val seriesCategoryCounts: List<Pair<String, Int>> = emptyList(),
     val liveChannels: List<WatchMediaItem> = emptyList(),
     val movies: List<WatchMediaItem> = emptyList(),
     val seriesGroups: List<WatchSeriesGroup> = emptyList(),
@@ -177,9 +187,11 @@ data class NetflixCatalogSnapshot(
     val shelves: List<WatchShelf> = emptyList(),
     val liveShelves: List<WatchShelf> = emptyList(),
     val movieShelves: List<WatchShelf> = emptyList(),
+    val seriesShelves: List<WatchShelf> = emptyList(),
     val totalRawEntries: Int = 0,
     val filteredOutByRulesCount: Int = 0,
     val verifiedFunctionalCount: Int = 0,
+    val isFromStockCache: Boolean = false,
 )
 
 /**
@@ -384,6 +396,79 @@ object NetflixCatalogEngine {
         }
     }
 
+    /**
+     * Dedicated categorizer for VOD Movies (strictly separated from Live TV channel categories).
+     */
+    fun normalizeVodMovieCategory(
+        title: String,
+        rawGroup: String,
+        synopsis: String = "",
+    ): String {
+        if (AdultContentDetector.isAdultContent(title = title, groupTitle = rawGroup, synopsis = synopsis)) {
+            return "Adulto (+18)"
+        }
+        val cleaned = stripLangPrefixes(rawGroup)
+        val hay = "$cleaned $title $synopsis".lowercase()
+        return when {
+            hay.contains("lançamento") || hay.contains("lancamento") || hay.contains("estreia") || hay.contains("2025") || hay.contains("2026") -> "Lançamentos"
+            hay.contains("terror") || hay.contains("horror") || hay.contains("suspense") || hay.contains("thriller") -> "Terror & Suspense"
+            hay.contains("ação") || hay.contains("acao") || hay.contains("action") || hay.contains("aventura") || hay.contains("adventure") || hay.contains("guerra") -> "Ação & Aventura"
+            hay.contains("comédia") || hay.contains("comedia") || hay.contains("comedy") || hay.contains("humor") -> "Comédia"
+            hay.contains("ficção") || hay.contains("ficcao") || hay.contains("sci-fi") || hay.contains("fantasia") || hay.contains("fantasy") || hay.contains("marvel") || hay.contains("dc ") -> "Ficção & Fantasia"
+            hay.contains("animação") || hay.contains("animacao") || hay.contains("animation") || hay.contains("infantil") || hay.contains("kids") || hay.contains("disney") || hay.contains("pixar") -> "Animação & Família"
+            hay.contains("romance") || hay.contains("romântic") || hay.contains("romantic") -> "Romance"
+            hay.contains("crime") || hay.contains("policial") || hay.contains("máfia") || hay.contains("mafia") -> "Crime & Policial"
+            hay.contains("documentár") || hay.contains("documentar") || hay.contains("documentary") -> "Documentários"
+            hay.contains("nacional") || hay.contains("brasil") -> "Filmes Nacionais"
+            hay.contains("clássic") || hay.contains("classic") || hay.contains("retrô") || hay.contains("retro") -> "Clássicos"
+            hay.contains("drama") -> "Drama"
+            else -> {
+                val base = normalizeSubdivision(cleaned, WatchMediaCategory.MOVIE, preserveCustomName = false)
+                if (base.equals("Canais Abertos", ignoreCase = true) || base.equals("Filmes & Séries", ignoreCase = true)) {
+                    "Filmes Gerais"
+                } else {
+                    base
+                }
+            }
+        }
+    }
+
+    /**
+     * Dedicated categorizer for VOD Series (strictly separated from Live TV and Movie categories).
+     */
+    fun normalizeVodSeriesCategory(
+        title: String,
+        rawGroup: String,
+        synopsis: String = "",
+    ): String {
+        if (AdultContentDetector.isAdultContent(title = title, groupTitle = rawGroup, synopsis = synopsis)) {
+            return "Adulto (+18)"
+        }
+        val cleaned = stripLangPrefixes(rawGroup)
+        val hay = "$cleaned $title $synopsis".lowercase()
+        return when {
+            hay.contains("anime") || hay.contains("animação") || hay.contains("animacao") || hay.contains("desenho") -> "Animes & Animação"
+            hay.contains("dorama") || hay.contains("k-drama") || hay.contains("kdrama") || hay.contains("corean") || hay.contains("asiátic") -> "Doramas & Asiáticas"
+            hay.contains("novela") || hay.contains("telenovela") -> "Novelas"
+            hay.contains("reality") || hay.contains("documentár") || hay.contains("documentar") -> "Reality & Documental"
+            hay.contains("infantil") || hay.contains("kids") || hay.contains("família") || hay.contains("familia") -> "Séries Infantis"
+            hay.contains("terror") || hay.contains("horror") || hay.contains("suspense") || hay.contains("thriller") -> "Suspense & Terror"
+            hay.contains("ação") || hay.contains("acao") || hay.contains("action") || hay.contains("aventura") -> "Ação & Aventura"
+            hay.contains("comédia") || hay.contains("comedia") || hay.contains("sitcom") || hay.contains("comedy") -> "Comédia"
+            hay.contains("ficção") || hay.contains("ficcao") || hay.contains("sci-fi") || hay.contains("fantasia") -> "Ficção & Fantasia"
+            hay.contains("crime") || hay.contains("policial") || hay.contains("investiga") -> "Crime & Investigação"
+            hay.contains("drama") || hay.contains("romance") -> "Drama & Romance"
+            else -> {
+                val base = normalizeSubdivision(cleaned, WatchMediaCategory.SERIES, preserveCustomName = false)
+                if (base.equals("Canais Abertos", ignoreCase = true) || base.equals("Filmes & Séries", ignoreCase = true)) {
+                    "Séries Gerais"
+                } else {
+                    base
+                }
+            }
+        }
+    }
+
     private fun stripLangPrefixes(raw: String): String =
         raw.trim()
             .removePrefix("PT •")
@@ -414,14 +499,28 @@ object NetflixCatalogEngine {
         val options = ArrayList<WatchPlaylistOption>()
         val entriesByPlaylist = allPlaylistEntries.groupBy { it.playlistId }
         customPlaylists.forEach { pl ->
-            val count = entriesByPlaylist[pl.id]?.size ?: 0
+            val plEntries = entriesByPlaylist[pl.id].orEmpty()
+            var plLive = 0
+            var plMovies = 0
+            var plSeries = 0
+            plEntries.forEach { entry ->
+                val effUrl = entry.bestUrl.ifBlank { entry.url }
+                when (classifyMedia(entry.customName, entry.customGroup, effUrl).category) {
+                    WatchMediaCategory.LIVE -> plLive++
+                    WatchMediaCategory.MOVIE -> plMovies++
+                    WatchMediaCategory.SERIES -> plSeries++
+                }
+            }
             options +=
                 WatchPlaylistOption(
                     key = customPlaylistKey(pl.id),
                     type = WatchPlaylistType.CUSTOM_PLAYLIST,
                     id = pl.id,
                     name = pl.name,
-                    itemCount = count,
+                    itemCount = plEntries.size,
+                    liveCount = plLive,
+                    moviesCount = plMovies,
+                    seriesCount = plSeries,
                 )
         }
 
@@ -500,10 +599,15 @@ object NetflixCatalogEngine {
                     sourceHint = sourceHint,
                 )
             val subdivision =
-                if (classification.category == WatchMediaCategory.LIVE) {
-                    normalizeIptvBoxCategory(ch.name, ch.groupTitle, preserveCustomName = false)
-                } else {
-                    normalizeSubdivision(ch.groupTitle, classification.category, preserveCustomName = false)
+                when (classification.category) {
+                    WatchMediaCategory.LIVE ->
+                        if (AdultContentDetector.isAdultContent(ch.name, ch.groupTitle, streamUrl = effectiveUrl)) {
+                            "Adulto (+18)"
+                        } else {
+                            normalizeIptvBoxCategory(ch.name, ch.groupTitle, preserveCustomName = false)
+                        }
+                    WatchMediaCategory.MOVIE -> normalizeVodMovieCategory(ch.name, ch.groupTitle)
+                    WatchMediaCategory.SERIES -> normalizeVodSeriesCategory(ch.name, ch.groupTitle)
                 }
             val isVerified = ch.status == ChannelStatus.ONLINE || ch.curationStatus == CurationStatus.ADDED
             val sourceLabel = sourcesById[ch.sourceId]?.name?.ifBlank { "Servidor IPTV" } ?: "Servidor IPTV"
@@ -581,10 +685,12 @@ object NetflixCatalogEngine {
                     }
                 val effectiveGroup = content.groupTitle.ifBlank { best.groupTitle.ifBlank { category.label } }
                 val subdivision =
-                    if (category == WatchMediaCategory.LIVE) {
-                        normalizeIptvBoxCategory(content.title, effectiveGroup, preserveCustomName = false)
-                    } else {
-                        normalizeSubdivision(effectiveGroup, category, preserveCustomName = false)
+                    when (category) {
+                        WatchMediaCategory.LIVE ->
+                            if (AdultContentDetector.isAdultContent(content.title, effectiveGroup)) "Adulto (+18)"
+                            else normalizeIptvBoxCategory(content.title, effectiveGroup, preserveCustomName = false)
+                        WatchMediaCategory.MOVIE -> normalizeVodMovieCategory(content.title, effectiveGroup, content.plot)
+                        WatchMediaCategory.SERIES -> normalizeVodSeriesCategory(content.title, effectiveGroup, content.plot)
                     }
                 val lang =
                     StreamLanguageClassifier.classify(
@@ -673,8 +779,12 @@ object NetflixCatalogEngine {
                         vod.mediaType == VodMediaType.SERIES || se != null -> WatchMediaCategory.SERIES
                         else -> WatchMediaCategory.MOVIE
                     }
-                val effectiveGroup = vod.category.ifBlank { category.label }
-                val subdivision = normalizeSubdivision(effectiveGroup, category, preserveCustomName = false)
+                val effectiveGroup = vod.category.ifBlank { "VOD" }
+                val subdivision =
+                    when (category) {
+                        WatchMediaCategory.SERIES -> normalizeVodSeriesCategory(vod.title, effectiveGroup, vod.synopsis)
+                        else -> normalizeVodMovieCategory(vod.title, effectiveGroup, vod.synopsis)
+                    }
                 val sourceName = vodSourcesById[vod.sourceId]?.name?.ifBlank { "Servidor VOD" } ?: "Servidor VOD"
                 val lang =
                     StreamLanguageClassifier.classify(
@@ -746,15 +856,17 @@ object NetflixCatalogEngine {
                             url = effectiveUrl,
                         )
                     val subdivision =
-                        if (ContentCategorizer.isMessyOrGenericGroup(entry.customGroup)) {
-                            ContentCategorizer.categorize(
-                                name = entry.customName,
-                                rawGroup = entry.customGroup,
-                                url = effectiveUrl,
-                                tvgId = entry.tvgId,
-                            )
-                        } else {
-                            normalizeSubdivision(entry.customGroup, classification.category, preserveCustomName = true)
+                        when (classification.category) {
+                            WatchMediaCategory.LIVE ->
+                                if (AdultContentDetector.isAdultContent(entry.customName, entry.customGroup, streamUrl = effectiveUrl)) {
+                                    "Adulto (+18)"
+                                } else if (ContentCategorizer.isMessyOrGenericGroup(entry.customGroup)) {
+                                    normalizeIptvBoxCategory(entry.customName, entry.customGroup, preserveCustomName = false)
+                                } else {
+                                    normalizeSubdivision(entry.customGroup, WatchMediaCategory.LIVE, preserveCustomName = true)
+                                }
+                            WatchMediaCategory.MOVIE -> normalizeVodMovieCategory(entry.customName, entry.customGroup)
+                            WatchMediaCategory.SERIES -> normalizeVodSeriesCategory(entry.customName, entry.customGroup)
                         }
                     val isVerified = entry.status == ChannelStatus.ONLINE || entry.curationStatus == CurationStatus.ADDED
                     rawItems +=
@@ -945,9 +1057,12 @@ object NetflixCatalogEngine {
                 }
                 .sortedByDescending { it.score }
 
+        // Adult (+18) content NEVER appears in Continue Watching / Recently Watched
         val continueWatching =
             watchHistory.mapNotNull { h ->
-                itemByKey[h.itemKey]?.copy(resumePositionMs = h.positionMs, durationMs = h.durationMs)
+                itemByKey[h.itemKey]
+                    ?.takeUnless { AdultContentDetector.isAdultItem(it) }
+                    ?.copy(resumePositionMs = h.positionMs, durationMs = h.durationMs)
             }
 
         val myListItems =
@@ -955,18 +1070,55 @@ object NetflixCatalogEngine {
                 itemByKey[m.itemKey]?.copy(isInMyList = true)
             }
 
+        val nonAdultMovies = movies.filterNot { AdultContentDetector.isAdultItem(it) }
+        val nonAdultSeries = seriesGroups.filterNot { AdultContentDetector.isAdultItem(it.representativeItem) }
+        val nonAdultLive = liveChannels.filterNot { AdultContentDetector.isAdultItem(it) }
+
         val heroItem =
-            (movies + seriesGroups.map { it.representativeItem })
+            (nonAdultMovies + nonAdultSeries.map { it.representativeItem })
                 .maxByOrNull {
                     it.score +
                         (if (it.isVerifiedFunctional) 30.0 else 0.0) +
                         (if (it.posterUrl.isNotBlank()) 40.0 else 0.0) +
-                        (if (it.synopsis.isNotBlank()) 10.0 else 0.0)
+                        (if (it.synopsis.isNotBlank()) 10.0 else 0.0) +
+                        (if ((it.year ?: 0) >= 2024) 15.0 else 0.0)
                 }
-                ?: liveChannels.maxByOrNull { it.score + (if (it.posterUrl.isNotBlank()) 30.0 else 0.0) }
+                ?: nonAdultLive.maxByOrNull {
+                    AdultContentDetector.famousChannelRank(it.title) * 2.0 +
+                        it.score +
+                        (if (it.posterUrl.isNotBlank()) 30.0 else 0.0)
+                }
+
+        val famousLiveChannels =
+            nonAdultLive
+                .sortedWith(
+                    compareByDescending<WatchMediaItem> { AdultContentDetector.famousChannelRank(it.title) }
+                        .thenByDescending { it.isVerifiedFunctional }
+                        .thenByDescending { it.score }
+                        .thenBy { it.title.lowercase() }
+                )
+                .take(24)
+
+        val movieReleases =
+            nonAdultMovies
+                .sortedWith(
+                    compareByDescending<WatchMediaItem> { it.year ?: 0 }
+                        .thenByDescending { it.posterUrl.isNotBlank() }
+                        .thenByDescending { it.score }
+                )
+                .take(24)
+
+        val seriesReleases =
+            nonAdultSeries
+                .sortedWith(
+                    compareByDescending<WatchSeriesGroup> { it.year ?: 0 }
+                        .thenByDescending { it.posterUrl.isNotBlank() }
+                        .thenByDescending { it.score }
+                )
+                .take(24)
 
         val topTenItems =
-            (movies + seriesGroups.map { it.representativeItem } + liveChannels)
+            (nonAdultMovies + nonAdultSeries.map { it.representativeItem } + famousLiveChannels)
                 .distinctBy { it.itemKey }
                 .sortedByDescending {
                     it.score +
@@ -977,32 +1129,31 @@ object NetflixCatalogEngine {
                 .take(10)
 
         val shelves = ArrayList<WatchShelf>()
-        if (movies.isNotEmpty()) {
-            shelves += WatchShelf("movies_featured", "Filmes em Destaque", movies.sortedByDescending { it.score }.take(24), isLandscape = false)
+        if (nonAdultMovies.isNotEmpty()) {
+            shelves += WatchShelf("movies_featured", "Filmes em Destaque", nonAdultMovies.sortedByDescending { it.score }.take(24), isLandscape = false)
         }
-        if (seriesGroups.isNotEmpty()) {
-            shelves += WatchShelf("series_featured", "Séries para Maratonar", seriesGroups.map { it.representativeItem }.take(24), isLandscape = false)
+        if (nonAdultSeries.isNotEmpty()) {
+            shelves += WatchShelf("series_featured", "Séries para Maratonar", nonAdultSeries.map { it.representativeItem }.take(24), isLandscape = false)
         }
-        if (liveChannels.isNotEmpty()) {
-            shelves += WatchShelf("live_now", "Canais Ao Vivo", liveChannels.take(24), isLandscape = true)
+        if (famousLiveChannels.isNotEmpty()) {
+            shelves += WatchShelf("live_now", "Canais Ao Vivo", famousLiveChannels.take(24), isLandscape = true)
         }
-        deduped
+        (nonAdultMovies + nonAdultSeries.map { it.representativeItem })
             .groupBy { it.effectiveSubdivision }
             .entries
             .sortedByDescending { it.value.size }
-            .take(14)
+            .take(12)
             .forEach { (subName, groupItems) ->
-                val mostlyLive = groupItems.count { it.isLive } >= groupItems.size / 2
                 shelves +=
                     WatchShelf(
                         id = "sub_$subName",
                         title = subName,
                         items = groupItems.take(24),
-                        isLandscape = mostlyLive,
+                        isLandscape = false,
                     )
             }
 
-        // Order Live TV shelves like commercial Brazilian IPTV boxes
+        // Order Live TV shelves like commercial Brazilian IPTV boxes (separate from VOD genres!)
         val iptvOrder =
             listOf(
                 "Canais Abertos",
@@ -1017,6 +1168,7 @@ object NetflixCatalogEngine {
                 "Portugal",
                 "Educação & TV Pública",
                 "Religioso",
+                "Adulto (+18)",
             )
         val liveShelves =
             liveChannels
@@ -1034,8 +1186,34 @@ object NetflixCatalogEngine {
             movies
                 .groupBy { it.effectiveSubdivision }
                 .entries
-                .sortedByDescending { it.value.size }
+                .sortedWith(
+                    compareBy<Map.Entry<String, List<WatchMediaItem>>> { it.key == "Adulto (+18)" }
+                        .thenByDescending { it.value.size }
+                )
                 .map { (g, items) -> WatchShelf("movie_$g", g, items, isLandscape = false) }
+
+        val seriesShelves =
+            seriesGroups
+                .groupBy { it.representativeItem.effectiveSubdivision }
+                .entries
+                .sortedWith(
+                    compareBy<Map.Entry<String, List<WatchSeriesGroup>>> { it.key == "Adulto (+18)" }
+                        .thenByDescending { it.value.size }
+                )
+                .map { (g, items) -> WatchShelf("series_$g", g, items.map { it.representativeItem }, isLandscape = false) }
+
+        val liveCategoryCounts = liveShelves.map { it.title to it.items.size }
+        val movieCategoryCounts = movieShelves.map { it.title to it.items.size }
+        val seriesCategoryCounts = seriesShelves.map { it.title to it.items.size }
+        val allCategoryCounts =
+            deduped
+                .groupBy { it.effectiveSubdivision }
+                .entries
+                .sortedWith(
+                    compareBy<Map.Entry<String, List<WatchMediaItem>>> { it.key == "Adulto (+18)" }
+                        .thenByDescending { it.value.size }
+                )
+                .map { it.key to it.value.size }
 
         val verifiedCount = deduped.count { it.isVerifiedFunctional }
 
@@ -1047,6 +1225,13 @@ object NetflixCatalogEngine {
             continueWatching = continueWatching,
             myListItems = myListItems,
             topTenItems = topTenItems,
+            famousLiveChannels = famousLiveChannels,
+            movieReleases = movieReleases,
+            seriesReleases = seriesReleases,
+            allCategoryCounts = allCategoryCounts,
+            liveCategoryCounts = liveCategoryCounts,
+            movieCategoryCounts = movieCategoryCounts,
+            seriesCategoryCounts = seriesCategoryCounts,
             liveChannels = liveChannels,
             movies = movies,
             seriesGroups = seriesGroups,
@@ -1054,9 +1239,11 @@ object NetflixCatalogEngine {
             shelves = shelves,
             liveShelves = liveShelves,
             movieShelves = movieShelves,
+            seriesShelves = seriesShelves,
             totalRawEntries = rawCount,
             filteredOutByRulesCount = filteredByRules,
             verifiedFunctionalCount = verifiedCount,
+            isFromStockCache = false,
         )
     }
 

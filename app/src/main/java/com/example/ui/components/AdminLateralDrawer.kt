@@ -1,7 +1,6 @@
 package com.example.ui.components
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -29,6 +28,10 @@ import androidx.compose.material3.NavigationDrawerItemDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -40,7 +43,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.local.UserProfileEntity
-import com.example.domain.WatchPlaylistOption
 import com.example.domain.WatchSection
 import com.example.ui.icons.AppIcons
 import com.example.ui.screens.ProfileAvatarArt
@@ -52,32 +54,48 @@ import com.example.ui.theme.CinemaCard
 import com.example.ui.theme.CinemaSurface
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.NetflixRed
-import com.example.ui.theme.NetflixRedMuted
 import com.example.ui.theme.SilverMuted
 import com.example.ui.theme.TextPrimary
 
+/**
+ * Clean hidden lateral drawer:
+ * - Separate categorized navigation for TV Ao Vivo, Filmes VOD, and Séries VOD (all from the ONE active playlist).
+ * - Playlist switching happens ONLY inside Settings ("Configurações").
+ * - Exclusive ADM panel ("Menu ADM • Minha Conta") is rendered ONLY when `isOwnerAdminAccount == true`.
+ */
 @Composable
 fun AdminLateralDrawerSheet(
     activeProfile: UserProfileEntity?,
+    userEmail: String? = null,
+    isOwnerAdminAccount: Boolean = false,
     appMode: AppMode,
     selectedWatchSection: WatchSection,
+    selectedWatchCategory: String? = null,
     selectedAdminTab: AppTab,
-    availablePlaylists: List<WatchPlaylistOption>,
-    activePlaylistKey: String?,
+    activePlaylistName: String? = null,
+    liveCategories: List<Pair<String, Int>> = emptyList(),
+    movieCategories: List<Pair<String, Int>> = emptyList(),
+    seriesCategories: List<Pair<String, Int>> = emptyList(),
     hasUpdateAvailable: Boolean,
     onSelectWatchSection: (WatchSection) -> Unit,
-    onSelectSinglePlaylist: (String) -> Unit,
+    onSelectWatchCategory: (WatchSection, String?) -> Unit = { sec, _ -> onSelectWatchSection(sec) },
     onSelectAdminTab: (AppTab) -> Unit,
+    onOpenSettings: () -> Unit = {},
     onOpenProfilePicker: () -> Unit,
     onOpenUpdates: () -> Unit,
     isTvMirroringActive: Boolean = false,
     nearbyTvCount: Int = 0,
     onOpenTvMirroring: () -> Unit = {},
 ) {
+    var expandLiveCats by remember { mutableStateOf(false) }
+    var expandMovieCats by remember { mutableStateOf(false) }
+    var expandSeriesCats by remember { mutableStateOf(false) }
+    var expandOwnerAdminMenu by remember { mutableStateOf(appMode == AppMode.ADMIN) }
+
     ModalDrawerSheet(
         drawerContainerColor = CinemaSurface,
         drawerContentColor = TextPrimary,
-        modifier = Modifier.width(308.dp).fillMaxHeight().testTag("adm_lateral_drawer"),
+        modifier = Modifier.width(312.dp).fillMaxHeight().testTag("adm_lateral_drawer"),
     ) {
         Column(
             modifier =
@@ -87,7 +105,7 @@ fun AdminLateralDrawerSheet(
                     .padding(horizontal = 14.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            // Brand + Active Profile Card
+            // Brand + Role Badge
             Row(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -97,21 +115,23 @@ fun AdminLateralDrawerSheet(
                     Text("MINHA ", style = MaterialTheme.typography.titleLarge, color = TextPrimary, fontWeight = FontWeight.ExtraBold)
                     Text("TV", style = MaterialTheme.typography.titleLarge, color = NetflixRed, fontWeight = FontWeight.ExtraBold)
                 }
-                Surface(
-                    color = ElectricCyan.copy(alpha = 0.16f),
-                    shape = RoundedCornerShape(6.dp),
-                ) {
-                    Text(
-                        text = "MENU ADM",
-                        color = ElectricCyan,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
-                    )
+                if (isOwnerAdminAccount) {
+                    Surface(
+                        color = ElectricCyan.copy(alpha = 0.16f),
+                        shape = RoundedCornerShape(6.dp),
+                    ) {
+                        Text(
+                            text = "CONTA ADM",
+                            color = ElectricCyan,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                        )
+                    }
                 }
             }
 
-            // Profile card with quick switch
+            // Profile + Google Account card
             Surface(
                 color = CinemaCard,
                 shape = RoundedCornerShape(12.dp),
@@ -152,17 +172,53 @@ fun AdminLateralDrawerSheet(
                         )
                         Text(
                             text =
-                                when {
-                                    activeProfile?.isKids == true -> "Perfil Infantil • Trocar conta"
-                                    activeProfile?.isAdmin == true -> "Administrador • Trocar conta"
-                                    else -> "Trocar ou gerenciar perfis"
-                                },
+                                userEmail?.takeIf { it.isNotBlank() }
+                                    ?: if (activeProfile?.isKids == true) "Perfil Infantil" else "Trocar ou gerenciar perfis",
                             color = SilverMuted,
                             style = MaterialTheme.typography.labelSmall,
                             maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                     Icon(AppIcons.SwitchAccount, contentDescription = "Trocar perfil", tint = SilverMuted, modifier = Modifier.size(20.dp))
+                }
+            }
+
+            // Read-only active playlist card -> routes to Settings to switch playlist
+            if (!activePlaylistName.isNullOrBlank()) {
+                Surface(
+                    color = CinemaBlack.copy(alpha = 0.55f),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, CinemaBorder),
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable(onClick = onOpenSettings)
+                            .testTag("drawer_active_playlist_settings_hint"),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(AppIcons.FeaturedPlayList, contentDescription = null, tint = NetflixRed, modifier = Modifier.size(18.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = activePlaylistName,
+                                color = TextPrimary,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = "Trocar playlist em Configurações",
+                                color = SilverMuted,
+                                style = MaterialTheme.typography.labelSmall,
+                            )
+                        }
+                        Icon(AppIcons.Settings, contentDescription = "Abrir configurações", tint = ElectricCyan, modifier = Modifier.size(18.dp))
+                    }
                 }
             }
 
@@ -180,38 +236,38 @@ fun AdminLateralDrawerSheet(
                 }
             }
 
-            DrawerSectionHeader("MODO ASSISTIR (NETFLIX)")
+            DrawerSectionHeader("NAVEGAÇÃO")
             DrawerNavItem(
-                label = "Início",
+                label = "Início (Destaques)",
                 icon = AppIcons.Home,
-                selected = appMode == AppMode.WATCH && selectedWatchSection == WatchSection.HOME,
+                selected = appMode == AppMode.WATCH && selectedWatchSection == WatchSection.HOME && selectedWatchCategory == null,
                 accentColor = NetflixRed,
                 testTag = "drawer_watch_home",
-                onClick = { onSelectWatchSection(WatchSection.HOME) },
+                onClick = { onSelectWatchCategory(WatchSection.HOME, null) },
             )
             DrawerNavItem(
                 label = "Canais Ao Vivo",
                 icon = AppIcons.LiveTv,
-                selected = appMode == AppMode.WATCH && selectedWatchSection == WatchSection.LIVE,
+                selected = appMode == AppMode.WATCH && selectedWatchSection == WatchSection.LIVE && selectedWatchCategory == null,
                 accentColor = NetflixRed,
                 testTag = "drawer_watch_live",
-                onClick = { onSelectWatchSection(WatchSection.LIVE) },
+                onClick = { onSelectWatchCategory(WatchSection.LIVE, null) },
             )
             DrawerNavItem(
-                label = "Filmes",
+                label = "Filmes VOD",
                 icon = AppIcons.Movie,
-                selected = appMode == AppMode.WATCH && selectedWatchSection == WatchSection.MOVIES,
+                selected = appMode == AppMode.WATCH && selectedWatchSection == WatchSection.MOVIES && selectedWatchCategory == null,
                 accentColor = NetflixRed,
                 testTag = "drawer_watch_movies",
-                onClick = { onSelectWatchSection(WatchSection.MOVIES) },
+                onClick = { onSelectWatchCategory(WatchSection.MOVIES, null) },
             )
             DrawerNavItem(
-                label = "Séries",
+                label = "Séries VOD",
                 icon = AppIcons.VideoLibrary,
-                selected = appMode == AppMode.WATCH && selectedWatchSection == WatchSection.SERIES,
+                selected = appMode == AppMode.WATCH && selectedWatchSection == WatchSection.SERIES && selectedWatchCategory == null,
                 accentColor = NetflixRed,
                 testTag = "drawer_watch_series",
-                onClick = { onSelectWatchSection(WatchSection.SERIES) },
+                onClick = { onSelectWatchCategory(WatchSection.SERIES, null) },
             )
             DrawerNavItem(
                 label = "Minha Lista",
@@ -219,117 +275,78 @@ fun AdminLateralDrawerSheet(
                 selected = appMode == AppMode.WATCH && selectedWatchSection == WatchSection.MY_LIST,
                 accentColor = NetflixRed,
                 testTag = "drawer_watch_mylist",
-                onClick = { onSelectWatchSection(WatchSection.MY_LIST) },
+                onClick = { onSelectWatchCategory(WatchSection.MY_LIST, null) },
             )
 
-            // Isolated Single-Playlist Switcher inside Drawer
-            if (availablePlaylists.isNotEmpty()) {
+            // Hidden Lateral Categories — strictly separated for TV, Movies VOD, and Series VOD!
+            if (liveCategories.isNotEmpty() || movieCategories.isNotEmpty() || seriesCategories.isNotEmpty()) {
                 HorizontalDivider(color = CinemaBorder, modifier = Modifier.padding(vertical = 4.dp))
-                DrawerSectionHeader("PLAYLIST ATIVA (1 POR VEZ)")
-                availablePlaylists.forEach { opt ->
-                    val isSelected = opt.key == activePlaylistKey
-                    Surface(
-                        color = if (isSelected) NetflixRedMuted.copy(alpha = 0.7f) else CinemaBlack.copy(alpha = 0.5f),
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, if (isSelected) NetflixRed else CinemaBorder),
-                        modifier =
-                            Modifier
-                                .fillMaxWidth()
-                                .clickable { onSelectSinglePlaylist(opt.key) }
-                                .testTag("drawer_playlist_${opt.key}"),
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Icon(
-                                imageVector = AppIcons.FeaturedPlayList,
-                                contentDescription = null,
-                                tint = if (isSelected) Color.White else SilverMuted,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = opt.name,
-                                    color = if (isSelected) Color.White else TextPrimary,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    text = "${opt.type.badge} • ${opt.itemCount} itens",
-                                    color = SilverMuted,
-                                    style = MaterialTheme.typography.labelSmall,
-                                )
-                            }
-                        }
-                    }
+                DrawerSectionHeader("CATEGORIAS POR TIPO")
+
+                if (liveCategories.isNotEmpty()) {
+                    CollapsibleCategoryGroup(
+                        title = "TV Ao Vivo (${liveCategories.size})",
+                        icon = AppIcons.LiveTv,
+                        accent = NetflixRed,
+                        expanded = expandLiveCats,
+                        categories = liveCategories,
+                        activeCategory = if (selectedWatchSection == WatchSection.LIVE) selectedWatchCategory else null,
+                        groupTestTag = "drawer_cats_live_toggle",
+                        itemTagPrefix = "drawer_cat_live_",
+                        onToggle = { expandLiveCats = !expandLiveCats },
+                        onSelectCategory = { cat -> onSelectWatchCategory(WatchSection.LIVE, cat) },
+                    )
+                }
+
+                if (movieCategories.isNotEmpty()) {
+                    CollapsibleCategoryGroup(
+                        title = "Filmes VOD (${movieCategories.size})",
+                        icon = AppIcons.Movie,
+                        accent = ElectricCyan,
+                        expanded = expandMovieCats,
+                        categories = movieCategories,
+                        activeCategory = if (selectedWatchSection == WatchSection.MOVIES) selectedWatchCategory else null,
+                        groupTestTag = "drawer_cats_movies_toggle",
+                        itemTagPrefix = "drawer_cat_movies_",
+                        onToggle = { expandMovieCats = !expandMovieCats },
+                        onSelectCategory = { cat -> onSelectWatchCategory(WatchSection.MOVIES, cat) },
+                    )
+                }
+
+                if (seriesCategories.isNotEmpty()) {
+                    CollapsibleCategoryGroup(
+                        title = "Séries VOD (${seriesCategories.size})",
+                        icon = AppIcons.VideoLibrary,
+                        accent = Color(0xFFF59E0B),
+                        expanded = expandSeriesCats,
+                        categories = seriesCategories,
+                        activeCategory = if (selectedWatchSection == WatchSection.SERIES) selectedWatchCategory else null,
+                        groupTestTag = "drawer_cats_series_toggle",
+                        itemTagPrefix = "drawer_cat_series_",
+                        onToggle = { expandSeriesCats = !expandSeriesCats },
+                        onSelectCategory = { cat -> onSelectWatchCategory(WatchSection.SERIES, cat) },
+                    )
                 }
             }
 
+            // Settings & System (visible to ALL users)
             HorizontalDivider(color = CinemaBorder, modifier = Modifier.padding(vertical = 4.dp))
-            DrawerSectionHeader("PAINEL ADM & CURADORIA")
+            DrawerSectionHeader("CONFIGURAÇÕES & TV")
 
             DrawerNavItem(
-                label = "Importar Listas (M3U / URL)",
-                icon = AppIcons.CloudDownload,
-                selected = appMode == AppMode.ADMIN && selectedAdminTab == AppTab.IMPORT,
+                label = "Configurações & Trocar Playlist",
+                icon = AppIcons.Settings,
+                selected = false,
                 accentColor = ElectricCyan,
-                testTag = "adm_nav_import",
-                onClick = { onSelectAdminTab(AppTab.IMPORT) },
+                testTag = "drawer_settings_button",
+                onClick = onOpenSettings,
             )
-            DrawerNavItem(
-                label = "Canais & Teste em Lote",
-                icon = AppIcons.LiveTv,
-                selected = appMode == AppMode.ADMIN && selectedAdminTab == AppTab.CHANNELS,
-                accentColor = ElectricCyan,
-                testTag = "adm_nav_channels",
-                onClick = { onSelectAdminTab(AppTab.CHANNELS) },
-            )
-            DrawerNavItem(
-                label = "Fontes VOD",
-                icon = AppIcons.VideoLibrary,
-                selected = appMode == AppMode.ADMIN && selectedAdminTab == AppTab.VOD,
-                accentColor = ElectricCyan,
-                testTag = "adm_nav_vod",
-                onClick = { onSelectAdminTab(AppTab.VOD) },
-            )
-            DrawerNavItem(
-                label = "Catálogo TMDB",
-                icon = AppIcons.Movie,
-                selected = appMode == AppMode.ADMIN && selectedAdminTab == AppTab.CATALOG,
-                accentColor = ElectricCyan,
-                testTag = "adm_nav_catalog",
-                onClick = { onSelectAdminTab(AppTab.CATALOG) },
-            )
-            DrawerNavItem(
-                label = "Minhas Playlists & Divisões",
-                icon = AppIcons.FeaturedPlayList,
-                selected = appMode == AppMode.ADMIN && selectedAdminTab == AppTab.PLAYLISTS,
-                accentColor = ElectricCyan,
-                testTag = "adm_nav_playlists",
-                onClick = { onSelectAdminTab(AppTab.PLAYLISTS) },
-            )
-            DrawerNavItem(
-                label = "Estúdio de Curadoria",
-                icon = AppIcons.Tune,
-                selected = appMode == AppMode.ADMIN && selectedAdminTab == AppTab.CURATION,
-                accentColor = ElectricCyan,
-                testTag = "adm_nav_curation",
-                onClick = { onSelectAdminTab(AppTab.CURATION) },
-            )
-
-            HorizontalDivider(color = CinemaBorder, modifier = Modifier.padding(vertical = 4.dp))
-            DrawerSectionHeader("SISTEMA & TV / PROJETOR")
-
             DrawerNavItem(
                 label =
                     when {
-                        isTvMirroringActive -> "Espelhando na TV (Ativo)"
-                        nearbyTvCount > 0 -> "Espelhar tela ($nearbyTvCount TV${if (nearbyTvCount > 1) "s" else ""})"
-                        else -> "Espelhar tela / TVs próximas"
+                        isTvMirroringActive -> "Transmitindo na TV (Ativo)"
+                        nearbyTvCount > 0 -> "Transmitir para TV ($nearbyTvCount)"
+                        else -> "Transmitir / Espelhar na TV"
                     },
                 icon = if (isTvMirroringActive) AppIcons.CastConnected else AppIcons.Cast,
                 selected = isTvMirroringActive,
@@ -338,7 +355,7 @@ fun AdminLateralDrawerSheet(
                 onClick = onOpenTvMirroring,
             )
             DrawerNavItem(
-                label = "Perfis & Contas (Netflix)",
+                label = "Perfis (Quem está assistindo?)",
                 icon = AppIcons.Person,
                 selected = false,
                 accentColor = SilverMuted,
@@ -346,7 +363,7 @@ fun AdminLateralDrawerSheet(
                 onClick = onOpenProfilePicker,
             )
             DrawerNavItem(
-                label = if (hasUpdateAvailable) "Atualização disponível!" else "Atualizações & APK TV/Projetor",
+                label = if (hasUpdateAvailable) "Atualização disponível!" else "Atualizações do App",
                 icon = AppIcons.SystemUpdate,
                 selected = hasUpdateAvailable,
                 accentColor = ElectricCyan,
@@ -354,8 +371,204 @@ fun AdminLateralDrawerSheet(
                 onClick = onOpenUpdates,
             )
 
+            // EXCLUSIVE OWNER-ONLY ADM MENU: Completely hidden for non-admin accounts!
+            if (isOwnerAdminAccount) {
+                HorizontalDivider(color = CinemaBorder, modifier = Modifier.padding(vertical = 4.dp))
+                Surface(
+                    color = ElectricCyan.copy(alpha = 0.12f),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.45f)),
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable { expandOwnerAdminMenu = !expandOwnerAdminMenu }
+                            .testTag("owner_adm_menu_toggle"),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(AppIcons.AdminPanelSettings, contentDescription = null, tint = ElectricCyan, modifier = Modifier.size(20.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Menu ADM (Minha Conta)",
+                                color = ElectricCyan,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.ExtraBold,
+                            )
+                            Text(
+                                text = if (expandOwnerAdminMenu) "Toque para recolher ferramentas" else "Toque para abrir ferramentas ADM",
+                                color = SilverMuted,
+                                style = MaterialTheme.typography.labelSmall,
+                            )
+                        }
+                        Text(
+                            text = if (expandOwnerAdminMenu) "▲" else "▼",
+                            color = ElectricCyan,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
+
+                if (expandOwnerAdminMenu) {
+                    DrawerNavItem(
+                        label = "Importar Listas (M3U / URL)",
+                        icon = AppIcons.CloudDownload,
+                        selected = appMode == AppMode.ADMIN && selectedAdminTab == AppTab.IMPORT,
+                        accentColor = ElectricCyan,
+                        testTag = "adm_nav_import",
+                        onClick = { onSelectAdminTab(AppTab.IMPORT) },
+                    )
+                    DrawerNavItem(
+                        label = "Canais & Teste em Lote",
+                        icon = AppIcons.LiveTv,
+                        selected = appMode == AppMode.ADMIN && selectedAdminTab == AppTab.CHANNELS,
+                        accentColor = ElectricCyan,
+                        testTag = "adm_nav_channels",
+                        onClick = { onSelectAdminTab(AppTab.CHANNELS) },
+                    )
+                    DrawerNavItem(
+                        label = "Fontes VOD",
+                        icon = AppIcons.VideoLibrary,
+                        selected = appMode == AppMode.ADMIN && selectedAdminTab == AppTab.VOD,
+                        accentColor = ElectricCyan,
+                        testTag = "adm_nav_vod",
+                        onClick = { onSelectAdminTab(AppTab.VOD) },
+                    )
+                    DrawerNavItem(
+                        label = "Catálogo TMDB",
+                        icon = AppIcons.Movie,
+                        selected = appMode == AppMode.ADMIN && selectedAdminTab == AppTab.CATALOG,
+                        accentColor = ElectricCyan,
+                        testTag = "adm_nav_catalog",
+                        onClick = { onSelectAdminTab(AppTab.CATALOG) },
+                    )
+                    DrawerNavItem(
+                        label = "Minhas Playlists & Divisões",
+                        icon = AppIcons.FeaturedPlayList,
+                        selected = appMode == AppMode.ADMIN && selectedAdminTab == AppTab.PLAYLISTS,
+                        accentColor = ElectricCyan,
+                        testTag = "adm_nav_playlists",
+                        onClick = { onSelectAdminTab(AppTab.PLAYLISTS) },
+                    )
+                    DrawerNavItem(
+                        label = "Estúdio de Curadoria",
+                        icon = AppIcons.Tune,
+                        selected = appMode == AppMode.ADMIN && selectedAdminTab == AppTab.CURATION,
+                        accentColor = ElectricCyan,
+                        testTag = "adm_nav_curation",
+                        onClick = { onSelectAdminTab(AppTab.CURATION) },
+                    )
+                }
+            }
+
             Spacer(Modifier.height(16.dp))
         }
+    }
+}
+
+@Composable
+private fun CollapsibleCategoryGroup(
+    title: String,
+    icon: ImageVector,
+    accent: Color,
+    expanded: Boolean,
+    categories: List<Pair<String, Int>>,
+    activeCategory: String?,
+    groupTestTag: String,
+    itemTagPrefix: String,
+    onToggle: () -> Unit,
+    onSelectCategory: (String?) -> Unit,
+) {
+    Surface(
+        color = CinemaCard,
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(1.dp, if (activeCategory != null) accent.copy(alpha = 0.65f) else CinemaBorder),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable(onClick = onToggle)
+                        .padding(horizontal = 12.dp, vertical = 12.dp)
+                        .testTag(groupTestTag),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(18.dp))
+                Text(
+                    text = title,
+                    color = TextPrimary,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(text = if (expanded) "▲" else "▼", color = SilverMuted, fontSize = 11.sp)
+            }
+            if (expanded) {
+                HorizontalDivider(color = CinemaBorder)
+                Column(modifier = Modifier.padding(vertical = 4.dp)) {
+                    CategoryDrawerRow(
+                        name = "Todas as categorias",
+                        count = categories.sumOf { it.second },
+                        selected = activeCategory == null,
+                        accent = accent,
+                        testTag = "${itemTagPrefix}all",
+                        onClick = { onSelectCategory(null) },
+                    )
+                    categories.forEach { (catName, cnt) ->
+                        CategoryDrawerRow(
+                            name = catName,
+                            count = cnt,
+                            selected = activeCategory.equals(catName, ignoreCase = true),
+                            accent = accent,
+                            testTag = "$itemTagPrefix$catName",
+                            onClick = { onSelectCategory(catName) },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CategoryDrawerRow(
+    name: String,
+    count: Int,
+    selected: Boolean,
+    accent: Color,
+    testTag: String,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onClick)
+                .padding(horizontal = 14.dp, vertical = 10.dp)
+                .testTag(testTag),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(
+            text = name,
+            color = if (selected) accent else TextPrimary,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Text(
+            text = count.toString(),
+            color = if (selected) accent else SilverMuted,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.Bold,
+        )
     }
 }
 

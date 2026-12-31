@@ -219,7 +219,12 @@ class SubtitlesAndMultiLinkLanguageTest {
         // 2. Open ADM -> Importar -> verify Categorized Portuguese & Outras Línguas sections AND Lote .txt mode!
         composeRule.onNodeWithTag("adm_menu_button").performClick()
         composeRule.waitUntil(timeoutMillis = 6000) {
-            composeRule.onAllNodesWithTag("adm_nav_import").fetchSemanticsNodes().isNotEmpty()
+            composeRule.onAllNodesWithTag("owner_adm_menu_toggle").fetchSemanticsNodes().isNotEmpty() ||
+                composeRule.onAllNodesWithTag("adm_nav_import").fetchSemanticsNodes().isNotEmpty()
+        }
+        if (composeRule.onAllNodesWithTag("adm_nav_import").fetchSemanticsNodes().isEmpty()) {
+            composeRule.onNodeWithTag("owner_adm_menu_toggle").performScrollTo().performClick()
+            composeRule.waitForIdle()
         }
         composeRule.onNodeWithTag("adm_nav_import").performScrollTo().performClick()
         composeRule.waitUntil(timeoutMillis = 6000) {
