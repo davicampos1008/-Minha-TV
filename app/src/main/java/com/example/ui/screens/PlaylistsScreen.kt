@@ -113,6 +113,7 @@ fun PlaylistsScreen(
     onRemoveDivision: (Long, String) -> Unit,
     onMoveEntryToDivision: (Long, Long, String) -> Unit,
     onGroupByDivision: (Long) -> Unit,
+    onAutoCategorizePlaylist: (Long) -> Unit = {},
     onPlayEntry: (PlaylistEntryWithChannel) -> Unit,
     onEditEntry: (playlistId: Long, entryId: Long, name: String, group: String, logoUrl: String) -> Unit,
     onRemoveEntry: (playlistId: Long, entryId: Long) -> Unit,
@@ -733,12 +734,35 @@ fun PlaylistsScreen(
                                 }
                             }
 
-                            if (entries.size > 1 && categories.size > 1) {
-                                OutlinedButton(
-                                    onClick = { onGroupByDivision(selectedPlaylist.id) },
-                                    modifier = Modifier.tvFocusRing().testTag("group_by_division_button"),
+                            if (entries.isNotEmpty()) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    Text("Organizar ordem por divisões")
+                                    FilledTonalButton(
+                                        onClick = {
+                                            selectedCategory = null
+                                            onAutoCategorizePlaylist(selectedPlaylist.id)
+                                        },
+                                        modifier = Modifier.tvFocusRing().testTag("auto_categorize_playlist_button"),
+                                    ) {
+                                        Icon(
+                                            AppIcons.CleaningServices,
+                                            contentDescription = null,
+                                            tint = ElectricCyan,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Auto-organizar pastas")
+                                    }
+                                    if (entries.size > 1 && categories.size > 1) {
+                                        OutlinedButton(
+                                            onClick = { onGroupByDivision(selectedPlaylist.id) },
+                                            modifier = Modifier.tvFocusRing().testTag("group_by_division_button"),
+                                        ) {
+                                            Text("Organizar ordem por divisões")
+                                        }
+                                    }
                                 }
                             }
 

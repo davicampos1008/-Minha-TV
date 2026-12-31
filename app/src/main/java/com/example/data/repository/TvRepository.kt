@@ -19,6 +19,7 @@ import com.example.data.model.SecurityLevel
 import com.example.data.model.SecurityReport
 import com.example.domain.BackupManager
 import com.example.domain.CategorizedPlaylistCatalog
+import com.example.domain.ContentCategorizer
 import com.example.domain.LanguageFilterOption
 import com.example.domain.LegalVodCatalog
 import com.example.domain.LinkSecurityAnalyzer
@@ -30,9 +31,14 @@ import com.example.domain.ParsedVodItem
 import com.example.domain.PlaylistLanguageSection
 import com.example.domain.StremioOnlineResolver
 import com.example.domain.StreamLanguageClassifier
+import com.example.domain.TrackerAuthCredentials
+import com.example.domain.TrackerCatalogResolver
+import com.example.domain.EnrichedVodMetadata
 import com.example.domain.VodLinkKind
 import com.example.domain.VodMediaType
+import com.example.domain.VodMetadataEnricher
 import com.example.domain.VodRepositoryParser
+import com.example.domain.WatchMediaItem
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -1302,14 +1308,26 @@ class TvRepository(
                 if (favorites.isEmpty()) {
                     error("Você ainda não favoritou nenhum canal. Toque na estrela dos canais que gostou primeiro.")
                 }
-                val playlistId = createCustomPlaylist(name.ifBlank { "Meus Favoritos" })
+                val categorizedFavorites =
+                    favorites.map { ch ->
+                        val folder =
+                            ContentCategorizer.categorize(
+                                name = ch.name,
+                                rawGroup = ch.groupTitle,
+                                url = ch.bestUrl.ifBlank { ch.url },
+                                tvgId = ch.tvgId,
+                            )
+                        ch to folder
+                    }.sortedWith(compareBy({ it.second.lowercase() }, { it.first.name.lowercase() }))
+                val divisions = categorizedFavorites.map { it.second }.distinct()
+                val playlistId = createCustomPlaylist(name.ifBlank { "Meus Favoritos" }, initialDivisions = divisions)
                 val entries =
-                    favorites.mapIndexed { idx, ch ->
+                    categorizedFavorites.mapIndexed { idx, (ch, folder) ->
                         CustomPlaylistEntryEntity(
                             playlistId = playlistId,
                             channelId = ch.id,
                             customName = ch.name,
-                            customGroup = ch.groupTitle,
+                            customGroup = folder,
                             customLogoUrl = ch.logoUrl,
                             sortOrder = idx,
                         )
@@ -1353,35 +1371,46 @@ class TvRepository(
                     }
                 }
 
-                val sorted =
-                    bestByNormKey.values.sortedWith(
-                        compareBy<ChannelEntity>(
-                            { it.groupTitle.ifBlank { "Sem grupo" }.lowercase() },
-                            { -effectiveChannelScore(it) },
-                            { it.latencyMs ?: Long.MAX_VALUE },
-                            { it.name.lowercase() },
+                val categorizedSorted =
+                    bestByNormKey.values
+                        .map { ch ->
+                            val folder =
+                                ContentCategorizer.categorize(
+                                    name = ch.name,
+                                    rawGroup = ch.groupTitle,
+                                    url = ch.bestUrl.ifBlank { ch.url },
+                                    tvgId = ch.tvgId,
+                                )
+                            ch to folder
+                        }
+                        .sortedWith(
+                            compareBy<Pair<ChannelEntity, String>>(
+                                { it.second.lowercase() },
+                                { -effectiveChannelScore(it.first) },
+                                { it.first.latencyMs ?: Long.MAX_VALUE },
+                                { it.first.name.lowercase() },
+                            )
                         )
-                    )
-                val divisions = sorted.map { it.groupTitle.ifBlank { "Sem grupo" } }.distinct()
+                val divisions = categorizedSorted.map { it.second }.distinct()
                 val playlistId =
                     createCustomPlaylist(
                         name = name.trim().ifBlank { "Lista Limpa (Melhores)" },
                         initialDivisions = divisions,
                     )
                 val entries =
-                    sorted.mapIndexed { idx, ch ->
+                    categorizedSorted.mapIndexed { idx, (ch, folder) ->
                         CustomPlaylistEntryEntity(
                             playlistId = playlistId,
                             channelId = ch.id,
                             customName = ch.name,
-                            customGroup = ch.groupTitle.ifBlank { "Sem grupo" },
+                            customGroup = folder,
                             customLogoUrl = ch.logoUrl,
                             sortOrder = idx,
                         )
                     }
                 dao.insertPlaylistEntries(entries)
-                if (sorted.isNotEmpty()) {
-                    dao.updateCurationStatusBatch(sorted.map { it.id }, CurationStatus.ADDED)
+                if (categorizedSorted.isNotEmpty()) {
+                    dao.updateCurationStatusBatch(categorizedSorted.map { it.first.id }, CurationStatus.ADDED)
                 }
                 playlistId to entries.size
             }
@@ -1435,11 +1464,17 @@ class TvRepository(
                 dao.updateCurationStatus(channel.id, CurationStatus.ADDED)
                 return@withContext false
             }
-            val cleanDiv = targetDivision?.replace("|", " ")?.trim()?.takeIf { it.isNotBlank() }
-            val groupToUse = cleanDiv ?: channel.groupTitle.ifBlank { "Sem grupo" }
-            if (cleanDiv != null) {
-                addDivisionToPlaylist(playlistId, cleanDiv)
-            }
+            val existingDivisions = dao.getCustomPlaylistById(playlistId)?.divisionsList().orEmpty()
+            val groupToUse =
+                ContentCategorizer.resolveFolderForPlaylist(
+                    name = channel.name,
+                    rawGroup = channel.groupTitle,
+                    url = channel.bestUrl.ifBlank { channel.url },
+                    tvgId = channel.tvgId,
+                    explicitTargetDivision = targetDivision,
+                    existingPlaylistDivisions = existingDivisions,
+                )
+            addDivisionToPlaylist(playlistId, groupToUse)
             val nextOrder = dao.getMaxSortOrder(playlistId) + 1
             dao.insertPlaylistEntry(
                 CustomPlaylistEntryEntity(
@@ -1454,6 +1489,65 @@ class TvRepository(
             dao.updateCurationStatus(channel.id, CurationStatus.ADDED)
             touchPlaylistAndSync(playlistId)
             true
+        }
+
+    /**
+     * Re-identifies the real content of all saved channels/VODs in a playlist and consolidates them
+     * into clean, unified folders (TV Aberta, Filmes, Séries, Esportes, Notícias, Infantil, etc.).
+     */
+    suspend fun autoCategorizePlaylistEntries(playlistId: Long): Pair<Int, Int> =
+        withContext(Dispatchers.IO) {
+            val playlist = dao.getCustomPlaylistById(playlistId) ?: return@withContext (0 to 0)
+            val entries = dao.getPlaylistEntriesSync(playlistId)
+            if (entries.isEmpty()) return@withContext (0 to 0)
+
+            var movedCount = 0
+            val usedFolders = linkedSetOf<String>()
+            val entryFolders = HashMap<Long, String>(entries.size)
+
+            entries.forEach { entry ->
+                val bestFolder =
+                    ContentCategorizer.categorize(
+                        name = entry.customName,
+                        rawGroup = entry.customGroup,
+                        url = entry.bestUrl.ifBlank { entry.url },
+                        tvgId = entry.tvgId,
+                    )
+                usedFolders += bestFolder
+                entryFolders[entry.entryId] = bestFolder
+                if (!entry.customGroup.trim().equals(bestFolder, ignoreCase = true)) {
+                    dao.updatePlaylistEntryDetails(
+                        entryId = entry.entryId,
+                        customName = entry.customName,
+                        customGroup = bestFolder,
+                        customLogoUrl = entry.customLogoUrl,
+                    )
+                    movedCount++
+                }
+            }
+
+            val canonicalOrder =
+                ContentCategorizer.CANONICAL_FOLDERS.withIndex().associate { it.value.lowercase() to it.index }
+            val orderedFolders =
+                usedFolders.sortedWith(compareBy({ canonicalOrder[it.lowercase()] ?: Int.MAX_VALUE }, { it.lowercase() }))
+            val folderIndex = orderedFolders.withIndex().associate { it.value.lowercase() to it.index }
+
+            dao.updateCustomPlaylist(
+                playlist.copy(
+                    divisionsRaw = orderedFolders.joinToString("|"),
+                    updatedAt = System.currentTimeMillis(),
+                )
+            )
+            val sortedIds =
+                entries.sortedWith(
+                    compareBy<PlaylistEntryWithChannel>(
+                        { folderIndex[entryFolders[it.entryId]?.lowercase()] ?: Int.MAX_VALUE },
+                        { it.customName.lowercase() },
+                    )
+                ).map { it.entryId }
+            dao.updateEntriesSortOrder(sortedIds)
+            touchPlaylistAndSync(playlistId)
+            movedCount to orderedFolders.size
         }
 
     suspend fun removeEntryFromPlaylist(playlistId: Long, entryId: Long) =
@@ -1707,23 +1801,39 @@ class TvRepository(
                 if (staticSec.level == SecurityLevel.DANGEROUS) {
                     error("URL bloqueada por segurança: ${staticSec.summary}")
                 }
-                val specialResolved = resolveSpecialVodFeedUrl(url)
+                val auth = TrackerAuthCredentials.decodeFromStorage(customCookie)
+                val trackerResolved =
+                    TrackerCatalogResolver.resolveTrackerCatalog(
+                        baseClient = httpClient,
+                        rawUrl = url,
+                        credentials = auth,
+                    )
+                val specialResolved = if (trackerResolved == null) resolveSpecialVodFeedUrl(url) else null
                 val (parsedItems, detectedFormat) =
-                    if (specialResolved != null) {
-                        if (specialResolved.second.isEmpty()) {
-                            error("Nenhum filme ou playlist VOD encontrado nesta URL.")
-                        }
-                        specialResolved.second to specialResolved.first
-                    } else {
-                        val fetched = fetchVodContentSafe(url, customCookie.trim())
-                        if (fetched.isDirectMediaStream) {
-                            listOf(VodRepositoryParser.buildDirectVodItem(fetched.finalUrl)) to "Stream Online Direto"
-                        } else {
-                            val parsed = VodRepositoryParser.parse(fetched.body, baseUrl = fetched.finalUrl)
-                            if (!parsed.isValid) {
-                                error(parsed.errorMessage ?: "Não foi possível ler o catálogo VOD desta URL.")
+                    when {
+                        trackerResolved != null -> {
+                            if (trackerResolved.items.isEmpty()) {
+                                error("Nenhum filme ou série VOD encontrado neste tracker.")
                             }
-                            parsed.items to parsed.detectedFormat
+                            trackerResolved.items to trackerResolved.formatLabel
+                        }
+                        specialResolved != null -> {
+                            if (specialResolved.second.isEmpty()) {
+                                error("Nenhum filme ou playlist VOD encontrado nesta URL.")
+                            }
+                            specialResolved.second to specialResolved.first
+                        }
+                        else -> {
+                            val fetched = fetchVodContentSafe(url, auth.encodeForStorage())
+                            if (fetched.isDirectMediaStream) {
+                                listOf(VodRepositoryParser.buildDirectVodItem(fetched.finalUrl)) to "Stream Online Direto"
+                            } else {
+                                val parsed = VodRepositoryParser.parse(fetched.body, baseUrl = fetched.finalUrl)
+                                if (!parsed.isValid) {
+                                    error(parsed.errorMessage ?: "Não foi possível ler o catálogo VOD desta URL.")
+                                }
+                                parsed.items to parsed.detectedFormat
+                            }
                         }
                     }
 
@@ -1737,13 +1847,14 @@ class TvRepository(
                     error("Todos os links encontrados foram bloqueados pela verificação de segurança.")
                 }
 
-                val enriched = enrichMissingVodPosters(filtered, maxLookups = 14)
+                val enriched = enrichMissingVodPosters(filtered, maxLookups = 16)
 
                 val resolvedName =
                     sourceName.trim().ifBlank {
-                        runCatching { java.net.URI(url).host.orEmpty().removePrefix("www.") }
-                            .getOrDefault("Fonte VOD")
-                            .ifBlank { "Fonte VOD" }
+                        trackerResolved?.resolvedHostOrLabel?.takeIf { it.isNotBlank() }
+                            ?: runCatching { java.net.URI(url).host.orEmpty().removePrefix("www.") }
+                                .getOrDefault("Fonte VOD")
+                                .ifBlank { "Fonte VOD" }
                     }
                 val now = System.currentTimeMillis()
                 val sourceId =
@@ -1751,7 +1862,7 @@ class TvRepository(
                         VodSourceEntity(
                             name = resolvedName,
                             sourceUrl = url,
-                            customCookie = customCookie.trim(),
+                            customCookie = auth.encodeForStorage(),
                             detectedFormat = detectedFormat,
                             autoUpdate = autoUpdate,
                             lastUpdatedAt = now,
@@ -1855,7 +1966,9 @@ class TvRepository(
                     }
                 }
 
-                // 3. Remote VOD feed / playlist URLs (M3U VOD, JSON, RSS, HTML, GitHub repos/gists, Archive.org, direct video headers)
+                // 3. Remote VOD feed / playlist / public & private tracker URLs
+                val batchAuth = TrackerAuthCredentials.decodeFromStorage(customCookie)
+                var lastFeedError: String? = null
                 extraction.remoteFeedUrls.forEach { feedUrl ->
                     processedLinks++
                     val staticSec = LinkSecurityAnalyzer.analyzeUrl(feedUrl)
@@ -1864,6 +1977,21 @@ class TvRepository(
                         return@forEach
                     }
                     runCatching {
+                        val trackerResolved =
+                            TrackerCatalogResolver.resolveTrackerCatalog(
+                                baseClient = httpClient,
+                                rawUrl = feedUrl,
+                                credentials = batchAuth,
+                            )
+                        if (trackerResolved != null) {
+                            if (trackerResolved.items.isNotEmpty()) {
+                                detectedFormats += trackerResolved.formatLabel
+                                addItems(trackerResolved.items)
+                            } else {
+                                failedLinks++
+                            }
+                            return@runCatching
+                        }
                         val specialItems = resolveSpecialVodFeedUrl(feedUrl)
                         if (specialItems != null) {
                             if (specialItems.second.isNotEmpty()) {
@@ -1873,7 +2001,7 @@ class TvRepository(
                                 failedLinks++
                             }
                         } else {
-                            val fetched = fetchVodContentSafe(feedUrl, customCookie.trim())
+                            val fetched = fetchVodContentSafe(feedUrl, batchAuth.encodeForStorage())
                             if (fetched.isDirectMediaStream) {
                                 detectedFormats += "Stream Online Direto"
                                 addItems(listOf(VodRepositoryParser.buildDirectVodItem(fetched.finalUrl)))
@@ -1884,11 +2012,13 @@ class TvRepository(
                                     addItems(parsed.items)
                                 } else {
                                     failedLinks++
+                                    lastFeedError = parsed.errorMessage
                                 }
                             }
                         }
-                    }.onFailure {
+                    }.onFailure { err ->
                         failedLinks++
+                        lastFeedError = err.message?.let { TrackerCatalogResolver.redactSensitiveUrl(it) }
                     }
                 }
 
@@ -1913,11 +2043,13 @@ class TvRepository(
 
                 if (collected.isEmpty() && addonUrls.isEmpty()) {
                     if (extraction.serviceHintUrls.isNotEmpty()) {
-                        error("Links de portal detectados (ex: Debrid/TMDB). Configure sua chave API em Curadoria > Debrid ou cole links .m3u/.mp4/manifest.json para assistir online.")
+                        error("Links de portal detectados (ex: Debrid/TMDB). Configure sua chave API em Curadoria > Debrid ou cole links de trackers, .m3u, .mp4 ou manifest.json.")
                     } else if (blockedCount > 0) {
                         error("Todos os links encontrados foram bloqueados pela verificação de segurança.")
+                    } else if (!lastFeedError.isNullOrBlank()) {
+                        error(lastFeedError!!)
                     } else {
-                        error("Não foi possível extrair filmes ou séries dos links informados ($failedLinks falha(s)). Verifique se os links estão online.")
+                        error("Não foi possível extrair filmes ou séries dos links informados ($failedLinks falha(s)). Verifique se os links ou credenciais estão corretos.")
                     }
                 }
 
@@ -2148,43 +2280,35 @@ class TvRepository(
             runCatching {
                 val source = dao.getVodSourceById(sourceId) ?: error("Fonte VOD não encontrada.")
                 val url = source.sourceUrl ?: error("Esta fonte VOD não possui URL para atualização.")
-                val (rawContent, finalUrl) = fetchVodContent(url, source.customCookie)
-                val parsed = VodRepositoryParser.parse(rawContent, baseUrl = finalUrl)
-                if (!parsed.isValid) {
-                    val err = parsed.errorMessage ?: "Conteúdo VOD inválido."
-                    dao.updateVodSource(source.copy(lastError = err))
-                    error(err)
-                }
-                val safe = parsed.items.filter { it.securityReport.level != SecurityLevel.DANGEROUS }
+                val auth = TrackerAuthCredentials.decodeFromStorage(source.customCookie)
+                val trackerResolved =
+                    TrackerCatalogResolver.resolveTrackerCatalog(
+                        baseClient = httpClient,
+                        rawUrl = url,
+                        credentials = auth,
+                    )
+                val (rawItems, detectedFormat) =
+                    if (trackerResolved != null && trackerResolved.items.isNotEmpty()) {
+                        trackerResolved.items to trackerResolved.formatLabel
+                    } else {
+                        val (rawContent, finalUrl) = fetchVodContent(url, source.customCookie)
+                        val parsed = VodRepositoryParser.parse(rawContent, baseUrl = finalUrl)
+                        if (!parsed.isValid) {
+                            val err = parsed.errorMessage ?: "Conteúdo VOD inválido."
+                            dao.updateVodSource(source.copy(lastError = err))
+                            error(err)
+                        }
+                        parsed.items to parsed.detectedFormat
+                    }
+                val safe = rawItems.filter { it.securityReport.level != SecurityLevel.DANGEROUS }
+                val enriched = enrichMissingVodPosters(safe, maxLookups = 16)
                 val now = System.currentTimeMillis()
                 dao.deleteVodItemsBySource(sourceId)
-                val entities =
-                    safe.map { item ->
-                        VodItemEntity(
-                            sourceId = sourceId,
-                            title = item.title,
-                            rawTitle = item.rawTitle,
-                            url = item.url,
-                            posterUrl = item.posterUrl,
-                            category = item.category,
-                            synopsis = item.synopsis,
-                            mediaType = item.mediaType,
-                            linkKind = item.linkKind,
-                            year = item.year,
-                            quality = item.quality,
-                            seasonEpisode = item.seasonEpisode,
-                            fileSize = item.fileSize,
-                            userAgent = item.userAgent,
-                            referrer = item.referrer,
-                            securityLevel = item.securityReport.level,
-                            securitySummary = item.securityReport.summary,
-                            createdAt = now,
-                        )
-                    }
+                val entities = toVodEntities(sourceId, enriched, now)
                 dao.insertVodItemsChunked(entities)
                 dao.updateVodSource(
                     source.copy(
-                        detectedFormat = parsed.detectedFormat,
+                        detectedFormat = detectedFormat,
                         lastUpdatedAt = now,
                         lastError = null,
                         itemCount = entities.size,
@@ -2200,17 +2324,35 @@ class TvRepository(
             dao.deleteVodSourceById(sourceId)
         }
 
+    suspend fun deleteVodItem(vodId: Long) =
+        withContext(Dispatchers.IO) {
+            val target = dao.getVodItemById(vodId) ?: return@withContext
+            dao.deleteVodItemById(vodId)
+            val source = dao.getVodSourceById(target.sourceId)
+            if (source != null) {
+                val remaining = (source.itemCount - 1).coerceAtLeast(0)
+                dao.updateVodSource(source.copy(itemCount = remaining))
+            }
+        }
+
     suspend fun ensureChannelForVod(vod: VodItemEntity): ChannelEntity =
         withContext(Dispatchers.IO) {
             dao.getChannelByUrl(vod.url)?.let { return@withContext it }
             val now = System.currentTimeMillis()
+            val smartGroup =
+                ContentCategorizer.categorize(
+                    name = vod.title,
+                    rawGroup = vod.category,
+                    url = vod.url,
+                    mediaTypeHint = vod.mediaType,
+                )
             val extinf =
                 M3uParser.formatExtinfBlock(
                     ExportChannel(
                         name = vod.title,
                         url = vod.url,
                         logoUrl = vod.posterUrl,
-                        groupTitle = vod.category.ifBlank { vod.mediaType.label },
+                        groupTitle = smartGroup,
                         tvgId = "",
                         userAgent = vod.userAgent,
                         referrer = vod.referrer,
@@ -2222,7 +2364,7 @@ class TvRepository(
                     name = vod.title,
                     url = vod.url,
                     logoUrl = vod.posterUrl,
-                    groupTitle = vod.category.ifBlank { vod.mediaType.label },
+                    groupTitle = smartGroup,
                     tvgId = "",
                     userAgent = vod.userAgent,
                     referrer = vod.referrer,
@@ -2252,6 +2394,72 @@ class TvRepository(
             }
             added
         }
+
+    suspend fun addAllVodItemsToPlaylist(playlistId: Long): Int =
+        withContext(Dispatchers.IO) {
+            val allVods = dao.getAllVodItemsSync()
+            if (allVods.isEmpty()) return@withContext 0
+            addVodItemsToPlaylist(playlistId = playlistId, vods = allVods, targetDivision = null)
+        }
+
+    suspend fun enrichMissingVodCovers(limit: Int = 24): Int =
+        withContext(Dispatchers.IO) {
+            val candidates =
+                dao.getAllVodItemsSync()
+                    .filter { it.posterUrl.isBlank() || it.synopsis.isBlank() }
+                    .take(limit.coerceIn(1, 60))
+            if (candidates.isEmpty()) return@withContext 0
+            var enrichedCount = 0
+            for (vod in candidates) {
+                val explicitImdb = StremioOnlineResolver.extractImdbId("${vod.rawTitle} ${vod.synopsis} ${vod.url}")
+                val meta =
+                    VodMetadataEnricher.enrichTitle(
+                        baseClient = httpClient,
+                        title = vod.title,
+                        year = vod.year.toIntOrNull(),
+                        isSeries = vod.mediaType == VodMediaType.SERIES,
+                        explicitImdbId = explicitImdb,
+                    ) ?: continue
+                if (!meta.hasUsefulData) continue
+                dao.updateVodItemMetadata(
+                    id = vod.id,
+                    posterUrl = meta.posterUrl,
+                    synopsis = meta.synopsis,
+                    year = meta.year,
+                    category = meta.primaryCategory,
+                )
+                if (meta.posterUrl.isNotBlank()) {
+                    dao.getChannelByUrl(vod.url)?.let { ch ->
+                        dao.updateChannelLogoIfBlank(ch.id, meta.posterUrl)
+                        dao.updatePlaylistEntryLogoIfBlank(ch.id, meta.posterUrl)
+                    }
+                }
+                enrichedCount++
+            }
+            enrichedCount
+        }
+
+    suspend fun persistEnrichedMetadataForWatchItem(
+        item: WatchMediaItem,
+        meta: EnrichedVodMetadata,
+    ) = withContext(Dispatchers.IO) {
+        if (!meta.hasUsefulData) return@withContext
+        val vodId = item.vodId
+        if (vodId != null && vodId > 0L) {
+            dao.updateVodItemMetadata(
+                id = vodId,
+                posterUrl = meta.posterUrl,
+                synopsis = meta.synopsis,
+                year = meta.year,
+                category = meta.primaryCategory,
+            )
+        }
+        val chId = item.channelId
+        if (chId != null && chId > 0L && meta.posterUrl.isNotBlank()) {
+            dao.updateChannelLogoIfBlank(chId, meta.posterUrl)
+            dao.updatePlaylistEntryLogoIfBlank(chId, meta.posterUrl)
+        }
+    }
 
     fun serializeVodItemsToM3u(vods: List<VodItemEntity>): String =
         M3uParser.serializePlaylist(
@@ -2441,8 +2649,12 @@ class TvRepository(
      * immediately and flags `isDirectMediaStream = true` so ExoPlayer streams it online on demand.
      */
     private suspend fun fetchVodContentSafe(url: String, customCookie: String): FetchedVodPayload {
+        if (!StremioOnlineResolver.isSafeExternalHttpUrl(url)) {
+            error("URL bloqueada por segurança (endereço local ou esquema inválido).")
+        }
+        val auth = TrackerAuthCredentials.decodeFromStorage(customCookie)
         val fetchClient =
-            httpClient.newBuilder()
+            TrackerCatalogResolver.buildTrackerHttpClient(httpClient).newBuilder()
                 .connectTimeout(15, TimeUnit.SECONDS)
                 .readTimeout(25, TimeUnit.SECONDS)
                 .followRedirects(true)
@@ -2452,12 +2664,15 @@ class TvRepository(
                 .url(url)
                 .header(
                     "User-Agent",
-                    "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Mobile Safari/537.36",
+                    "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
                 )
                 .header("Accept", "application/rss+xml, application/atom+xml, application/json, text/html, */*")
                 .get()
-        if (customCookie.isNotBlank()) {
-            builder.header("Cookie", customCookie)
+        if (auth.cookie.isNotBlank()) {
+            builder.header("Cookie", auth.cookie)
+        }
+        if (auth.apiKeyOrPasskey.isNotBlank()) {
+            builder.header("X-Api-Key", auth.apiKeyOrPasskey)
         }
         return fetchClient.newCall(builder.build()).execute().use { response ->
             if (!response.isSuccessful) {

@@ -25,12 +25,15 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -39,6 +42,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -83,6 +87,8 @@ fun IptvChannelsGuideView(
                 .map { it.key to it.value.size }
         }
     var selectedCategory by remember(playlistName) { mutableStateOf<String?>(null) }
+    var liveQuery by remember(playlistName) { mutableStateOf("") }
+    var showCompactFilter by remember(playlistName) { mutableStateOf(false) }
 
     val activeCategory =
         remember(selectedCategory, categoryBuckets) {
@@ -90,9 +96,16 @@ fun IptvChannelsGuideView(
         }
 
     val visibleChannels =
-        remember(channels, activeCategory) {
-            if (activeCategory == null) channels
-            else channels.filter { it.effectiveSubdivision.equals(activeCategory, ignoreCase = true) }
+        remember(channels, activeCategory, liveQuery) {
+            val q = liveQuery.trim().lowercase()
+            channels.filter { ch ->
+                val catOk = activeCategory == null || ch.effectiveSubdivision.equals(activeCategory, ignoreCase = true)
+                val qOk =
+                    q.isBlank() ||
+                        ch.title.lowercase().contains(q) ||
+                        ch.effectiveSubdivision.lowercase().contains(q)
+                catOk && qOk
+            }
         }
 
     BoxWithConstraints(
@@ -169,8 +182,12 @@ fun IptvChannelsGuideView(
                         channelCount = visibleChannels.size,
                         playlistName = playlistName,
                     )
+                    LiveChannelInlineFilterBar(
+                        query = liveQuery,
+                        onQueryChange = { liveQuery = it },
+                    )
                     LazyColumn(
-                        modifier = Modifier.fillMaxSize().testTag("iptv_live_channel_guide_list"),
+                        modifier = Modifier.weight(1f).fillMaxWidth().testTag("iptv_live_channel_guide_list"),
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
@@ -187,13 +204,25 @@ fun IptvChannelsGuideView(
                 }
             }
         } else {
-            // Compact Portrait Phone: Broadcast Header + Horizontal Subdivision/Category Chips + Numbered TV Channel Rows
+            // Compact Portrait Phone: Broadcast Header (with 1-tap filter toggle) + Category Chips + Numbered TV Channel Rows
             Column(modifier = Modifier.fillMaxSize()) {
                 BroadcastGuideHeader(
                     categoryTitle = activeCategory ?: "Todos os canais",
                     channelCount = visibleChannels.size,
                     playlistName = playlistName,
+                    showFilterToggle = true,
+                    filterActive = showCompactFilter || liveQuery.isNotBlank(),
+                    onToggleFilter = {
+                        showCompactFilter = !showCompactFilter
+                        if (!showCompactFilter) liveQuery = ""
+                    },
                 )
+                if (showCompactFilter || liveQuery.isNotBlank()) {
+                    LiveChannelInlineFilterBar(
+                        query = liveQuery,
+                        onQueryChange = { liveQuery = it },
+                    )
+                }
 
                 // Subdivisions / Categories filter strip
                 Row(
@@ -252,7 +281,7 @@ fun IptvChannelsGuideView(
 
                 // Numbered IPTV Channel Guide Rows
                 LazyColumn(
-                    modifier = Modifier.fillMaxSize().testTag("iptv_live_channel_guide_list"),
+                    modifier = Modifier.weight(1f).fillMaxWidth().testTag("iptv_live_channel_guide_list"),
                     contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 4.dp, bottom = 28.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
@@ -276,13 +305,16 @@ private fun BroadcastGuideHeader(
     categoryTitle: String,
     channelCount: Int,
     playlistName: String,
+    showFilterToggle: Boolean = false,
+    filterActive: Boolean = false,
+    onToggleFilter: () -> Unit = {},
 ) {
     Surface(
         color = CinemaSurface,
         modifier = Modifier.fillMaxWidth(),
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
@@ -321,12 +353,25 @@ private fun BroadcastGuideHeader(
                     )
                 }
             }
-            Text(
-                text = "Toque para sintonizar",
-                color = ElectricCyan,
-                style = MaterialTheme.typography.labelSmall,
-                fontWeight = FontWeight.SemiBold,
-            )
+            if (showFilterToggle) {
+                IconButton(
+                    onClick = onToggleFilter,
+                    modifier = Modifier.testTag("iptv_guide_filter_toggle"),
+                ) {
+                    Icon(
+                        imageVector = if (filterActive) Icons.Filled.Close else AppIcons.Search,
+                        contentDescription = if (filterActive) "Fechar filtro de canais" else "Filtrar canais ao vivo",
+                        tint = if (filterActive) NetflixRed else ElectricCyan,
+                    )
+                }
+            } else {
+                Text(
+                    text = "Toque para sintonizar",
+                    color = ElectricCyan,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
         }
     }
 }
@@ -356,6 +401,13 @@ private fun CategorySidebarRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
+            Icon(
+                imageVector = categoryIconFor(label),
+                contentDescription = null,
+                tint = if (selected) ElectricCyan else SilverMuted,
+                modifier = Modifier.size(16.dp),
+            )
+            Spacer(Modifier.width(8.dp))
             Text(
                 text = label,
                 color = if (selected) ElectricCyan else TextPrimary,
@@ -373,6 +425,55 @@ private fun CategorySidebarRow(
                 fontWeight = FontWeight.Bold,
             )
         }
+    }
+}
+
+@Composable
+private fun LiveChannelInlineFilterBar(
+    query: String,
+    onQueryChange: (String) -> Unit,
+) {
+    OutlinedTextField(
+        value = query,
+        onValueChange = onQueryChange,
+        placeholder = { Text("Filtrar canal ao vivo ou categoria...", color = SilverMuted, fontSize = 13.sp) },
+        singleLine = true,
+        leadingIcon = { Icon(AppIcons.Search, contentDescription = null, tint = ElectricCyan, modifier = Modifier.size(18.dp)) },
+        trailingIcon = {
+            if (query.isNotBlank()) {
+                IconButton(onClick = { onQueryChange("") }) {
+                    Icon(Icons.Filled.Close, contentDescription = "Limpar filtro", tint = SilverMuted)
+                }
+            }
+        },
+        shape = RoundedCornerShape(12.dp),
+        colors =
+            OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = ElectricCyan,
+                unfocusedBorderColor = CinemaBorder,
+                focusedContainerColor = CinemaCard,
+                unfocusedContainerColor = CinemaCard,
+                focusedTextColor = TextPrimary,
+                unfocusedTextColor = TextPrimary,
+            ),
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 6.dp)
+                .testTag("iptv_guide_inline_search"),
+    )
+}
+
+private fun categoryIconFor(label: String): ImageVector {
+    val low = label.lowercase()
+    return when {
+        low.contains("todos") -> AppIcons.LiveTv
+        low.contains("esport") || low.contains("sport") || low.contains("futebol") -> AppIcons.Whatshot
+        low.contains("filme") || low.contains("cine") || low.contains("movie") -> AppIcons.Movie
+        low.contains("série") || low.contains("serie") || low.contains("novela") -> AppIcons.VideoLibrary
+        low.contains("notíc") || low.contains("news") || low.contains("jornal") -> AppIcons.ListAlt
+        low.contains("aberta") || low.contains("tv") -> AppIcons.Tv
+        else -> AppIcons.FolderOpen
     }
 }
 

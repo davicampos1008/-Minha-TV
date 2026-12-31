@@ -376,11 +376,41 @@ interface MinhaTvDao {
     @Query("SELECT * FROM vod_items")
     suspend fun getAllVodItemsSync(): List<VodItemEntity>
 
+    @Query("SELECT * FROM vod_items WHERE id = :id LIMIT 1")
+    suspend fun getVodItemById(id: Long): VodItemEntity?
+
+    @Query("DELETE FROM vod_items WHERE id = :id")
+    suspend fun deleteVodItemById(id: Long)
+
     @Query("DELETE FROM vod_items WHERE sourceId = :sourceId")
     suspend fun deleteVodItemsBySource(sourceId: Long)
 
     @Query("DELETE FROM vod_items")
     suspend fun deleteAllVodItems()
+
+    @Query(
+        """
+        UPDATE vod_items
+        SET posterUrl = CASE WHEN :posterUrl != '' THEN :posterUrl ELSE posterUrl END,
+            synopsis = CASE WHEN :synopsis != '' THEN :synopsis ELSE synopsis END,
+            year = CASE WHEN :year != '' THEN :year ELSE year END,
+            category = CASE WHEN :category != '' AND (category = '' OR category = 'Filmes' OR category = 'Séries' OR category = 'VOD' OR category = 'Outros') THEN :category ELSE category END
+        WHERE id = :id
+        """,
+    )
+    suspend fun updateVodItemMetadata(
+        id: Long,
+        posterUrl: String,
+        synopsis: String,
+        year: String,
+        category: String,
+    )
+
+    @Query("UPDATE channels SET logoUrl = :logoUrl WHERE id = :id AND logoUrl = ''")
+    suspend fun updateChannelLogoIfBlank(id: Long, logoUrl: String)
+
+    @Query("UPDATE custom_playlist_entries SET customLogoUrl = :logoUrl WHERE channelId = :channelId AND customLogoUrl = ''")
+    suspend fun updatePlaylistEntryLogoIfBlank(channelId: Long, logoUrl: String)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertVodItemsBatch(items: List<VodItemEntity>)

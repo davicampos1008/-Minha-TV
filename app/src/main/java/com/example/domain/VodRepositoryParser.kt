@@ -66,9 +66,10 @@ object VodRepositoryParser {
         setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
     )
     private val imgSrcRegex = Regex(
-        """<img\b[^>]*src\s*=\s*(?:"([^"]+)"|'([^']+)')""",
+        """<img\b[^>]*(?:data-src|data-original|src)\s*=\s*(?:"([^"]+)"|'([^']+)')""",
         RegexOption.IGNORE_CASE
     )
+    private val magnetInTextRegex = Regex("""magnet:\?xt=urn:btih:[A-Za-z0-9]{32,64}[^\s"'<>]*""", RegexOption.IGNORE_CASE)
     private val htmlTagRegex = Regex("""<[^>]+>""")
 
     fun parse(rawContent: String, baseUrl: String? = null): VodParseResult {
@@ -202,27 +203,51 @@ object VodRepositoryParser {
             var tag = ""
             var title = ""
             var link = ""
+            var guid = ""
             var enclosureUrl = ""
+            var magnetUrl = ""
+            var infoHash = ""
+            var imdbId = ""
             var thumbUrl = ""
             var description = ""
             var category = ""
             var sizeStr = ""
 
             fun flushItem() {
-                val chosenUrl = enclosureUrl.ifBlank { link }.let { resolveUrl(it, baseUrl) }
                 val rawName = decodeHtmlEntities(title).trim()
+                val magnetFromText =
+                    magnetUrl.ifBlank {
+                        magnetInTextRegex.find(description)?.value
+                            ?: magnetInTextRegex.find(guid)?.value
+                            ?: magnetInTextRegex.find(link)?.value
+                            ?: if (infoHash.isNotBlank()) TrackerCatalogResolver.buildMagnetFromHash(infoHash, rawName) else ""
+                    }
+                val chosenUrl =
+                    when {
+                        enclosureUrl.isNotBlank() && classifyLinkKind(enclosureUrl) == VodLinkKind.DIRECT_STREAM ->
+                            resolveUrl(enclosureUrl, baseUrl)
+                        magnetFromText.isNotBlank() -> decodeHtmlEntities(magnetFromText).trim()
+                        enclosureUrl.isNotBlank() -> resolveUrl(enclosureUrl, baseUrl)
+                        else -> resolveUrl(link, baseUrl)
+                    }
                 if (chosenUrl.isNotBlank() && rawName.isNotBlank()) {
                     val cleanDesc = decodeHtmlEntities(description.replace(htmlTagRegex, " ")).replace(Regex("\\s+"), " ").trim()
+                    val imdbTag =
+                        imdbId.trim().takeIf { it.isNotBlank() }?.let { raw ->
+                            val normalized = if (raw.startsWith("tt", true)) raw else "tt${raw.padStart(7, '0')}"
+                            "IMDb $normalized"
+                        }.orEmpty()
+                    val fullSynopsis = listOf(cleanDesc.take(440), imdbTag).filter { it.isNotBlank() }.joinToString(" • ")
                     val combinedText = "$rawName $cleanDesc"
                     val meta = extractMetadata(rawName, category, chosenUrl)
                     val detectedSize = sizeStr.ifBlank { sizeRegex.find(combinedText)?.groupValues?.getOrNull(1).orEmpty() }
                     items += ParsedVodItem(
                         title = meta.cleanTitle,
-                        rawTitle = rawName,
+                        rawTitle = if (imdbTag.isNotBlank()) "$rawName [$imdbTag]" else rawName,
                         url = chosenUrl,
                         posterUrl = resolveUrl(thumbUrl, baseUrl),
                         category = category.ifBlank { meta.mediaType.label },
-                        synopsis = cleanDesc.take(500),
+                        synopsis = fullSynopsis.take(500),
                         mediaType = meta.mediaType,
                         linkKind = classifyLinkKind(chosenUrl),
                         year = meta.year,
@@ -243,7 +268,11 @@ object VodRepositoryParser {
                             inItem = true
                             title = ""
                             link = ""
+                            guid = ""
                             enclosureUrl = ""
+                            magnetUrl = ""
+                            infoHash = ""
+                            imdbId = ""
                             thumbUrl = ""
                             description = ""
                             category = ""
@@ -270,6 +299,27 @@ object VodRepositoryParser {
                                     val href = parser.getAttributeValue(null, "href").orEmpty()
                                     if (href.isNotBlank() && link.isBlank()) link = href
                                 }
+                                "torznab:attr", "newznab:attr" -> {
+                                    val attrName = parser.getAttributeValue(null, "name").orEmpty().lowercase(Locale.ROOT)
+                                    val attrVal = parser.getAttributeValue(null, "value").orEmpty().trim()
+                                    if (attrVal.isNotBlank()) {
+                                        when (attrName) {
+                                            "magneturl" -> if (magnetUrl.isBlank()) magnetUrl = attrVal
+                                            "infohash" -> if (infoHash.isBlank()) infoHash = attrVal
+                                            "imdb", "imdbid" -> if (imdbId.isBlank()) imdbId = attrVal
+                                            "coverurl", "poster" -> if (thumbUrl.isBlank()) thumbUrl = attrVal
+                                            "size" -> {
+                                                val b = attrVal.toLongOrNull()
+                                                if (b != null && b > 0L && sizeStr.isBlank()) sizeStr = formatBytes(b)
+                                            }
+                                            "category" -> {
+                                                if (category.isBlank()) {
+                                                    category = mapTorznabCategoryCode(attrVal)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -279,6 +329,13 @@ object VodRepositoryParser {
                             when (tag) {
                                 "title" -> title += text
                                 "link" -> if (text.isNotBlank()) link += text.trim()
+                                "guid" -> if (text.isNotBlank()) guid += text.trim()
+                                "torrent:magneturi", "magneturi" -> if (text.isNotBlank()) magnetUrl += text.trim()
+                                "torrent:infohash", "infohash" -> if (text.isNotBlank()) infoHash += text.trim()
+                                "torrent:contentlength", "size" -> {
+                                    val b = text.trim().toLongOrNull()
+                                    if (b != null && b > 0L && sizeStr.isBlank()) sizeStr = formatBytes(b)
+                                }
                                 "description", "summary", "content", "content:encoded" -> description += text
                                 "category" -> if (text.isNotBlank() && category.isBlank()) category = text.trim()
                             }
@@ -303,7 +360,16 @@ object VodRepositoryParser {
         }.onFailure { err ->
             warnings += "Aviso ao ler XML/RSS: ${err.message.orEmpty()}"
         }
-        return VodParseResult(items, "Feed RSS / Atom", warnings)
+        return VodParseResult(items, "Feed RSS / Torznab", warnings)
+    }
+
+    private fun mapTorznabCategoryCode(code: String): String {
+        val numeric = code.trim().toIntOrNull() ?: return code.trim()
+        return when (numeric / 1000) {
+            2 -> "Filmes"
+            5 -> "Séries"
+            else -> ""
+        }
     }
 
     private fun parseJsonCatalog(rawJson: String, baseUrl: String?): VodParseResult {
@@ -350,6 +416,38 @@ object VodRepositoryParser {
                 }
             }
 
+            // Dedicated Tracker JSON APIs (YTS, EZTV, Knaben, Beyond-HD, ApiBay/TPB, FileList, UNIT3D)
+            if (tokener is JSONObject) {
+                if (tokener.optJSONObject("data")?.optJSONArray("movies") != null) {
+                    val ytsItems = TrackerCatalogResolver.parseYtsMoviesJson(rawJson)
+                    if (ytsItems.isNotEmpty()) return VodParseResult(ytsItems, "Tracker YTS JSON", warnings)
+                }
+                if (tokener.optJSONArray("torrents") != null) {
+                    val eztvItems = TrackerCatalogResolver.parseEztvJson(rawJson)
+                    if (eztvItems.isNotEmpty()) return VodParseResult(eztvItems, "Tracker EZTV JSON", warnings)
+                }
+                if (tokener.optJSONArray("hits") != null) {
+                    val knabenItems = TrackerCatalogResolver.parseKnabenJson(rawJson, "Tracker", onlyMovies = null)
+                    if (knabenItems.isNotEmpty()) return VodParseResult(knabenItems, "Catálogo Tracker JSON", warnings)
+                }
+                if (tokener.optJSONArray("results") != null &&
+                    tokener.optJSONArray("results")?.optJSONObject(0)?.has("info_hash") == true
+                ) {
+                    val bhdItems = TrackerCatalogResolver.parseBeyondHdJson(rawJson)
+                    if (bhdItems.isNotEmpty()) return VodParseResult(bhdItems, "Tracker Privado JSON", warnings)
+                }
+            } else if (tokener is JSONArray && tokener.length() > 0) {
+                val firstObj = tokener.optJSONObject(0)
+                if (firstObj != null && firstObj.has("info_hash")) {
+                    val tpbItems = TrackerCatalogResolver.parseApiBayJson(rawJson, VodMediaType.OTHER)
+                    if (tpbItems.isNotEmpty()) return VodParseResult(tpbItems, "Tracker TPB JSON", warnings)
+                }
+                if (firstObj != null && firstObj.has("download_link")) {
+                    val flItems = TrackerCatalogResolver.parseFileListJson(rawJson)
+                    if (flItems.isNotEmpty()) return VodParseResult(flItems, "Tracker Privado JSON", warnings)
+                }
+            }
+
             val array: JSONArray? = when (tokener) {
                 is JSONArray -> tokener
                 is JSONObject -> {
@@ -364,14 +462,18 @@ object VodRepositoryParser {
             }
 
             for (i in 0 until array.length()) {
-                val obj = array.optJSONObject(i) ?: continue
+                val rawObj = array.optJSONObject(i) ?: continue
+                // Support UNIT3D private tracker JSON structure: { "attributes": { "name": ..., "download_link": ..., "info_hash": ... } }
+                val obj = rawObj.optJSONObject("attributes") ?: rawObj
                 val rawTitle = listOf("title", "name", "releaseName", "filename")
                     .firstNotNullOfOrNull { k -> obj.optString(k).takeIf { it.isNotBlank() } }
                     ?: continue
 
-                val url = listOf("url", "streamUrl", "stream_url", "videoUrl", "link", "href", "magnet")
+                val explicitHash = obj.optString("info_hash").ifBlank { obj.optString("hash") }.trim()
+                val url = listOf("url", "streamUrl", "stream_url", "videoUrl", "download_link", "download_url", "magnet_url", "link", "href", "magnet")
                     .firstNotNullOfOrNull { k -> obj.optString(k).takeIf { it.isNotBlank() } }
                     ?.let { resolveUrl(it, baseUrl) }
+                    ?: if (explicitHash.length >= 32) TrackerCatalogResolver.buildMagnetFromHash(explicitHash, rawTitle) else null
                     ?: continue
 
                 val poster = listOf("poster", "posterUrl", "cover", "image", "thumbnail", "logo", "background")
@@ -704,20 +806,9 @@ object VodRepositoryParser {
         return runCatching {
             val uri = URI(url)
             val host = uri.host?.lowercase(Locale.ROOT)?.removePrefix("www.") ?: return false
-            val path = uri.path.orEmpty().trim('/')
             if (host in debridOrMetaPortalHosts) return true
-            // Root homepages of tracker/usenet/index portals without a direct feed/file path cannot be played directly
-            if (path.isBlank() &&
-                !host.contains("strem") &&
-                !host.contains("github") &&
-                !host.contains("gist") &&
-                !host.contains("archive.org") &&
-                !host.contains("iptv") &&
-                !host.contains("xtream") &&
-                !host.contains("playlist")
-            ) {
-                return true
-            }
+            // Public & private trackers are ALWAYS actionable VOD catalog URLs now!
+            if (TrackerCatalogResolver.isKnownTrackerUrl(url)) return false
             false
         }.getOrDefault(false)
     }

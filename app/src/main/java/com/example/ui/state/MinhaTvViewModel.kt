@@ -148,6 +148,19 @@ data class ChannelsFilterState(
     val sortByScore: Boolean = false,
 )
 
+data class WatchDetailState(
+    val itemKey: String = "",
+    val isLoadingMetadata: Boolean = false,
+    val isLoadingServers: Boolean = false,
+    val posterUrl: String = "",
+    val backdropUrl: String = "",
+    val synopsis: String = "",
+    val rating: String = "",
+    val year: String = "",
+    val genres: List<String> = emptyList(),
+    val rankedServers: List<com.example.domain.WatchServerOption> = emptyList(),
+)
+
 class MinhaTvViewModel(
     application: Application,
     private val container: AppContainer,
@@ -201,6 +214,11 @@ class MinhaTvViewModel(
     private val _isCinemaPlayerOpen = MutableStateFlow(false)
     val isCinemaPlayerOpen: StateFlow<Boolean> = _isCinemaPlayerOpen.asStateFlow()
 
+    private val _watchDetailState = MutableStateFlow(WatchDetailState())
+    val watchDetailState: StateFlow<WatchDetailState> = _watchDetailState.asStateFlow()
+
+    private var watchDetailJob: kotlinx.coroutines.Job? = null
+    private var attemptedWatchServerUrls = HashSet<String>()
     private var lastSavedHistoryPosMs: Long = -1L
 
     val playerEngine =
@@ -214,6 +232,9 @@ class MinhaTvViewModel(
             },
             onCuratedFailoverTrigger = { reason ->
                 handleCuratedPlaybackFailure(reason)
+            },
+            onWatchFailoverTrigger = { reason ->
+                handleWatchStreamFailover(reason)
             },
             onPositionUpdate = { contentId, posMs, durMs ->
                 viewModelScope.launch(Dispatchers.IO) {
@@ -921,9 +942,192 @@ class MinhaTvViewModel(
         }
     }
 
-    fun playWatchItem(item: com.example.domain.WatchMediaItem) {
+    private fun hasActiveDebridSnapshot(): Boolean {
+        val now = System.currentTimeMillis()
+        return debridConfigs.value.any { cfg ->
+            !cfg.lastStatus.startsWith("REVOKED", ignoreCase = true) &&
+                (cfg.expiresAtMs == null || cfg.expiresAtMs > now)
+        }
+    }
+
+    fun openWatchItemDetail(item: com.example.domain.WatchMediaItem) {
+        watchDetailJob?.cancel()
+        val hasDebrid = hasActiveDebridSnapshot()
+        val vodSourcesMap = vodSources.value.associateBy { it.id }
+        val sourcesMap = sources.value.associateBy { it.id }
+        val initialRanked =
+            com.example.domain.ServerRankingEngine.collectCrossSourceServers(
+                item = item,
+                allVodItems = allVodItems.value,
+                vodSourcesById = vodSourcesMap,
+                allChannels = allImportedChannels.value,
+                sourcesById = sourcesMap,
+                curatedStreams = triageStreams.value,
+                hasActiveDebrid = hasDebrid,
+            )
+
+        val streamAddons =
+            curationServers.value
+                .filter { it.kind == ServerKind.ADDON && it.enabled }
+                .map { it.baseUrl }
+                .filter { !it.contains("v3-cinemeta.strem.io", true) && !it.contains("opensubtitles", true) }
+        val shouldFetchMeta = !item.isLive && Build.FINGERPRINT != "robolectric"
+        val shouldFetchAddonServers = !item.isLive && streamAddons.isNotEmpty() && Build.FINGERPRINT != "robolectric"
+
+        _watchDetailState.value =
+            WatchDetailState(
+                itemKey = item.itemKey,
+                isLoadingMetadata = shouldFetchMeta && (item.posterUrl.isBlank() || item.synopsis.isBlank()),
+                isLoadingServers = shouldFetchAddonServers,
+                posterUrl = item.posterUrl,
+                backdropUrl = item.posterUrl,
+                synopsis = item.synopsis,
+                year = item.year?.toString().orEmpty(),
+                rankedServers = initialRanked,
+            )
+
+        if (!shouldFetchMeta && !shouldFetchAddonServers) return
+
+        watchDetailJob =
+            viewModelScope.launch(Dispatchers.IO) {
+                val isSeries = item.category == com.example.domain.WatchMediaCategory.SERIES
+                val explicitImdb =
+                    com.example.domain.StremioOnlineResolver.extractImdbId("${item.title} ${item.synopsis} ${item.streamUrl}")
+                var resolvedImdb = explicitImdb
+
+                if (shouldFetchMeta) {
+                    val enriched =
+                        com.example.domain.VodMetadataEnricher.enrichTitle(
+                            baseClient = httpClient,
+                            title = item.seriesTitle ?: item.title,
+                            year = item.year,
+                            isSeries = isSeries,
+                            explicitImdbId = explicitImdb,
+                        )
+                    if (enriched != null && enriched.hasUsefulData) {
+                        if (resolvedImdb.isNullOrBlank() && enriched.imdbId.isNotBlank()) {
+                            resolvedImdb = enriched.imdbId
+                        }
+                        runCatching { repository.persistEnrichedMetadataForWatchItem(item, enriched) }
+                        _watchDetailState.update { cur ->
+                            if (cur.itemKey != item.itemKey) cur
+                            else cur.copy(
+                                isLoadingMetadata = false,
+                                posterUrl = enriched.posterUrl.ifBlank { cur.posterUrl },
+                                backdropUrl = enriched.backdropUrl.ifBlank { enriched.posterUrl.ifBlank { cur.backdropUrl } },
+                                synopsis = enriched.synopsis.ifBlank { cur.synopsis },
+                                rating = enriched.rating.ifBlank { cur.rating },
+                                year = enriched.year.ifBlank { cur.year },
+                                genres = enriched.genres.ifEmpty { cur.genres },
+                            )
+                        }
+                    } else {
+                        _watchDetailState.update { cur ->
+                            if (cur.itemKey != item.itemKey) cur else cur.copy(isLoadingMetadata = false)
+                        }
+                    }
+                }
+
+                if (shouldFetchAddonServers) {
+                    val imdbForStreams =
+                        resolvedImdb
+                            ?: com.example.domain.StremioOnlineResolver.resolveImdbId(
+                                baseClient = httpClient,
+                                title = item.seriesTitle ?: item.title,
+                                year = item.year,
+                                isSeries = isSeries,
+                            )
+                    if (!imdbForStreams.isNullOrBlank()) {
+                        val addonStreams =
+                            com.example.domain.StremioOnlineResolver.resolveStreamsFromAddons(
+                                baseClient = httpClient,
+                                addonManifestUrls = streamAddons,
+                                mediaType = if (isSeries) "series" else "movie",
+                                imdbId = imdbForStreams,
+                                season = item.season,
+                                episode = item.episode,
+                            )
+                        if (addonStreams.isNotEmpty()) {
+                            val addonOptions =
+                                addonStreams.map { s ->
+                                    com.example.domain.WatchServerOption(
+                                        id = s.id,
+                                        label = s.label,
+                                        streamUrl = s.streamUrl,
+                                        qualityBadge = s.qualityBadge,
+                                        languageLabel = s.languageLabel,
+                                        userAgent = s.extraHeaders["User-Agent"].orEmpty(),
+                                        referrer = s.extraHeaders["Referer"].orEmpty(),
+                                        extraHeaders = s.extraHeaders,
+                                        fileIdx = s.fileIdx,
+                                        score = s.score,
+                                    )
+                                }
+                            _watchDetailState.update { cur ->
+                                if (cur.itemKey != item.itemKey) cur
+                                else {
+                                    val merged =
+                                        com.example.domain.ServerRankingEngine.rankServersBestFirst(
+                                            servers = cur.rankedServers + addonOptions,
+                                            hasActiveDebrid = hasDebrid,
+                                        )
+                                    cur.copy(isLoadingServers = false, rankedServers = merged)
+                                }
+                            }
+                            return@launch
+                        }
+                    }
+                    _watchDetailState.update { cur ->
+                        if (cur.itemKey != item.itemKey) cur else cur.copy(isLoadingServers = false)
+                    }
+                }
+            }
+    }
+
+    fun playWatchItem(
+        item: com.example.domain.WatchMediaItem,
+        preferBestRankedServer: Boolean = false,
+    ) {
         onlineVodResolveJob?.cancel()
-        _activeWatchItem.value = item
+        attemptedWatchServerUrls.clear()
+
+        val hasDebrid = hasActiveDebridSnapshot()
+        val detail = _watchDetailState.value.takeIf { it.itemKey == item.itemKey }
+        val crossSourceRanked =
+            com.example.domain.ServerRankingEngine.rankServersBestFirst(
+                servers =
+                    com.example.domain.ServerRankingEngine.collectCrossSourceServers(
+                        item = item,
+                        allVodItems = allVodItems.value,
+                        vodSourcesById = vodSources.value.associateBy { it.id },
+                        allChannels = allImportedChannels.value,
+                        sourcesById = sources.value.associateBy { it.id },
+                        curatedStreams = triageStreams.value,
+                        hasActiveDebrid = hasDebrid,
+                    ) + detail?.rankedServers.orEmpty(),
+                hasActiveDebrid = hasDebrid,
+            )
+
+        val effectiveItem =
+            if (preferBestRankedServer && crossSourceRanked.isNotEmpty()) {
+                item.withServer(crossSourceRanked.first()).copy(
+                    posterUrl = detail?.posterUrl?.ifBlank { item.posterUrl } ?: item.posterUrl,
+                    synopsis = detail?.synopsis?.ifBlank { item.synopsis } ?: item.synopsis,
+                    serverCount = crossSourceRanked.size,
+                    alternateServers = crossSourceRanked,
+                )
+            } else if (crossSourceRanked.isNotEmpty()) {
+                item.copy(
+                    posterUrl = detail?.posterUrl?.ifBlank { item.posterUrl } ?: item.posterUrl,
+                    synopsis = detail?.synopsis?.ifBlank { item.synopsis } ?: item.synopsis,
+                    serverCount = crossSourceRanked.size,
+                    alternateServers = crossSourceRanked,
+                )
+            } else {
+                item
+            }
+
+        _activeWatchItem.value = effectiveItem
         _isCinemaPlayerOpen.value = true
         lastSavedHistoryPosMs = -1L
 
@@ -932,30 +1136,31 @@ class MinhaTvViewModel(
             viewModelScope.launch(Dispatchers.IO) {
                 profileRepository.recordWatchProgress(
                     profileId = profileId,
-                    itemKey = item.itemKey,
-                    mediaCategory = item.category.name,
-                    title = item.title,
-                    subtitle = item.episodeCode ?: item.groupTitle,
-                    posterUrl = item.posterUrl,
-                    groupTitle = item.groupTitle,
-                    streamUrl = item.streamUrl,
-                    channelId = item.channelId,
-                    vodId = item.vodId,
-                    contentId = item.contentId,
-                    positionMs = item.resumePositionMs,
-                    durationMs = item.durationMs,
+                    itemKey = effectiveItem.itemKey,
+                    mediaCategory = effectiveItem.category.name,
+                    title = effectiveItem.title,
+                    subtitle = effectiveItem.episodeCode ?: effectiveItem.groupTitle,
+                    posterUrl = effectiveItem.posterUrl,
+                    groupTitle = effectiveItem.groupTitle,
+                    streamUrl = effectiveItem.streamUrl,
+                    channelId = effectiveItem.channelId,
+                    vodId = effectiveItem.vodId,
+                    contentId = effectiveItem.contentId,
+                    positionMs = effectiveItem.resumePositionMs,
+                    durationMs = effectiveItem.durationMs,
                 )
             }
         }
 
-        if (item.contentId != null) {
-            playCuratedContent(item.contentId)
+        if (effectiveItem.contentId != null) {
+            playCuratedContent(effectiveItem.contentId)
             return
         }
 
         _failoverState.value = null
-        val resumeMs = if (item.isLive) 0L else item.resumePositionMs
-        val url = item.streamUrl.trim()
+        val resumeMs = if (effectiveItem.isLive) 0L else effectiveItem.resumePositionMs
+        val url = effectiveItem.streamUrl.trim()
+        attemptedWatchServerUrls.add(url.lowercase())
 
         // 1. Stremio virtual catalog item (`stremio://movie/tt...` or `stremio://series/tt...:1:1`) -> resolve online stream on demand
         if (com.example.domain.StremioOnlineResolver.isStremioVirtualUrl(url)) {
@@ -1070,45 +1275,123 @@ class MinhaTvViewModel(
             return
         }
 
-        // 2. Magnet / InfoHash link -> unlock instant HTTPS stream via configured Debrid account (zero full download)
-        if (url.startsWith("magnet:", ignoreCase = true)) {
+        // 2. Magnet / .torrent link -> unlock instant HTTPS stream via Debrid, or fallback to Stremio HTTP addons by title/IMDb
+        val isTorrentOrMagnet =
+            url.startsWith("magnet:", ignoreCase = true) ||
+                url.substringBefore('?').endsWith(".torrent", ignoreCase = true)
+        if (isTorrentOrMagnet) {
             playerEngine.showResolvingOnlineStream()
-            emitToast("Preparando streaming online via Debrid...")
+            emitToast("Preparando streaming online para ${item.title}...")
             onlineVodResolveJob =
                 viewModelScope.launch(Dispatchers.IO) {
-                    val unlocked = debridManager.resolveDirectOnlineStream(url)
-                    if (unlocked.isFailure) {
-                        withContext(Dispatchers.Main) {
-                            playerEngine.showCustomPlaybackError(
-                                "Streaming via Debrid necessário",
-                                unlocked.exceptionOrNull()?.message
-                                    ?: "Configure Real-Debrid, AllDebrid ou Premiumize em Curadoria > Debrid para assistir links magnet online sem baixar.",
+                    val hasDebrid = debridManager.hasActiveDebridConfig()
+                    if (hasDebrid && url.startsWith("magnet:", ignoreCase = true)) {
+                        val unlocked = debridManager.resolveDirectOnlineStream(url)
+                        if (unlocked.isSuccess) {
+                            val directUrl = unlocked.getOrThrow()
+                            val updatedItem = item.copy(streamUrl = directUrl, activeServerLabel = "Debrid • Online")
+                            withContext(Dispatchers.Main) {
+                                _activeWatchItem.value = updatedItem
+                                startDirectOnlinePlayback(updatedItem, resumeMs, emptyMap())
+                            }
+                            prefetchVodSubtitles(
+                                title = item.title,
+                                explicitImdbId = com.example.domain.StremioOnlineResolver.extractImdbId("${item.title} ${item.synopsis}"),
+                                isSeries = item.category == com.example.domain.WatchMediaCategory.SERIES,
+                                season = item.season,
+                                episode = item.episode,
                             )
+                            return@launch
                         }
-                        return@launch
                     }
-                    val directUrl = unlocked.getOrThrow()
-                    val updatedItem = item.copy(streamUrl = directUrl, activeServerLabel = "Debrid • Online")
+
+                    // Fallback: search registered Stremio stream addons for a direct HTTP stream of this title
+                    val enabledAddons =
+                        curationServers.value
+                            .filter { it.kind == ServerKind.ADDON && it.enabled }
+                            .map { it.baseUrl }
+                            .filter { !it.contains("v3-cinemeta.strem.io", true) && !it.contains("opensubtitles", true) }
+                    val isSeries = item.category == com.example.domain.WatchMediaCategory.SERIES
+                    val imdbId =
+                        com.example.domain.StremioOnlineResolver.extractImdbId("${item.title} ${item.synopsis}")
+                            ?: if (enabledAddons.isNotEmpty()) {
+                                com.example.domain.StremioOnlineResolver.resolveImdbId(
+                                    baseClient = httpClient,
+                                    title = item.seriesTitle ?: item.title,
+                                    year = item.year,
+                                    isSeries = isSeries,
+                                )
+                            } else {
+                                null
+                            }
+                    if (imdbId != null && enabledAddons.isNotEmpty()) {
+                        val resolvedStreams =
+                            com.example.domain.StremioOnlineResolver.resolveStreamsFromAddons(
+                                baseClient = httpClient,
+                                addonManifestUrls = enabledAddons,
+                                mediaType = if (isSeries) "series" else "movie",
+                                imdbId = imdbId,
+                                season = item.season,
+                                episode = item.episode,
+                            )
+                        val serverOptions =
+                            resolvedStreams.map { s ->
+                                com.example.domain.WatchServerOption(
+                                    id = s.id,
+                                    label = s.label,
+                                    streamUrl = s.streamUrl,
+                                    qualityBadge = s.qualityBadge,
+                                    languageLabel = s.languageLabel,
+                                    userAgent = s.extraHeaders["User-Agent"].orEmpty(),
+                                    referrer = s.extraHeaders["Referer"].orEmpty(),
+                                    extraHeaders = s.extraHeaders,
+                                    fileIdx = s.fileIdx,
+                                    score = s.score,
+                                )
+                            }
+                        val bestDirect = serverOptions.firstOrNull { !it.streamUrl.startsWith("magnet:", ignoreCase = true) }
+                        if (bestDirect != null) {
+                            val updatedItem =
+                                item.withServer(bestDirect).copy(
+                                    serverCount = serverOptions.size,
+                                    alternateServers = serverOptions,
+                                )
+                            withContext(Dispatchers.Main) {
+                                _activeWatchItem.value = updatedItem
+                                startDirectOnlinePlayback(updatedItem, resumeMs, bestDirect.extraHeaders)
+                            }
+                            prefetchVodSubtitles(
+                                title = item.title,
+                                explicitImdbId = imdbId,
+                                isSeries = isSeries,
+                                season = item.season,
+                                episode = item.episode,
+                            )
+                            return@launch
+                        }
+                    }
+
                     withContext(Dispatchers.Main) {
-                        _activeWatchItem.value = updatedItem
-                        startDirectOnlinePlayback(updatedItem, resumeMs, emptyMap())
+                        playerEngine.showCustomPlaybackError(
+                            "Streaming online requer Debrid ou Addon HTTP",
+                            "Para reproduzir torrents de trackers públicos/privados online sem baixar, configure Real-Debrid, AllDebrid ou Premiumize em Curadoria > Debrid ou adicione um addon Stremio HTTP.",
+                        )
                     }
-                    prefetchVodSubtitles(title = item.title, isSeries = item.category == com.example.domain.WatchMediaCategory.SERIES)
                 }
             return
         }
 
         // 3. Direct HTTP/HTTPS/HLS/MP4/MKV online stream -> start playing immediately!
-        startDirectOnlinePlayback(item, resumeMs, emptyMap())
-        if (!item.isLive && Build.FINGERPRINT != "robolectric") {
+        startDirectOnlinePlayback(effectiveItem, resumeMs, emptyMap())
+        if (!effectiveItem.isLive && Build.FINGERPRINT != "robolectric") {
             prefetchVodSubtitles(
-                title = item.title,
-                explicitImdbId = com.example.domain.StremioOnlineResolver.extractImdbId("${item.title} ${item.synopsis}"),
-                isSeries = item.category == com.example.domain.WatchMediaCategory.SERIES,
-                season = item.season,
-                episode = item.episode,
+                title = effectiveItem.title,
+                explicitImdbId = com.example.domain.StremioOnlineResolver.extractImdbId("${effectiveItem.title} ${effectiveItem.synopsis}"),
+                isSeries = effectiveItem.category == com.example.domain.WatchMediaCategory.SERIES,
+                season = effectiveItem.season,
+                episode = effectiveItem.episode,
             )
-            enrichActiveVodWithStremioAddonServers(item)
+            enrichActiveVodWithStremioAddonServers(effectiveItem)
         }
     }
 
@@ -1117,6 +1400,7 @@ class MinhaTvViewModel(
         resumeMs: Long,
         extraHeaders: Map<String, String>,
     ) {
+        attemptedWatchServerUrls.add(item.streamUrl.trim().lowercase())
         val ch =
             ChannelEntity(
                 id = item.channelId ?: -(item.vodId ?: item.itemKey.hashCode().toLong()),
@@ -1134,7 +1418,28 @@ class MinhaTvViewModel(
         _activeCuratedChannel.value = ch
         _activeChannelId.value = ch.id
         localServer.setNowPlayingForTv(title = item.title, streamUrl = item.streamUrl, groupTitle = item.groupTitle)
-        playerEngine.playChannel(ch, resumePositionMs = resumeMs, extraHeaders = extraHeaders)
+        playerEngine.playChannel(
+            channel = ch,
+            resumePositionMs = resumeMs,
+            extraHeaders = extraHeaders,
+            enableFailover = item.alternateServers.size > 1,
+        )
+    }
+
+    private fun handleWatchStreamFailover(reason: String) {
+        val current = _activeWatchItem.value ?: return
+        if (current.alternateServers.size <= 1) return
+        val hasDebrid = hasActiveDebridSnapshot()
+        val nextServer =
+            current.alternateServers.firstOrNull { srv ->
+                val norm = srv.streamUrl.trim().lowercase()
+                if (norm.isBlank() || norm in attemptedWatchServerUrls) return@firstOrNull false
+                val isMagnet = norm.startsWith("magnet:")
+                !isMagnet || hasDebrid
+            } ?: return
+        attemptedWatchServerUrls.add(nextServer.streamUrl.trim().lowercase())
+        emitToast("Servidor instável ($reason). Trocando para ${nextServer.label}...")
+        switchWatchServer(nextServer)
     }
 
     private fun enrichActiveVodWithStremioAddonServers(item: com.example.domain.WatchMediaItem) {
@@ -1184,22 +1489,25 @@ class MinhaTvViewModel(
                     withContext(Dispatchers.Main) {
                         val cur = _activeWatchItem.value ?: return@withContext
                         if (cur.itemKey != item.itemKey) return@withContext
-                        val existingUrls = cur.alternateServers.map { it.streamUrl.lowercase() }.toHashSet()
+                        val hasDebrid = debridManager.hasActiveDebridConfig()
                         val merged =
-                            (cur.alternateServers.ifEmpty {
-                                listOf(
-                                    com.example.domain.WatchServerOption(
-                                        id = "primary_${cur.itemKey}",
-                                        label = cur.activeServerLabel.ifBlank { "Servidor Principal" },
-                                        streamUrl = cur.streamUrl,
-                                        qualityBadge = cur.qualityBadge,
-                                        languageLabel = cur.languageBadge,
-                                        userAgent = cur.userAgent,
-                                        referrer = cur.referrer,
-                                    )
-                                )
-                            } + extraOptions.filter { it.streamUrl.lowercase() !in existingUrls })
-                                .distinctBy { it.streamUrl.lowercase() }
+                            com.example.domain.ServerRankingEngine.rankServersBestFirst(
+                                servers =
+                                    cur.alternateServers.ifEmpty {
+                                        listOf(
+                                            com.example.domain.WatchServerOption(
+                                                id = "primary_${cur.itemKey}",
+                                                label = cur.activeServerLabel.ifBlank { "Servidor Principal" },
+                                                streamUrl = cur.streamUrl,
+                                                qualityBadge = cur.qualityBadge,
+                                                languageLabel = cur.languageBadge,
+                                                userAgent = cur.userAgent,
+                                                referrer = cur.referrer,
+                                            )
+                                        )
+                                    } + extraOptions,
+                                hasActiveDebrid = hasDebrid,
+                            )
                         _activeWatchItem.value =
                             cur.copy(
                                 serverCount = merged.size,
@@ -1521,6 +1829,33 @@ class MinhaTvViewModel(
     }
 
     fun playChannel(channel: ChannelEntity, expandOnPhone: Boolean = true) {
+        val targetUrl = channel.bestUrl.ifBlank { channel.url }.trim()
+        if (com.example.domain.StremioOnlineResolver.isStremioVirtualUrl(targetUrl) ||
+            targetUrl.startsWith("magnet:", ignoreCase = true) ||
+            targetUrl.substringBefore('?').endsWith(".torrent", ignoreCase = true)
+        ) {
+            val isSeries =
+                channel.groupTitle.contains("série", ignoreCase = true) ||
+                    channel.groupTitle.contains("serie", ignoreCase = true) ||
+                    Regex("""\bS\d{1,2}E\d{1,2}\b""", RegexOption.IGNORE_CASE).containsMatchIn(channel.name)
+            playWatchItem(
+                com.example.domain.WatchMediaItem(
+                    itemKey = "ch:${channel.id}:${targetUrl.hashCode()}",
+                    category =
+                        if (isSeries) com.example.domain.WatchMediaCategory.SERIES
+                        else com.example.domain.WatchMediaCategory.MOVIE,
+                    title = channel.name,
+                    groupTitle = channel.groupTitle.ifBlank { if (isSeries) "Séries" else "Filmes" },
+                    posterUrl = channel.logoUrl,
+                    streamUrl = targetUrl,
+                    userAgent = channel.userAgent,
+                    referrer = channel.referrer,
+                    channelId = channel.id,
+                    isLive = false,
+                ),
+            )
+            return
+        }
         _activeCuratedChannel.value = null
         _failoverState.value = null
         _activeChannelId.value = channel.id
@@ -1529,7 +1864,7 @@ class MinhaTvViewModel(
         }
         localServer.setNowPlayingForTv(
             title = channel.name,
-            streamUrl = channel.bestUrl.ifBlank { channel.url },
+            streamUrl = targetUrl,
             groupTitle = channel.groupTitle,
         )
         playerEngine.playChannel(channel)
@@ -2048,6 +2383,19 @@ class MinhaTvViewModel(
         }
     }
 
+    fun autoCategorizePlaylist(playlistId: Long) {
+        viewModelScope.launch {
+            val (moved, folders) = repository.autoCategorizePlaylistEntries(playlistId)
+            emitToast(
+                if (moved > 0) {
+                    "Pastas organizadas: $moved item(ns) agrupado(s) em $folders pasta(s) limpa(s)."
+                } else {
+                    "Todos os canais já estão nas pastas mais adequadas ($folders pasta(s))."
+                },
+            )
+        }
+    }
+
     fun createPlaylistAndAddChannel(
         name: String,
         channel: ChannelEntity,
@@ -2345,9 +2693,11 @@ class MinhaTvViewModel(
                     val registeredAddons = registerDetectedStremioAddons(summary.detectedStremioAddonUrls)
                     val addonNote = if (registeredAddons > 0) " • $registeredAddons addon(s) Stremio ativado(s)" else ""
                     emitToast("${summary.importedCount} itens VOD adicionados (${summary.detectedFormat})$addonNote.")
+                    launchBackgroundVodCoverEnrichment()
                 }
                 .onFailure { err ->
-                    emitToast(err.message ?: "Não foi possível ler o link VOD.")
+                    val safeMsg = com.example.domain.TrackerCatalogResolver.redactSensitiveUrl(err.message ?: "Não foi possível ler o link VOD.")
+                    emitToast(safeMsg)
                 }
             _isImportingVod.value = false
         }
@@ -2357,6 +2707,7 @@ class MinhaTvViewModel(
         rawText: String,
         sourceName: String = "",
         skipDangerous: Boolean = true,
+        customCookie: String = "",
     ) {
         if (rawText.isBlank()) {
             emitToast("Cole um ou mais links de filmes/séries VOD primeiro.")
@@ -2368,6 +2719,7 @@ class MinhaTvViewModel(
                 rawText = rawText,
                 sourceName = sourceName,
                 skipDangerousLinks = skipDangerous,
+                customCookie = customCookie,
             )
                 .onSuccess { summary ->
                     _lastVodImportSummary.value = summary
@@ -2387,9 +2739,13 @@ class MinhaTvViewModel(
                             "Links processados (${summary.detectedFormat})."
                         }
                     )
+                    if (summary.importedCount > 0) {
+                        launchBackgroundVodCoverEnrichment()
+                    }
                 }
                 .onFailure { err ->
-                    emitToast(err.message ?: "Não foi possível importar os links VOD.")
+                    val safeMsg = com.example.domain.TrackerCatalogResolver.redactSensitiveUrl(err.message ?: "Não foi possível importar os links VOD.")
+                    emitToast(safeMsg)
                 }
             _isImportingVod.value = false
         }
@@ -2414,11 +2770,54 @@ class MinhaTvViewModel(
                         if (registeredAddons > 0) " + $registeredAddons addon(s) Stremio"
                         else ""
                     emitToast("${summary.importedCount} filme(s)/série(s) VOD importado(s) do arquivo!$addonNote")
+                    if (summary.importedCount > 0) {
+                        launchBackgroundVodCoverEnrichment()
+                    }
                 }
                 .onFailure { err ->
                     emitToast(err.message ?: "Não foi possível ler o arquivo de links VOD.")
                 }
             _isImportingVod.value = false
+        }
+    }
+
+    private fun launchBackgroundVodCoverEnrichment(limit: Int = 24) {
+        if (Build.FINGERPRINT == "robolectric") return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val enriched = repository.enrichMissingVodCovers(limit = limit)
+                if (enriched > 0) {
+                    emitToast("Capas e sinopses atualizadas para $enriched título(s) VOD!")
+                }
+            }
+        }
+    }
+
+    fun addAllImportedVodsToActivePlaylist() {
+        viewModelScope.launch {
+            val allVods = allVodItems.value
+            if (allVods.isEmpty()) {
+                emitToast("Nenhum filme ou série VOD importado ainda.")
+                return@launch
+            }
+            val existingLists = customPlaylists.value
+            val selectedWatchKey = _selectedWatchPlaylistKey.value
+            val activeWatchPlId =
+                selectedWatchKey?.removePrefix("custom:")?.toLongOrNull()
+            val targetId =
+                activeWatchPlId?.takeIf { id -> existingLists.any { it.id == id } }
+                    ?: _targetCurationPlaylistId.value?.takeIf { id -> existingLists.any { it.id == id } }
+                    ?: existingLists.firstOrNull()?.id
+                    ?: repository.createCustomPlaylist("Catálogo Filmes & Séries", emptyList())
+            val added = repository.addAllVodItemsToPlaylist(targetId)
+            _selectedCustomPlaylistId.value = targetId
+            _targetCurationPlaylistId.value = targetId
+            _selectedWatchPlaylistKey.value = com.example.domain.NetflixCatalogEngine.customPlaylistKey(targetId)
+            emitToast(
+                if (added > 0) "$added filme(s)/série(s) enviados para sua playlist com capas e categorias!"
+                else "Todos os títulos VOD já estão na sua playlist ativa.",
+            )
+            launchBackgroundVodCoverEnrichment(limit = 30)
         }
     }
 
@@ -2509,8 +2908,14 @@ class MinhaTvViewModel(
         viewModelScope.launch {
             _refreshingVodSourceId.value = sourceId
             repository.refreshVodSource(sourceId)
-                .onSuccess { count -> emitToast("Catálogo VOD atualizado: $count itens.") }
-                .onFailure { err -> emitToast(err.message ?: "Falha ao atualizar catálogo VOD.") }
+                .onSuccess { count ->
+                    emitToast("Catálogo VOD atualizado: $count itens.")
+                    launchBackgroundVodCoverEnrichment()
+                }
+                .onFailure { err ->
+                    val safeMsg = com.example.domain.TrackerCatalogResolver.redactSensitiveUrl(err.message ?: "Falha ao atualizar catálogo VOD.")
+                    emitToast(safeMsg)
+                }
             _refreshingVodSourceId.value = null
         }
     }
@@ -2519,6 +2924,14 @@ class MinhaTvViewModel(
         viewModelScope.launch {
             repository.deleteVodSource(sourceId)
             emitToast("Fonte VOD removida.")
+        }
+    }
+
+    fun deleteVodItem(vodId: Long) {
+        viewModelScope.launch {
+            repository.deleteVodItem(vodId)
+            _selectedVodIds.update { it - vodId }
+            emitToast("Item VOD removido.")
         }
     }
 
@@ -2539,7 +2952,8 @@ class MinhaTvViewModel(
 
     fun playVodItem(vod: VodItemEntity, expandOnPhone: Boolean = true) {
         if (com.example.domain.StremioOnlineResolver.isStremioVirtualUrl(vod.url) ||
-            vod.url.startsWith("magnet:", ignoreCase = true)
+            vod.url.startsWith("magnet:", ignoreCase = true) ||
+            vod.url.substringBefore('?').endsWith(".torrent", ignoreCase = true)
         ) {
             val watchItem =
                 com.example.domain.WatchMediaItem(

@@ -745,7 +745,17 @@ object NetflixCatalogEngine {
                             tvgId = entry.tvgId,
                             url = effectiveUrl,
                         )
-                    val subdivision = normalizeSubdivision(entry.customGroup, classification.category, preserveCustomName = true)
+                    val subdivision =
+                        if (ContentCategorizer.isMessyOrGenericGroup(entry.customGroup)) {
+                            ContentCategorizer.categorize(
+                                name = entry.customName,
+                                rawGroup = entry.customGroup,
+                                url = effectiveUrl,
+                                tvgId = entry.tvgId,
+                            )
+                        } else {
+                            normalizeSubdivision(entry.customGroup, classification.category, preserveCustomName = true)
+                        }
                     val isVerified = entry.status == ChannelStatus.ONLINE || entry.curationStatus == CurationStatus.ADDED
                     rawItems +=
                         WatchMediaItem(
@@ -756,7 +766,7 @@ object NetflixCatalogEngine {
                             season = classification.season,
                             episode = classification.episode,
                             year = classification.year,
-                            groupTitle = entry.customGroup.ifBlank { "Geral" },
+                            groupTitle = subdivision,
                             subdivision = subdivision,
                             posterUrl = entry.customLogoUrl,
                             streamUrl = effectiveUrl,
@@ -1091,14 +1101,20 @@ object NetflixCatalogEngine {
         // Strict Live TV vs On-Demand VOD separation:
         // Live IPTV streams (.m3u8 / .ts without /movie/ or /series/ or /vod/ or S01E01) MUST stay LIVE TV!
         val isVodPath =
-            lowerUrl.contains("/movie/") ||
+            lowerUrl.startsWith("magnet:") ||
+                lowerUrl.startsWith("stremio://") ||
+                ext == "torrent" ||
+                lowerUrl.contains("/movie/") ||
                 lowerUrl.contains("/series/") ||
                 lowerUrl.contains("/vod/") ||
                 ext in VOD_FILE_EXTENSIONS
 
         val isSeries =
             se != null ||
-                lowerUrl.contains("/series/")
+                lowerUrl.startsWith("stremio://series/") ||
+                lowerUrl.contains("/series/") ||
+                ((lowerUrl.startsWith("magnet:") || ext == "torrent") &&
+                    (group.contains("série", ignoreCase = true) || group.contains("serie", ignoreCase = true)))
 
         val isMovie =
             !isSeries && isVodPath

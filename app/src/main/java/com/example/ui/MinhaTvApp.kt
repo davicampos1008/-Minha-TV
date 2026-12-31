@@ -108,6 +108,7 @@ fun MinhaTvApp(
     val netflixCatalog by viewModel.netflixCatalog.collectAsStateWithLifecycle()
     val activeWatchItem by viewModel.activeWatchItem.collectAsStateWithLifecycle()
     val isCinemaPlayerOpen by viewModel.isCinemaPlayerOpen.collectAsStateWithLifecycle()
+    val watchDetailState by viewModel.watchDetailState.collectAsStateWithLifecycle()
 
     val selectedTab by viewModel.selectedTab.collectAsStateWithLifecycle()
     val sources by viewModel.sources.collectAsStateWithLifecycle()
@@ -447,7 +448,10 @@ fun MinhaTvApp(
             containerColor = if (appMode == AppMode.WATCH) CinemaBlack else ObsidianBg,
             contentWindowInsets = WindowInsets.safeDrawing,
             snackbarHost = {
-                SnackbarHost(snackbarHostState) { data ->
+                SnackbarHost(
+                    hostState = snackbarHostState,
+                    modifier = Modifier.padding(bottom = if (appMode == AppMode.WATCH) 84.dp else 0.dp),
+                ) { data ->
                     Snackbar(
                         modifier = Modifier.padding(12.dp),
                         action = {
@@ -558,16 +562,20 @@ fun MinhaTvApp(
                         catalog = netflixCatalog,
                         selectedSection = watchSection,
                         searchQuery = watchSearchQuery,
+                        watchDetailState = watchDetailState,
+                        totalImportedVodCount = allVodItems.size,
                         onOpenAdmDrawer = { coroutineScope.launch { drawerState.open() } },
                         onOpenProfilePicker = viewModel::openProfilePicker,
                         onSelectSection = viewModel::selectWatchSection,
                         onSelectSinglePlaylist = viewModel::selectSingleWatchPlaylist,
                         onSearchQueryChange = viewModel::updateWatchSearchQuery,
-                        onPlayItem = viewModel::playWatchItem,
+                        onOpenItemDetail = viewModel::openWatchItemDetail,
+                        onPlayItem = { item -> viewModel.playWatchItem(item) },
                         onToggleMyList = viewModel::toggleMyListForWatchItem,
                         onRemoveContinueWatching = viewModel::removeFromContinueWatching,
                         onGoToAdmImport = { requestAdminTab(AppTab.IMPORT) },
                         onGoToAdmPlaylists = { requestAdminTab(AppTab.PLAYLISTS) },
+                        onImportAllVodsToPlaylist = viewModel::addAllImportedVodsToActivePlaylist,
                         isTvMirroringActive = tvMirroringState.isMirroringActive,
                         nearbyTvCount = tvMirroringState.devices.size,
                         onOpenTvMirroring = { showTvMirrorDialog = true },
@@ -575,7 +583,9 @@ fun MinhaTvApp(
                         onQuickTestFunctional = viewModel::quickTestFunctionalForWatch,
                         isImportingVod = isImportingVod,
                         isLoadingMoreVod = isLoadingMoreVod,
-                        onImportMultipleVodLinks = viewModel::importMultipleVodLinksFromText,
+                        onImportMultipleVodLinks = { raw, name, skip ->
+                            viewModel.importMultipleVodLinksFromText(raw, name, skip)
+                        },
                         onImportVodLinksFile = viewModel::importMultipleVodLinksFromUri,
                         onLoadMoreVodCatalog = viewModel::loadMoreLegalVodCatalog,
                         onOpenAdmVod = { requestAdminTab(AppTab.VOD) },
@@ -917,6 +927,9 @@ private fun AdminTabContent(
                 lastImportSummary = lastVodImportSummary,
                 customPlaylists = customPlaylists,
                 playlistCounts = playlistCounts,
+                targetPlaylistId = targetCurationPlaylistId,
+                onSelectTargetPlaylist = viewModel::selectTargetCurationPlaylist,
+                onCreatePlaylist = viewModel::createPlaylist,
                 onImportVodUrl = viewModel::importVodFromUrl,
                 onImportVodText = viewModel::importVodFromText,
                 onImportMultipleVodLinks = viewModel::importMultipleVodLinksFromText,
@@ -925,6 +938,7 @@ private fun AdminTabContent(
                 onLoadMoreVodCatalog = viewModel::loadMoreLegalVodCatalog,
                 onRefreshVodSource = viewModel::refreshVodSource,
                 onDeleteVodSource = viewModel::deleteVodSource,
+                onDeleteVodItem = viewModel::deleteVodItem,
                 onSearchChange = viewModel::updateVodSearchQuery,
                 onSelectMediaType = viewModel::selectVodMediaType,
                 onToggleOnlyDirect = viewModel::toggleVodOnlyDirect,
@@ -938,6 +952,7 @@ private fun AdminTabContent(
                 onCreatePlaylistAndAddSingleVod = viewModel::createPlaylistAndAddSingleVod,
                 onAddSelectedToPlaylist = viewModel::addSelectedVodsToPlaylist,
                 onCreatePlaylistWithSelected = viewModel::createPlaylistAndAddSelectedVods,
+                onAddAllVodsToPlaylist = viewModel::addAllImportedVodsToActivePlaylist,
                 onExportSelectedM3u = viewModel::exportSelectedVodsM3uToUri,
                 onToast = viewModel::emitToast,
             )
@@ -979,6 +994,7 @@ private fun AdminTabContent(
                 onRemoveDivision = viewModel::removeDivisionFromPlaylist,
                 onMoveEntryToDivision = viewModel::moveEntryToDivision,
                 onGroupByDivision = viewModel::groupPlaylistByDivision,
+                onAutoCategorizePlaylist = viewModel::autoCategorizePlaylist,
                 onPlayEntry = { entry ->
                     val ch = filteredChannels.firstOrNull { it.id == entry.channelId }
                     if (ch != null) {

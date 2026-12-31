@@ -76,15 +76,19 @@ import com.example.data.local.CustomPlaylistEntity
 import com.example.data.local.VodItemEntity
 import com.example.data.local.VodSourceEntity
 import com.example.data.repository.TvRepository
+import com.example.domain.TrackerAuthCredentials
 import com.example.domain.VodLinkKind
 import com.example.domain.VodMediaType
 import com.example.ui.components.PlaylistPickerDialog
+import com.example.ui.components.QuickCreatePlaylistDialog
 import com.example.ui.components.SecurityBadge
 import com.example.ui.components.tvFocusRing
 import com.example.ui.icons.AppIcons
 import com.example.ui.state.VodFilterState
 import com.example.ui.theme.CardElevated
+import com.example.ui.theme.CinemaBorder
 import com.example.ui.theme.ElectricCyan
+import com.example.ui.theme.NetflixRed
 import com.example.ui.theme.SlateSurface
 import com.example.ui.theme.SlateSurfaceVariant
 import com.example.ui.theme.StatusOffline
@@ -92,6 +96,8 @@ import com.example.ui.theme.StatusOnline
 import com.example.ui.theme.StatusUnverifiable
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.ui.graphics.Color
 
 private enum class VodInputTab(val label: String) {
     LINK("Links VOD (1 ou vários)"),
@@ -111,16 +117,20 @@ fun VodScreen(
     lastImportSummary: TvRepository.VodImportSummary?,
     customPlaylists: List<CustomPlaylistEntity>,
     playlistCounts: Map<Long, Int>,
+    targetPlaylistId: Long? = null,
+    onSelectTargetPlaylist: (Long) -> Unit = {},
+    onCreatePlaylist: (name: String, divisions: List<String>) -> Unit = { _, _ -> },
     onImportVodUrl: (url: String, name: String, cookie: String, autoUpdate: Boolean, skipDangerous: Boolean) -> Unit,
     onImportVodText: (raw: String, name: String, baseUrl: String, skipDangerous: Boolean) -> Unit,
-    onImportMultipleVodLinks: (rawText: String, name: String, skipDangerous: Boolean) -> Unit = { raw, name, skip ->
-        onImportVodUrl(raw, name, "", false, skip)
+    onImportMultipleVodLinks: (rawText: String, name: String, skipDangerous: Boolean, encodedAuth: String) -> Unit = { raw, name, skip, auth ->
+        onImportVodUrl(raw, name, auth, false, skip)
     },
     onImportVodLinksFile: (uri: Uri, name: String, skipDangerous: Boolean) -> Unit = { _, _, _ -> },
     isLoadingMoreVod: Boolean = false,
     onLoadMoreVodCatalog: () -> Unit = {},
     onRefreshVodSource: (Long) -> Unit,
     onDeleteVodSource: (Long) -> Unit,
+    onDeleteVodItem: (Long) -> Unit = {},
     onSearchChange: (String) -> Unit,
     onSelectMediaType: (VodMediaType?) -> Unit,
     onToggleOnlyDirect: () -> Unit,
@@ -134,6 +144,7 @@ fun VodScreen(
     onCreatePlaylistAndAddSingleVod: (String, VodItemEntity, String?) -> Unit,
     onAddSelectedToPlaylist: (Long, String?) -> Unit,
     onCreatePlaylistWithSelected: (String, String?) -> Unit,
+    onAddAllVodsToPlaylist: () -> Unit = {},
     onExportSelectedM3u: (Uri) -> Unit,
     onToast: (String) -> Unit,
     modifier: Modifier = Modifier,
@@ -143,6 +154,8 @@ fun VodScreen(
     var inputTab by remember { mutableStateOf(VodInputTab.LINK) }
     var vodUrl by remember { mutableStateOf("") }
     var vodName by remember { mutableStateOf("") }
+    var vodApiKeyOrPasskey by remember { mutableStateOf("") }
+    var vodUsername by remember { mutableStateOf("") }
     var vodCookie by remember { mutableStateOf("") }
     var showAdvancedAuth by remember { mutableStateOf(false) }
     var autoUpdate by remember { mutableStateOf(true) }
@@ -150,10 +163,29 @@ fun VodScreen(
     var pastedContent by remember { mutableStateOf("") }
     var pastedBaseUrl by remember { mutableStateOf("") }
 
+    var showCreatePlaylistDialog by remember { mutableStateOf(false) }
     var showCategoryDialog by remember { mutableStateOf(false) }
     var detailVod by remember { mutableStateOf<VodItemEntity?>(null) }
     var pickerForSingleVod by remember { mutableStateOf<VodItemEntity?>(null) }
     var pickerForBulk by remember { mutableStateOf(false) }
+
+    val activeTargetPlaylist =
+        remember(customPlaylists, targetPlaylistId) {
+            customPlaylists.firstOrNull { it.id == targetPlaylistId } ?: customPlaylists.firstOrNull()
+        }
+
+    if (showCreatePlaylistDialog) {
+        QuickCreatePlaylistDialog(
+            title = "Nova Playlist VOD",
+            subtitle = "Crie uma playlist para organizar seus filmes e séries aprovados.",
+            confirmLabel = "Criar Playlist",
+            onConfirm = { name, divisions ->
+                onCreatePlaylist(name, divisions)
+                showCreatePlaylistDialog = false
+            },
+            onDismiss = { showCreatePlaylistDialog = false },
+        )
+    }
 
     val exportM3uLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/x-mpegurl")) { uri ->
@@ -275,7 +307,7 @@ fun VodScreen(
                         color = TextPrimary,
                     )
                     Text(
-                        text = "Filmes e séries de feeds RSS, JSON, HTML ou playlists M3U.",
+                        text = "Trackers públicos e privados, feeds RSS/Torznab, Stremio, JSON e playlists M3U.",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary,
                     )
@@ -291,6 +323,84 @@ fun VodScreen(
                     )
                     Spacer(Modifier.width(4.dp))
                     Text(if (showImporter) "Fechar" else "Novo link VOD")
+                }
+            }
+        }
+
+        // Quick Playlist Creator & Target Bar (same seamless approval flow as IPTV)
+        item(key = "vod_quick_playlists_card") {
+            Surface(
+                color = SlateSurface,
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.dp, CinemaBorder),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Minhas Playlists (${customPlaylists.size})",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = TextPrimary,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Text(
+                                text =
+                                    if (activeTargetPlaylist != null) {
+                                        "Ao aprovar vai para: ${activeTargetPlaylist.name}"
+                                    } else {
+                                        "Crie uma playlist para salvar filmes e séries aprovados"
+                                    },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (activeTargetPlaylist != null) ElectricCyan else TextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Button(
+                            onClick = { showCreatePlaylistDialog = true },
+                            colors = androidx.compose.material3.ButtonDefaults.buttonColors(
+                                containerColor = NetflixRed,
+                                contentColor = Color.White,
+                            ),
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            modifier = Modifier.height(48.dp).tvFocusRing().testTag("vod_quick_create_playlist_button"),
+                        ) {
+                            Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Nova Playlist", fontWeight = FontWeight.Bold, maxLines = 1)
+                        }
+                    }
+                    if (customPlaylists.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            customPlaylists.forEach { pl ->
+                                val selected = pl.id == activeTargetPlaylist?.id
+                                val count = playlistCounts[pl.id] ?: 0
+                                FilterChip(
+                                    selected = selected,
+                                    onClick = { onSelectTargetPlaylist(pl.id) },
+                                    leadingIcon =
+                                        if (selected) {
+                                            { Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                                        } else null,
+                                    label = { Text("${pl.name} ($count)") },
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -332,8 +442,10 @@ fun VodScreen(
                             OutlinedTextField(
                                 value = vodUrl,
                                 onValueChange = { vodUrl = it },
-                                label = { Text("Cole 1 ou vários links VOD (M3U, JSON, RSS, Stremio ou .mp4/.mkv)") },
-                                placeholder = { Text("https://exemplo.com/filmes.m3u\nhttps://exemplo.com/filme.mp4\nhttps://addon.exemplo/manifest.json") },
+                                label = { Text("Cole links de Trackers (públicos/privados), RSS, Torznab, M3U, Stremio ou .mp4") },
+                                placeholder = {
+                                    Text("https://yts.mx\nhttps://torrentgalaxy.to\nhttps://1337x.to\nhttps://rss.torrentleech.org/SUA_PASSKEY\nhttps://exemplo.com/filmes.m3u")
+                                },
                                 minLines = 3,
                                 maxLines = 7,
                                 modifier = Modifier.fillMaxWidth().testTag("vod_url_input"),
@@ -349,24 +461,42 @@ fun VodScreen(
 
                             TextButton(
                                 onClick = { showAdvancedAuth = !showAdvancedAuth },
-                                modifier = Modifier.align(Alignment.Start),
+                                modifier = Modifier.align(Alignment.Start).testTag("vod_private_auth_toggle"),
                             ) {
                                 Text(
-                                    if (showAdvancedAuth) "Ocultar Cookie/Sessão opcional"
-                                    else "+ Adicionar Cookie de sessão (para feeds privados)",
+                                    if (showAdvancedAuth) "Ocultar credenciais para trackers privados"
+                                    else "+ Credenciais para trackers privados (Passkey / API Key / Cookie)",
                                     color = ElectricCyan,
                                 )
                             }
 
                             AnimatedVisibility(visible = showAdvancedAuth) {
-                                OutlinedTextField(
-                                    value = vodCookie,
-                                    onValueChange = { vodCookie = it },
-                                    label = { Text("Cabeçalho Cookie (opcional)") },
-                                    placeholder = { Text("uid=...; pass=... (somente uso pessoal local)") },
-                                    singleLine = true,
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedTextField(
+                                        value = vodApiKeyOrPasskey,
+                                        onValueChange = { vodApiKeyOrPasskey = it },
+                                        label = { Text("Passkey / API Key (TorrentLeech, FileList, Beyond-HD, Torznab)") },
+                                        placeholder = { Text("Cole sua passkey ou API key pessoal") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth().testTag("vod_passkey_input"),
+                                    )
+                                    OutlinedTextField(
+                                        value = vodUsername,
+                                        onValueChange = { vodUsername = it },
+                                        label = { Text("Usuário do tracker (opcional — ex.: FileList)") },
+                                        placeholder = { Text("Seu usuário no tracker privado") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth().testTag("vod_username_input"),
+                                    )
+                                    OutlinedTextField(
+                                        value = vodCookie,
+                                        onValueChange = { vodCookie = it },
+                                        label = { Text("Cabeçalho Cookie de sessão (opcional)") },
+                                        placeholder = { Text("uid=...; pass=... (uso pessoal local)") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth().testTag("vod_cookie_input"),
+                                    )
+                                }
                             }
 
                             Row(
@@ -424,10 +554,16 @@ fun VodScreen(
                     onClick = {
                         if (inputTab == VodInputTab.LINK) {
                             val trimmed = vodUrl.trim()
+                            val encodedAuth =
+                                TrackerAuthCredentials(
+                                    cookie = vodCookie,
+                                    apiKeyOrPasskey = vodApiKeyOrPasskey,
+                                    username = vodUsername,
+                                ).encodeForStorage()
                             if (trimmed.contains('\n') || trimmed.split("http").size > 2) {
-                                onImportMultipleVodLinks(trimmed, vodName, skipDangerous)
+                                onImportMultipleVodLinks(trimmed, vodName, skipDangerous, encodedAuth)
                             } else {
-                                onImportVodUrl(trimmed, vodName, vodCookie, autoUpdate, skipDangerous)
+                                onImportVodUrl(trimmed, vodName, encodedAuth, autoUpdate, skipDangerous)
                             }
                         } else {
                             onImportVodText(pastedContent, vodName, pastedBaseUrl, skipDangerous)
@@ -445,6 +581,25 @@ fun VodScreen(
                         Spacer(Modifier.width(8.dp))
                         Text("Importar filmes e séries VOD")
                     }
+                }
+            }
+        }
+
+        if (totalVodCount > 0) {
+            item(key = "vod_send_all_to_playlist_item") {
+                FilledTonalButton(
+                    onClick = onAddAllVodsToPlaylist,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth().height(48.dp).testTag("vod_send_all_to_playlist_button"),
+                ) {
+                    Icon(AppIcons.PlaylistAdd, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "Enviar todo o catálogo ($totalVodCount) para ${activeTargetPlaylist?.name ?: "Playlist"}",
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
         }
@@ -651,10 +806,19 @@ fun VodScreen(
                 VodItemCard(
                     item = item,
                     isSelected = item.id in selectedIds,
+                    activeTargetPlaylistName = activeTargetPlaylist?.name,
                     onToggleSelect = { onToggleSelectVod(item.id) },
                     onOpenDetail = { detailVod = item },
                     onPlay = { onPlayVod(item) },
-                    onAddPlaylist = { pickerForSingleVod = item },
+                    onQuickAddPlaylist = {
+                        if (activeTargetPlaylist != null) {
+                            onAddVodToPlaylist(activeTargetPlaylist.id, item, null)
+                        } else {
+                            pickerForSingleVod = item
+                        }
+                    },
+                    onChoosePlaylist = { pickerForSingleVod = item },
+                    onDelete = { onDeleteVodItem(item.id) },
                     onCopyLink = {
                         copyText(context, "URL VOD", item.url)
                         onToast("Link VOD copiado!")
@@ -666,18 +830,30 @@ fun VodScreen(
     }
 }
 
+private fun isVodPlayableOnline(item: VodItemEntity): Boolean {
+    val lower = item.url.trim().lowercase()
+    return item.linkKind == VodLinkKind.DIRECT_STREAM ||
+        lower.startsWith("magnet:") ||
+        lower.startsWith("stremio://") ||
+        lower.endsWith(".torrent")
+}
+
 @Composable
 private fun VodItemCard(
     item: VodItemEntity,
     isSelected: Boolean,
+    activeTargetPlaylistName: String?,
     onToggleSelect: () -> Unit,
     onOpenDetail: () -> Unit,
     onPlay: () -> Unit,
-    onAddPlaylist: () -> Unit,
+    onQuickAddPlaylist: () -> Unit,
+    onChoosePlaylist: () -> Unit,
+    onDelete: () -> Unit,
     onCopyLink: () -> Unit,
     onOpenExternal: () -> Unit,
 ) {
-    val isDirect = item.linkKind == VodLinkKind.DIRECT_STREAM
+    val isPlayable = isVodPlayableOnline(item)
+    val isMagnetOrTorrent = item.url.startsWith("magnet:", true) || item.url.lowercase().endsWith(".torrent")
     Surface(
         color = if (isSelected) ElectricCyan.copy(alpha = 0.12f) else SlateSurface,
         shape = RoundedCornerShape(14.dp),
@@ -688,106 +864,146 @@ private fun VodItemCard(
                 .clip(RoundedCornerShape(14.dp))
                 .clickable(onClick = onOpenDetail),
     ) {
-        Row(
+        Column(
             modifier = Modifier.padding(10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Checkbox(
-                checked = isSelected,
-                onCheckedChange = { onToggleSelect() },
-            )
-
-            Box(
-                modifier =
-                    Modifier
-                        .size(width = 52.dp, height = 74.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(CardElevated),
-                contentAlignment = Alignment.Center,
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Icon(
-                    imageVector = if (item.mediaType == VodMediaType.SERIES) AppIcons.Tv else AppIcons.Movie,
-                    contentDescription = null,
-                    tint = ElectricCyan.copy(alpha = 0.65f),
-                    modifier = Modifier.size(26.dp),
-                )
-                if (item.posterUrl.isNotBlank()) {
-                    AsyncImage(
-                        model = item.posterUrl,
-                        contentDescription = item.title,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                }
-            }
-
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Text(
-                    text = item.title,
-                    style = MaterialTheme.typography.titleSmall,
-                    color = TextPrimary,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
+                Checkbox(
+                    checked = isSelected,
+                    onCheckedChange = { onToggleSelect() },
                 )
 
-                val metaParts = buildList {
-                    add(item.mediaType.label)
-                    if (item.seasonEpisode.isNotBlank()) add(item.seasonEpisode)
-                    if (item.year.isNotBlank()) add(item.year)
-                    if (item.quality.isNotBlank()) add(item.quality)
-                    if (item.fileSize.isNotBlank()) add(item.fileSize)
-                }
-                Text(
-                    text = metaParts.joinToString(" • "),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = ElectricCyan,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                Box(
+                    modifier =
+                        Modifier
+                            .size(width = 52.dp, height = 74.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(CardElevated),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Surface(
-                        color = (if (isDirect) StatusOnline else StatusUnverifiable).copy(alpha = 0.16f),
-                        shape = RoundedCornerShape(999.dp),
-                    ) {
-                        Text(
-                            text = if (isDirect) "Stream direto" else "Link externo",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (isDirect) StatusOnline else StatusUnverifiable,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                    Icon(
+                        imageVector = if (item.mediaType == VodMediaType.SERIES) AppIcons.Tv else AppIcons.Movie,
+                        contentDescription = null,
+                        tint = ElectricCyan.copy(alpha = 0.65f),
+                        modifier = Modifier.size(26.dp),
+                    )
+                    if (item.posterUrl.isNotBlank()) {
+                        AsyncImage(
+                            model = item.posterUrl,
+                            contentDescription = item.title,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize(),
                         )
                     }
-                    SecurityBadge(level = item.securityLevel)
+                }
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = item.title,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = TextPrimary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+
+                    val metaParts = buildList {
+                        add(item.mediaType.label)
+                        if (item.seasonEpisode.isNotBlank()) add(item.seasonEpisode)
+                        if (item.year.isNotBlank()) add(item.year)
+                        if (item.quality.isNotBlank()) add(item.quality)
+                        if (item.fileSize.isNotBlank()) add(item.fileSize)
+                    }
+                    Text(
+                        text = metaParts.joinToString(" • "),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = ElectricCyan,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Surface(
+                            color = (if (isPlayable) StatusOnline else StatusUnverifiable).copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(999.dp),
+                        ) {
+                            Text(
+                                text =
+                                    when {
+                                        isMagnetOrTorrent -> "Tracker • Online/Debrid"
+                                        isPlayable -> "Stream direto"
+                                        else -> "Link externo"
+                                    },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isPlayable) StatusOnline else StatusUnverifiable,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                            )
+                        }
+                        SecurityBadge(level = item.securityLevel)
+                    }
                 }
             }
 
-            Column(
-                horizontalAlignment = Alignment.End,
-                verticalArrangement = Arrangement.spacedBy(2.dp),
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (isDirect) {
-                    IconButton(onClick = onPlay) {
-                        Icon(Icons.Filled.PlayArrow, contentDescription = "Assistir VOD", tint = StatusOnline)
+                if (isPlayable) {
+                    FilledTonalButton(
+                        onClick = onPlay,
+                        modifier = Modifier.height(48.dp).testTag("vod_play_${item.id}"),
+                    ) {
+                        Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Assistir")
                     }
                 } else {
-                    IconButton(onClick = onOpenExternal) {
-                        Icon(AppIcons.Link, contentDescription = "Abrir link externo", tint = ElectricCyan)
+                    FilledTonalButton(
+                        onClick = onOpenExternal,
+                        modifier = Modifier.height(48.dp),
+                    ) {
+                        Icon(AppIcons.Link, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Abrir")
                     }
                 }
-                Row {
-                    IconButton(onClick = onAddPlaylist) {
-                        Icon(AppIcons.PlaylistAdd, contentDescription = "Adicionar à playlist", tint = ElectricCyan)
-                    }
-                    IconButton(onClick = onCopyLink) {
-                        Icon(AppIcons.ContentCopy, contentDescription = "Copiar link", tint = TextSecondary)
-                    }
+                Button(
+                    onClick = onQuickAddPlaylist,
+                    colors = androidx.compose.material3.ButtonDefaults.buttonColors(
+                        containerColor = NetflixRed,
+                        contentColor = Color.White,
+                    ),
+                    modifier = Modifier.height(48.dp).testTag("vod_add_playlist_${item.id}"),
+                ) {
+                    Icon(AppIcons.PlaylistAdd, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        if (!activeTargetPlaylistName.isNullOrBlank()) "+ $activeTargetPlaylistName" else "+ Playlist",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                IconButton(onClick = onChoosePlaylist) {
+                    Icon(Icons.Filled.ArrowDropDown, contentDescription = "Escolher outra playlist", tint = ElectricCyan)
+                }
+                IconButton(onClick = onCopyLink) {
+                    Icon(AppIcons.ContentCopy, contentDescription = "Copiar link", tint = TextSecondary)
+                }
+                IconButton(
+                    onClick = onDelete,
+                    modifier = Modifier.testTag("vod_delete_${item.id}"),
+                ) {
+                    Icon(Icons.Filled.Delete, contentDescription = "Remover VOD", tint = StatusOffline)
                 }
             }
         }
@@ -803,7 +1019,7 @@ private fun VodDetailDialog(
     onOpenExternal: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val isDirect = item.linkKind == VodLinkKind.DIRECT_STREAM
+    val isDirect = isVodPlayableOnline(item)
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
@@ -834,7 +1050,7 @@ private fun VodDetailDialog(
                 }
                 HorizontalDivider(color = SlateSurfaceVariant)
                 Text(
-                    text = if (isDirect) "Reproduzível diretamente no player integrado." else "Link externo de catálogo/página (copie ou abra no navegador/app compatível).",
+                    text = if (isDirect) "Reproduzível online no player integrado (stream direto, Stremio ou Debrid)." else "Link externo de catálogo/página (copie ou abra no navegador/app compatível).",
                     style = MaterialTheme.typography.bodySmall,
                     color = if (isDirect) StatusOnline else StatusUnverifiable,
                 )
@@ -844,7 +1060,7 @@ private fun VodDetailDialog(
                     color = TextSecondary,
                 )
                 Text(
-                    text = item.url,
+                    text = com.example.domain.TrackerCatalogResolver.redactSensitiveUrl(item.url),
                     style = MaterialTheme.typography.labelSmall,
                     color = TextSecondary,
                 )

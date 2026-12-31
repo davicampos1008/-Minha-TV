@@ -1,5 +1,9 @@
 package com.example.ui.components
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.media.AudioManager
 import android.net.Uri
 import android.view.ViewGroup
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -11,6 +15,8 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -56,6 +62,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -65,6 +72,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -138,9 +147,13 @@ fun CinemaPlayerOverlay(
     onOpenTvMirroring: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
+    val activity = remember(context) { context.findActivity() }
+    val audioManager = remember(context) { context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager }
+
     var controlsVisible by remember { mutableStateOf(true) }
     var isLocked by remember { mutableStateOf(false) }
-    var resizeModeIndex by remember { mutableIntStateOf(0) } // 0=FIT, 1=ZOOM, 2=FILL
+    var resizeModeIndex by remember { mutableIntStateOf(0) } // 0=FIT, 1=ZOOM, 2=FILL, 3=FIXED_WIDTH
     var showServerMenu by remember { mutableStateOf(false) }
     var showQualityMenu by remember { mutableStateOf(false) }
     var showSpeedMenu by remember { mutableStateOf(false) }
@@ -148,14 +161,51 @@ fun CinemaPlayerOverlay(
     var showQuickQueueDialog by remember { mutableStateOf(false) }
     var interactionNonce by remember { mutableIntStateOf(0) }
 
+    // MaxPlayer / Netflix gesture HUD states
+    var seekFeedbackLabel by remember { mutableStateOf<String?>(null) }
+    var seekFeedbackIsRight by remember { mutableStateOf(true) }
+    var gestureHudLabel by remember { mutableStateOf<String?>(null) }
+    var gestureHudPercent by remember { mutableIntStateOf(50) }
+    var brightnessFraction by remember {
+        mutableFloatStateOf(
+            activity?.window?.attributes?.screenBrightness?.takeIf { it in 0.05f..1f } ?: 0.6f,
+        )
+    }
+    var volumeFraction by remember {
+        mutableFloatStateOf(
+            run {
+                val max = audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC)?.coerceAtLeast(1) ?: 15
+                val cur = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: (max / 2)
+                (cur.toFloat() / max.toFloat()).coerceIn(0f, 1f)
+            },
+        )
+    }
+
     val resizeModes =
         remember {
             listOf(
                 AspectRatioFrameLayout.RESIZE_MODE_FIT to "Ajustar",
                 AspectRatioFrameLayout.RESIZE_MODE_ZOOM to "Zoom",
                 AspectRatioFrameLayout.RESIZE_MODE_FILL to "Esticar",
+                AspectRatioFrameLayout.RESIZE_MODE_FIXED_WIDTH to "Largura",
             )
         }
+
+    // Auto-hide seek feedback pill
+    LaunchedEffect(seekFeedbackLabel) {
+        if (seekFeedbackLabel != null) {
+            delay(800L)
+            seekFeedbackLabel = null
+        }
+    }
+
+    // Auto-hide brightness/volume gesture HUD
+    LaunchedEffect(gestureHudLabel, gestureHudPercent) {
+        if (gestureHudLabel != null) {
+            delay(1100L)
+            gestureHudLabel = null
+        }
+    }
 
     // Auto-hide HUD after 4.5s while playing
     LaunchedEffect(controlsVisible, playerUiState.isPlaying, interactionNonce, isLocked) {
@@ -254,12 +304,65 @@ fun CinemaPlayerOverlay(
             modifier
                 .fillMaxSize()
                 .background(Color.Black)
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                ) {
-                    controlsVisible = !controlsVisible
-                    interactionNonce++
+                .pointerInput(isLocked, item.isLive) {
+                    detectTapGestures(
+                        onTap = {
+                            controlsVisible = !controlsVisible
+                            interactionNonce++
+                        },
+                        onDoubleTap = { offset ->
+                            if (isLocked) return@detectTapGestures
+                            val isRightHalf = offset.x >= size.width / 2f
+                            if (item.isLive) {
+                                if (isRightHalf) onNext() else onPrevious()
+                                seekFeedbackIsRight = isRightHalf
+                                seekFeedbackLabel = if (isRightHalf) "Próximo canal »" else "« Canal anterior"
+                            } else {
+                                if (isRightHalf) {
+                                    playerEngine.seekBy(10_000L)
+                                    seekFeedbackIsRight = true
+                                    seekFeedbackLabel = "+10s »"
+                                } else {
+                                    playerEngine.seekBy(-10_000L)
+                                    seekFeedbackIsRight = false
+                                    seekFeedbackLabel = "« -10s"
+                                }
+                            }
+                            interactionNonce++
+                        },
+                    )
+                }
+                .pointerInput(isLocked) {
+                    if (isLocked) return@pointerInput
+                    var dragIsRight = false
+                    detectVerticalDragGestures(
+                        onDragStart = { startOffset ->
+                            dragIsRight = startOffset.x >= size.width / 2f
+                        },
+                        onVerticalDrag = { _, dragAmount ->
+                            val delta = -dragAmount / (size.height.coerceAtLeast(300) * 0.65f)
+                            if (dragIsRight) {
+                                volumeFraction = (volumeFraction + delta).coerceIn(0f, 1f)
+                                val am = audioManager
+                                if (am != null) {
+                                    val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                                    val target = (volumeFraction * maxVol).toInt().coerceIn(0, maxVol)
+                                    runCatching { am.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0) }
+                                }
+                                gestureHudLabel = "Volume"
+                                gestureHudPercent = (volumeFraction * 100f).toInt()
+                            } else {
+                                brightnessFraction = (brightnessFraction + delta).coerceIn(0.05f, 1f)
+                                activity?.window?.let { win ->
+                                    val lp = win.attributes
+                                    lp.screenBrightness = brightnessFraction
+                                    win.attributes = lp
+                                }
+                                gestureHudLabel = "Brilho"
+                                gestureHudPercent = (brightnessFraction * 100f).toInt()
+                            }
+                        },
+                    )
                 }
                 .testTag("cinema_player_overlay"),
     ) {
@@ -286,13 +389,77 @@ fun CinemaPlayerOverlay(
             modifier = Modifier.fillMaxSize(),
         )
 
+        // 1b. MaxPlayer / Netflix Double-Tap Seek Feedback Badge
+        seekFeedbackLabel?.let { badge ->
+            Surface(
+                color = Color.Black.copy(alpha = 0.72f),
+                shape = RoundedCornerShape(24.dp),
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.25f)),
+                modifier =
+                    Modifier
+                        .align(if (seekFeedbackIsRight) Alignment.CenterEnd else Alignment.CenterStart)
+                        .padding(horizontal = 36.dp),
+            ) {
+                Text(
+                    text = badge,
+                    color = Color.White,
+                    fontWeight = FontWeight.Black,
+                    fontSize = 15.sp,
+                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+                )
+            }
+        }
+
+        // 1c. Brightness / Volume Gesture HUD Pill
+        gestureHudLabel?.let { hudTitle ->
+            Surface(
+                color = Color.Black.copy(alpha = 0.78f),
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.55f)),
+                modifier = Modifier.align(Alignment.TopCenter).safeDrawingPadding().padding(top = 68.dp),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = if (hudTitle == "Volume") AppIcons.VolumeUp else AppIcons.HighQuality,
+                        contentDescription = null,
+                        tint = ElectricCyan,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        text = "$hudTitle: $gestureHudPercent%",
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp,
+                    )
+                }
+            }
+        }
+
         // 2. Buffering Indicator
         if (playerUiState.isBuffering && playerUiState.error == null) {
-            CircularProgressIndicator(
-                color = NetflixRed,
-                strokeWidth = 3.5.dp,
-                modifier = Modifier.align(Alignment.Center).size(52.dp),
-            )
+            Column(
+                modifier = Modifier.align(Alignment.Center),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                CircularProgressIndicator(
+                    color = NetflixRed,
+                    strokeWidth = 3.5.dp,
+                    modifier = Modifier.size(52.dp),
+                )
+                if (playerUiState.bufferedPercentage > 0) {
+                    Text(
+                        text = "Buffer ${playerUiState.bufferedPercentage}%",
+                        color = Color.White.copy(alpha = 0.85f),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
         }
 
         // 3. Error / All-Servers-Failed Overlay
@@ -451,25 +618,46 @@ fun CinemaPlayerOverlay(
                                 item.episodeCode?.let { append("$it • ") }
                                 append(item.groupTitle)
                                 if (playerUiState.videoHeight > 0) append(" • ${playerUiState.videoHeight}p")
+                                if (playerUiState.videoBitrateKbps > 0) append(" (${playerUiState.videoBitrateKbps} kbps)")
+                                if (playerUiState.bufferedPercentage > 0 && !item.isLive) append(" • Buf ${playerUiState.bufferedPercentage}%")
                                 val srvLabel = failoverState?.activeOption?.server?.label ?: item.activeServerLabel
                                 if (srvLabel.isNotBlank()) append(" • $srvLabel")
                             }
                         Text(subLine, color = SilverMuted, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
 
-                    // Server Switcher (for multi-server VODs, channels & curated items)
+                    // Prominent Server Switcher Pill (best-first ranked servers)
                     val hasCuratedQueue = failoverState != null && failoverState.queue.isNotEmpty()
                     val hasVodAlternates = item.alternateServers.size > 1
                     if (hasCuratedQueue || hasVodAlternates) {
+                        val serverCount = if (hasCuratedQueue) failoverState!!.queue.size else item.alternateServers.size
                         Box {
-                            IconButton(
-                                onClick = {
-                                    showServerMenu = true
-                                    interactionNonce++
-                                },
-                                modifier = Modifier.testTag("cinema_server_selector_button"),
+                            Surface(
+                                color = ElectricCyan.copy(alpha = 0.16f),
+                                shape = RoundedCornerShape(50),
+                                border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.55f)),
+                                modifier =
+                                    Modifier
+                                        .height(48.dp)
+                                        .clickable {
+                                            showServerMenu = true
+                                            interactionNonce++
+                                        }
+                                        .testTag("cinema_server_selector_button"),
                             ) {
-                                Icon(AppIcons.Dns, contentDescription = "Trocar servidor", tint = ElectricCyan)
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Icon(AppIcons.Dns, contentDescription = "Trocar servidor", tint = ElectricCyan, modifier = Modifier.size(18.dp))
+                                    Text(
+                                        text = "Srv ($serverCount)",
+                                        color = Color.White,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                }
                             }
                             DropdownMenu(
                                 expanded = showServerMenu,
@@ -477,12 +665,13 @@ fun CinemaPlayerOverlay(
                                 modifier = Modifier.background(CinemaSurface),
                             ) {
                                 if (hasCuratedQueue && failoverState != null) {
-                                    failoverState.queue.forEach { opt ->
+                                    failoverState.queue.forEachIndexed { idx, opt ->
                                         val isActive = opt.stream.id == failoverState.activeOption?.stream?.id
+                                        val bestTag = if (idx == 0) "★ #1 " else "#${idx + 1} "
                                         DropdownMenuItem(
                                             text = {
                                                 Text(
-                                                    text = "${if (isActive) "▶ " else ""}${opt.server.label} (${opt.stream.score.toInt()} pts)",
+                                                    text = "${if (isActive) "▶ " else bestTag}${opt.server.label} (${opt.stream.score.toInt()} pts)",
                                                     color = if (isActive) ElectricCyan else TextPrimary,
                                                 )
                                             },
@@ -504,8 +693,9 @@ fun CinemaPlayerOverlay(
                                         )
                                     }
                                 } else {
-                                    item.alternateServers.forEach { srv ->
+                                    item.alternateServers.forEachIndexed { idx, srv ->
                                         val isActive = srv.streamUrl == item.streamUrl
+                                        val rankPrefix = if (idx == 0) "★ #1 MELHOR • " else "#${idx + 1} • "
                                         val meta =
                                             listOf(srv.qualityBadge, srv.languageLabel)
                                                 .filter { it.isNotBlank() }
@@ -513,7 +703,7 @@ fun CinemaPlayerOverlay(
                                         DropdownMenuItem(
                                             text = {
                                                 Text(
-                                                    text = "${if (isActive) "▶ " else ""}${srv.label}${if (meta.isNotBlank()) " ($meta)" else ""}",
+                                                    text = "${if (isActive) "▶ " else ""}$rankPrefix${srv.label}${if (meta.isNotBlank()) " ($meta)" else ""}",
                                                     color = if (isActive) ElectricCyan else TextPrimary,
                                                 )
                                             },
@@ -850,3 +1040,10 @@ private fun formatDurationMs(ms: Long): String {
     val s = totalSec % 60L
     return if (h > 0L) "%d:%02d:%02d".format(h, m, s) else "%02d:%02d".format(m, s)
 }
+
+private tailrec fun Context.findActivity(): Activity? =
+    when (this) {
+        is Activity -> this
+        is ContextWrapper -> baseContext.findActivity()
+        else -> null
+    }

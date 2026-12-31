@@ -14,8 +14,10 @@ import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import com.example.data.local.ChannelEntity
 import com.example.data.model.ChannelStatus
 import com.example.data.model.SecurityLevel
@@ -75,6 +77,8 @@ data class PlayerUiState(
     val playbackSpeed: Float = 1.0f,
     val videoWidth: Int = 0,
     val videoHeight: Int = 0,
+    val bufferedPercentage: Int = 0,
+    val videoBitrateKbps: Int = 0,
     val currentPositionMs: Long = 0L,
     val durationMs: Long = 0L,
     val activeStreamUrl: String = "",
@@ -92,6 +96,7 @@ class MinhaTvPlayerEngine(
     private val baseHttpClient: OkHttpClient,
     private val onChannelAutoStatus: (channelId: Long, status: ChannelStatus, reason: String) -> Unit,
     private val onCuratedFailoverTrigger: ((reason: String) -> Unit)? = null,
+    private val onWatchFailoverTrigger: ((reason: String) -> Unit)? = null,
     private val onPositionUpdate: ((contentId: Long, positionMs: Long, durationMs: Long) -> Unit)? = null,
     private val onAnyPositionUpdate: ((positionMs: Long, durationMs: Long) -> Unit)? = null,
 ) {
@@ -105,6 +110,7 @@ class MinhaTvPlayerEngine(
 
     private var currentChannel: ChannelEntity? = null
     private var activeContentId: Long? = null
+    private var enableWatchFailover: Boolean = false
     private var pendingResumePositionMs: Long = 0L
     private var activeHeaders: Map<String, String> = emptyMap()
     private var activeMediaUrl: String = ""
@@ -123,7 +129,7 @@ class MinhaTvPlayerEngine(
             override fun onPlaybackStateChanged(playbackState: Int) {
                 val buffering = playbackState == Player.STATE_BUFFERING
                 _uiState.update { it.copy(isBuffering = buffering) }
-                if (buffering && activeContentId != null) {
+                if (buffering && (activeContentId != null || enableWatchFailover)) {
                     startStallWatchdog()
                 } else {
                     stallWatchdogJob?.cancel()
@@ -201,36 +207,48 @@ class MinhaTvPlayerEngine(
                 }
                 if (activeContentId != null) {
                     onCuratedFailoverTrigger?.invoke(diag.title)
+                } else if (enableWatchFailover) {
+                    onWatchFailoverTrigger?.invoke(diag.title)
                 }
             }
         }
 
     fun getOrCreatePlayer(): ExoPlayer {
         exoPlayer?.let { return it }
-        // Stream movies & series online via HTTP Range buffering (15s–45s window) without downloading full files
+        // Anti-stutter streaming buffer (20s–60s ahead + 10s back-buffer) with hardware/software decoder fallback
+        val renderersFactory =
+            DefaultRenderersFactory(context)
+                .setEnableDecoderFallback(true)
+        val trackSelector =
+            DefaultTrackSelector(context).apply {
+                parameters =
+                    buildUponParameters()
+                        .setAllowVideoMixedMimeTypeAdaptiveness(true)
+                        .setAllowAudioMixedMimeTypeAdaptiveness(true)
+                        .setExceedVideoConstraintsIfNecessary(true)
+                        .setPreferredAudioLanguages("pt-BR", "pt", "por")
+                        .setPreferredTextLanguages("pt-BR", "pt", "por", "pob")
+                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                        .build()
+            }
         val loadControl =
             DefaultLoadControl.Builder()
                 .setBufferDurationsMs(
-                    15_000,
-                    45_000,
+                    20_000,
+                    60_000,
                     1_500,
-                    3_000,
+                    4_000,
                 )
+                .setBackBuffer(10_000, true)
                 .setPrioritizeTimeOverSizeThresholds(true)
                 .build()
         val player =
-            ExoPlayer.Builder(context)
+            ExoPlayer.Builder(context, renderersFactory)
+                .setTrackSelector(trackSelector)
                 .setLoadControl(loadControl)
                 .setVideoScalingMode(C.VIDEO_SCALING_MODE_SCALE_TO_FIT)
                 .build()
                 .apply {
-                    trackSelectionParameters =
-                        trackSelectionParameters
-                            .buildUpon()
-                            .setPreferredAudioLanguages("pt-BR", "pt", "por")
-                            .setPreferredTextLanguages("pt-BR", "pt", "por", "pob")
-                            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-                            .build()
                     addListener(listener)
                     playWhenReady = true
                 }
@@ -273,8 +291,10 @@ class MinhaTvPlayerEngine(
         channel: ChannelEntity,
         resumePositionMs: Long = 0L,
         extraHeaders: Map<String, String> = emptyMap(),
+        enableFailover: Boolean = false,
     ) {
         activeContentId = null
+        enableWatchFailover = enableFailover
         pendingResumePositionMs = resumePositionMs
         activeSubtitles = emptyList()
         firstFrameWatchdogJob?.cancel()
@@ -288,6 +308,9 @@ class MinhaTvPlayerEngine(
         if (channel.referrer.isNotBlank() && !headers.containsKey("Referer")) headers["Referer"] = channel.referrer
         if (channel.userAgent.isNotBlank() && !headers.containsKey("User-Agent")) headers["User-Agent"] = channel.userAgent
         playUrlInternal(channel.url, headers, resumeMs = resumePositionMs)
+        if (enableFailover) {
+            startFirstFrameWatchdog()
+        }
     }
 
     fun playCuratedStream(
@@ -298,6 +321,7 @@ class MinhaTvPlayerEngine(
         resumePositionMs: Long = 0L,
     ) {
         activeContentId = contentId
+        enableWatchFailover = false
         pendingResumePositionMs = resumePositionMs
         currentChannel =
             ChannelEntity(
@@ -516,8 +540,12 @@ class MinhaTvPlayerEngine(
         firstFrameWatchdogJob =
             watchdogScope.launch {
                 delay(10_000L)
-                if (!hasRenderedFirstFrame && activeContentId != null) {
-                    onCuratedFailoverTrigger?.invoke("Timeout de 10s sem primeiro quadro")
+                if (!hasRenderedFirstFrame) {
+                    if (activeContentId != null) {
+                        onCuratedFailoverTrigger?.invoke("Timeout de 10s sem primeiro quadro")
+                    } else if (enableWatchFailover) {
+                        onWatchFailoverTrigger?.invoke("Timeout de 10s sem primeiro quadro")
+                    }
                 }
             }
     }
@@ -528,8 +556,12 @@ class MinhaTvPlayerEngine(
             watchdogScope.launch {
                 delay(8_000L)
                 val player = exoPlayer
-                if (player != null && player.playbackState == Player.STATE_BUFFERING && activeContentId != null) {
-                    onCuratedFailoverTrigger?.invoke("Buffer travado por mais de 8s")
+                if (player != null && player.playbackState == Player.STATE_BUFFERING) {
+                    if (activeContentId != null) {
+                        onCuratedFailoverTrigger?.invoke("Buffer travado por mais de 8s")
+                    } else if (enableWatchFailover) {
+                        onWatchFailoverTrigger?.invoke("Buffer travado por mais de 8s")
+                    }
                 }
             }
     }
@@ -543,7 +575,16 @@ class MinhaTvPlayerEngine(
                     if (player != null) {
                         val pos = player.currentPosition.coerceAtLeast(0L)
                         val dur = player.duration.takeIf { it > 0L } ?: 0L
-                        _uiState.update { it.copy(currentPositionMs = pos, durationMs = dur) }
+                        val bufPct = player.bufferedPercentage.coerceIn(0, 100)
+                        val brKbps = ((player.videoFormat?.bitrate ?: 0).coerceAtLeast(0)) / 1000
+                        _uiState.update {
+                            it.copy(
+                                currentPositionMs = pos,
+                                durationMs = dur,
+                                bufferedPercentage = bufPct,
+                                videoBitrateKbps = brKbps,
+                            )
+                        }
                         if (pos > 0L) {
                             activeContentId?.let { cid -> onPositionUpdate?.invoke(cid, pos, dur) }
                             onAnyPositionUpdate?.invoke(pos, dur)
